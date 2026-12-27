@@ -732,6 +732,85 @@ inline cudaError_t launch_matmul_wide_tiled_u128(
 	return cudaGetLastError();
 }
 
+// [TILE][TILE+1] bank-conflict-free coalesced 4-byte int32_t tick wide matMul
+// with PTX u128 deferred saturation (matches UMatrixTick32::matMulWideInto bit-for-bit).
+template <int TILE = 16>
+static __global__ void umatrix_tick32_matmul_wide_u128_kernel(
+	const int32_t* __restrict__ d_a, size_t aStride,
+	const int32_t* __restrict__ d_b, size_t bStride,
+	UDecimal<6, 4>* __restrict__ d_c,
+	size_t rows, size_t inner, size_t cols)
+{
+	static_assert(TILE > 0, "umatrix_tick32_matmul_wide_u128_kernel requires TILE > 0");
+	__shared__ int32_t sA[TILE][TILE + 1];
+	__shared__ int32_t sB[TILE][TILE + 1];
+
+	const size_t row = static_cast<size_t>(blockIdx.y) * TILE + threadIdx.y;
+	const size_t col = static_cast<size_t>(blockIdx.x) * TILE + threadIdx.x;
+
+	U128Acc pos{}, neg{};
+	const size_t numTiles = (inner + TILE - 1) / TILE;
+	for (size_t t = 0; t < numTiles; ++t) {
+		const size_t kA = t * TILE + threadIdx.x;
+		const size_t kB = t * TILE + threadIdx.y;
+		sA[threadIdx.y][threadIdx.x] = (row < rows && kA < inner) ? d_a[row * aStride + kA] : 0;
+		sB[threadIdx.y][threadIdx.x] = (kB < inner && col < cols) ? d_b[kB * bStride + col] : 0;
+		__syncthreads();
+		#pragma unroll
+		for (int k = 0; k < TILE; ++k) {
+			const int64_t prod = static_cast<int64_t>(sA[threadIdx.y][k])
+			                   * static_cast<int64_t>(sB[k][threadIdx.x]);
+			if (prod > 0) pos.addU64(static_cast<uint64_t>(prod));
+			else if (prod < 0) neg.addU64(static_cast<uint64_t>(-prod));
+		}
+		__syncthreads();
+	}
+	if (row < rows && col < cols) {
+		d_c[row * cols + col] = u128DiffToWide64(pos, neg);
+	}
+}
+
+// Host launcher for coalesced 4-byte int32_t tick wide matMul -> UDecimal<6, 4>.
+template <int TILE = 16>
+inline cudaError_t launch_tick32_matmul_wide(
+	const int32_t* d_a, size_t aStride,
+	const int32_t* d_b, size_t bStride,
+	UDecimal<6, 4>* d_c,
+	size_t rows, size_t inner, size_t cols,
+	cudaStream_t stream = nullptr)
+{
+	static_assert(TILE > 0, "launch_tick32_matmul_wide requires TILE > 0");
+	if (rows == 0u || cols == 0u) return cudaSuccess;
+	if (d_c == nullptr) return cudaErrorInvalidValue;
+	if (inner > 0u) {
+		if (d_a == nullptr || d_b == nullptr) return cudaErrorInvalidValue;
+		if (aStride < inner || bStride < cols) return cudaErrorInvalidValue;
+	}
+
+	size_t cBytes = 0u, aBytes = 0u, bBytes = 0u;
+	if (!safe_mul3_size(rows, cols, sizeof(UDecimal<6, 4>), cBytes))
+		return cudaErrorInvalidValue;
+	if (inner > 0u) {
+		if (!safe_mul3_size(rows, aStride, sizeof(int32_t), aBytes) ||
+		    !safe_mul3_size(inner, bStride, sizeof(int32_t), bBytes))
+			return cudaErrorInvalidValue;
+	}
+	if (pointers_overlap(d_c, cBytes, d_a, aBytes) ||
+	    pointers_overlap(d_c, cBytes, d_b, bBytes))
+	{
+		return cudaErrorInvalidValue;
+	}
+
+	const size_t gy = (rows + static_cast<size_t>(TILE) - 1u) / static_cast<size_t>(TILE);
+	const size_t gx = (cols + static_cast<size_t>(TILE) - 1u) / static_cast<size_t>(TILE);
+	if (gy > kMaxGridDimY || gx > 0x7fffffffu) return cudaErrorInvalidConfiguration;
+	dim3 block(static_cast<unsigned>(TILE), static_cast<unsigned>(TILE));
+	dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy));
+	umatrix_tick32_matmul_wide_u128_kernel<TILE><<<grid, block, 0, stream>>>(
+		d_a, aStride, d_b, bStride, d_c, rows, inner, cols);
+	return cudaGetLastError();
+}
+
 // Host launcher for warp-reduced wide UDecimal<2,2> -> UDecimal<6,4> matVec.
 inline cudaError_t launch_matvec_wide_warp_u128(
 	const UDecimal<2, 2>* d_w,

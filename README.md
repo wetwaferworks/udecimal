@@ -152,6 +152,22 @@ Alongside `UDecimalExact` (`multiplyExact`, `divideExact`, `applyExactUpdate`, a
 - `include/UDecimal_cuda.cuh` provides portable C++ `static __global__` CUDA kernels (`udec_add_wide_kernel`, `udec_sub_wide_kernel`, `udec_mul_wide_kernel`, `udec_div_rem_kernel`, `umatrix_matvec_wide_kernel`, `umatrix_matmul_wide_kernel`) with zero inline PTX.
 - Canonical digest: `LOSSLESS_SHA256=0a81d86cba324b69dc73d9143258839c44b1b4f10b8ad9ed8a511d152ec3a5ca`
 
+## Frozen 4-Byte Aligned Storage (`UMatrixTick32` & `freeze()`)
+
+While `UDecimal<2, 2>` stays 5 bytes (`alignof == 1`) as the canonical base-100 interchange and binary-checkpoint format, `UMatrix<2, 2>::freeze()` converts frozen weights or activations into a 64-byte-aligned `UMatrixTick32` backed by 4-byte `int32_t` ticks (20% smaller RAM, 16 elements per 64-byte cache line, every row 64-byte aligned with zeroed tail padding) and optional pre-packed RHS micro-panels:
+
+```cpp
+UMatrix<2, 2> A(512, 512), W(512, 512);
+UMatrixTick32 tA = A.freeze(false);         // 64B-aligned 4-byte ticks
+UMatrixTick32 tW = W.freeze(true);          // 64B-aligned ticks + pre-packed RHS panels
+UMatrix<6, 4> C(512, 512);
+UMatrixTick32::matMulWideInto(tA, tW, C);   // zero unpack, zero per-call allocation
+UMatrixTick32::matMulWideInto(A, tW, C);    // live UMatrix<2,2> activations x frozen weights
+```
+
+- **Bit-exact parity:** Produces identical `UDecimal<6, 4>` results to `UMatrix<2, 2>::matMulWideInto` and `matVecWideInto` across Scalar, AVX2, AVX-512, and CUDA (`udec_cuda::launch_tick32_matmul_wide`), including `K = 20,002` extreme sign cancellation.
+- **Safe mutation & backend switching:** `setTick` / `setDecimal` automatically invalidate cached RHS panels, and runtime `udec_set_backend()` switches after `freeze()` transparently re-pack when the active panel width changes.
+
 ## Noisy CAPTCHA Learner Demo (`udecimal_captcha_demo`)
 
 A standalone, zero-dependency learning example (`src/udecimal_captcha_demo.cpp`, built alongside `udecimal_battery` when `UDEC_BUILD_TESTS=ON`) that:

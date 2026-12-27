@@ -39,6 +39,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #if defined(_WIN32) && !defined(__CUDA_ARCH__)
@@ -51,18 +52,20 @@
 #  include <windows.h>
 #endif
 
-#ifndef __CUDA_ARCH__
 namespace umat_detail {
 
+inline constexpr int32_t UMAT_UDEC2_MAX_TICK = 99999999;
+inline constexpr int32_t UMAT_UDEC2_MIN_TICK = -99999999;
+
 // Local target attributes (always noinline to guarantee 0 EVEX/VEX leakage).
-#if defined(UDEC_ENABLE_AVX512) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if !defined(__CUDA_ARCH__) && defined(UDEC_ENABLE_AVX512) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #  define UMAT_HAS_AVX512 1
 #  define UMAT_AVX512_ATTR __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"), noinline))
 #else
 #  define UMAT_HAS_AVX512 0
 #endif
 
-#if (defined(UDEC_ENABLE_AVX2) || defined(UDEC_ENABLE_AVX512)) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if !defined(__CUDA_ARCH__) && (defined(UDEC_ENABLE_AVX2) || defined(UDEC_ENABLE_AVX512)) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #  define UMAT_HAS_AVX2 1
 #  define UMAT_AVX2_ATTR __attribute__((target("avx2"), noinline))
 #else
@@ -448,8 +451,386 @@ inline void umat_panel_dot_1x8_avx2_hw(
 }
 #endif  // UMAT_HAS_AVX2
 
+
+inline size_t checked_product(size_t r, size_t c)
+{
+	if (r != 0 && c > std::numeric_limits<size_t>::max() / r)
+		throw std::length_error("UMatrix: rows * cols overflows size_t");
+	return r * c;
+}
+
+inline void add_u128(uint64_t& hi, uint64_t& lo, uint64_t val) noexcept
+{
+	const uint64_t nextLo = lo + val;
+	if (nextLo < lo) ++hi;
+	lo = nextLo;
+}
+
+inline UDecimal<6, 4> u128_signed_to_wide64(
+	uint64_t posHi, uint64_t posLo, uint64_t negHi, uint64_t negLo) noexcept
+{
+	bool neg = false;
+	uint64_t hi = 0, lo = 0;
+	if (posHi > negHi || (posHi == negHi && posLo >= negLo))
+	{
+		hi = posHi - negHi;
+		lo = posLo - negLo;
+		if (posLo < negLo) --hi;
+	}
+	else
+	{
+		neg = true;
+		hi = negHi - posHi;
+		lo = negLo - posLo;
+		if (negLo < posLo) --hi;
+	}
+	UDecimal<6, 4> out;
+	if (hi == 0 && lo == 0) return out;
+	if (hi == 0)
+	{
+		uint8_t limbs[10]{};
+		for (int p = 0; p < 10; ++p)
+		{
+			limbs[p] = static_cast<uint8_t>(lo % 100ULL);
+			lo /= 100ULL;
+		}
+		if (lo != 0)
+		{
+			for (size_t i = 0; i < 6; ++i) out.setLeftPair(i, 99);
+			for (size_t i = 0; i < 4; ++i) out.setRightPair(i, 99);
+			out.setSignRaw(neg);
+			return out;
+		}
+		for (size_t i = 0; i < 4; ++i) out.setRightPair(3 - i, limbs[i]);
+		for (size_t i = 0; i < 6; ++i) out.setLeftPair(5 - i, limbs[4 + i]);
+		out.setSignRaw(neg);
+		return out;
+	}
+	uint8_t limbs[10]{};
+	for (int p = 0; p < 10; ++p)
+	{
+		uint64_t rem = 0;
+		uint32_t w[4] = {
+			static_cast<uint32_t>(hi >> 32),
+			static_cast<uint32_t>(hi & 0xFFFFFFFFULL),
+			static_cast<uint32_t>(lo >> 32),
+			static_cast<uint32_t>(lo & 0xFFFFFFFFULL)
+		};
+		for (int k = 0; k < 4; ++k)
+		{
+			const uint64_t cur = (rem << 32) | static_cast<uint64_t>(w[k]);
+			w[k] = static_cast<uint32_t>(cur / 100ULL);
+			rem = cur % 100ULL;
+		}
+		hi = (static_cast<uint64_t>(w[0]) << 32) | static_cast<uint64_t>(w[1]);
+		lo = (static_cast<uint64_t>(w[2]) << 32) | static_cast<uint64_t>(w[3]);
+		limbs[p] = static_cast<uint8_t>(rem);
+	}
+	if (hi != 0 || lo != 0)
+	{
+		for (size_t i = 0; i < 6; ++i) out.setLeftPair(i, 99);
+		for (size_t i = 0; i < 4; ++i) out.setRightPair(i, 99);
+		out.setSignRaw(neg);
+		return out;
+	}
+	for (size_t i = 0; i < 4; ++i) out.setRightPair(3 - i, limbs[i]);
+	for (size_t i = 0; i < 6; ++i) out.setLeftPair(5 - i, limbs[4 + i]);
+	out.setSignRaw(neg);
+	return out;
+}
+
+inline UDecimal<2, 2> udec2_from_tick32_scalar(int32_t t) noexcept
+{
+	if (t > umat_detail::UMAT_UDEC2_MAX_TICK) t = umat_detail::UMAT_UDEC2_MAX_TICK;
+	if (t < umat_detail::UMAT_UDEC2_MIN_TICK) t = umat_detail::UMAT_UDEC2_MIN_TICK;
+	const bool neg = (t < 0);
+	uint32_t mag = static_cast<uint32_t>(neg ? -t : t);
+	const uint8_t r1 = static_cast<uint8_t>(mag % 100u); mag /= 100u;
+	const uint8_t r0 = static_cast<uint8_t>(mag % 100u); mag /= 100u;
+	const uint8_t l1 = static_cast<uint8_t>(mag % 100u); mag /= 100u;
+	const uint8_t l0 = static_cast<uint8_t>(mag);
+	UDecimal<2, 2> v;
+	v.setLeftPair(0, l0);
+	v.setLeftPair(1, l1);
+	v.setRightPair(0, r0);
+	v.setRightPair(1, r1);
+	v.setSignRaw(neg);
+	return v;
+}
+
+inline void pack_tick_panels(
+	const int32_t* src, size_t K, size_t N, size_t srcStride, size_t PW,
+	AlignedInt32Buf& dst)
+{
+	const size_t nPanels = (N + PW - 1) / PW;
+	const size_t bPanelStride = checked_product(K, PW);
+	const size_t bSize = checked_product(nPanels, bPanelStride);
+	AlignedInt32Buf out(bSize);
+	for (size_t k = 0; k < K; ++k)
+	{
+		const int32_t* srcRow = src + k * srcStride;
+		for (size_t p = 0; p < nPanels; ++p)
+		{
+			const size_t j0 = p * PW;
+			const size_t valid = (N - j0 < PW) ? (N - j0) : PW;
+			int32_t* panelDst = out.data() + p * bPanelStride + k * PW;
+			std::memcpy(panelDst, srcRow + j0, valid * sizeof(int32_t));
+			if (valid < PW)
+				std::memset(panelDst + valid, 0, (PW - valid) * sizeof(int32_t));
+		}
+	}
+	dst = std::move(out);
+}
+
+inline void umat_tick32_matmul_wide_dispatch(
+	const int32_t* aPtr, size_t aStride,
+	const int32_t* bPtr, size_t bStride,
+	const int32_t* prepackedBPanels, size_t prepackedPW,
+	UDecimal<6, 4>* outData,
+	size_t M, size_t K, size_t N)
+{
+	if (M == 0 || N == 0) return;
+	if (K == 0)
+	{
+		const UDecimal<6, 4> zero{};
+		std::fill(outData, outData + checked_product(M, N), zero);
+		return;
+	}
+
+#if !defined(__CUDA_ARCH__)
+	const UDecBackend eff = udec_effective_backend();
+#else
+	const int eff = 0;
+#endif
+	constexpr size_t kFold = 512;  // 512 * (99,999,999)^2 = 5.12e18 < INT64_MAX (9.22e18)
+
+#if UMAT_HAS_AVX512
+	if (eff == UDecBackend::Avx512)
+	{
+		constexpr size_t PW = 16;
+		const size_t nPanels = (N + PW - 1) / PW;
+		const size_t bPanelStride = checked_product(K, PW);
+		AlignedInt32Buf fallbackPanels;
+		const int32_t* bpBase = prepackedBPanels;
+		if (bpBase == nullptr || prepackedPW != PW)
+		{
+			pack_tick_panels(bPtr, K, N, bStride, PW, fallbackPanels);
+			bpBase = fallbackPanels.data();
+		}
+
+		alignas(64) int64_t accEven4[4][8];
+		alignas(64) int64_t accOdd4[4][8];
+		alignas(64) int64_t accEven1[8];
+		alignas(64) int64_t accOdd1[8];
+		uint64_t posHi[4][PW], posLo[4][PW], negHi[4][PW], negLo[4][PW];
+
+		for (size_t p = 0; p < nPanels; ++p)
+		{
+			const size_t j0 = p * PW;
+			const size_t validC = (N - j0 < PW) ? (N - j0) : PW;
+			const int32_t* bpPanel = bpBase + p * bPanelStride;
+			size_t i = 0;
+			for (; i + 4 <= M; i += 4)
+			{
+				std::memset(posHi, 0, sizeof(posHi));
+				std::memset(posLo, 0, sizeof(posLo));
+				std::memset(negHi, 0, sizeof(negHi));
+				std::memset(negLo, 0, sizeof(negLo));
+				for (size_t k0 = 0; k0 < K; k0 += kFold)
+				{
+					const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
+					umat_panel_dot_4x16_avx512_hw(
+						aPtr + (i + 0) * aStride + k0,
+						aPtr + (i + 1) * aStride + k0,
+						aPtr + (i + 2) * aStride + k0,
+						aPtr + (i + 3) * aStride + k0,
+						bpPanel + k0 * PW, kLen,
+						accEven4, accOdd4);
+					for (size_t r = 0; r < 4; ++r)
+					{
+						for (size_t m = 0; m < 8; ++m)
+						{
+							const size_t cEven = 2 * m;
+							const int64_t se = accEven4[r][m];
+							if (se > 0) add_u128(posHi[r][cEven], posLo[r][cEven], static_cast<uint64_t>(se));
+							else if (se < 0) add_u128(negHi[r][cEven], negLo[r][cEven], 0ULL - static_cast<uint64_t>(se));
+							const size_t cOdd = cEven + 1;
+							const int64_t so = accOdd4[r][m];
+							if (so > 0) add_u128(posHi[r][cOdd], posLo[r][cOdd], static_cast<uint64_t>(so));
+							else if (so < 0) add_u128(negHi[r][cOdd], negLo[r][cOdd], 0ULL - static_cast<uint64_t>(so));
+						}
+					}
+				}
+				for (size_t r = 0; r < 4; ++r)
+				{
+					UDecimal<6, 4>* dstRow = outData + (i + r) * N + j0;
+					for (size_t c = 0; c < validC; ++c)
+						dstRow[c] = u128_signed_to_wide64(posHi[r][c], posLo[r][c], negHi[r][c], negLo[r][c]);
+				}
+			}
+			for (; i < M; ++i)
+			{
+				uint64_t pHi[PW]{}, pLo[PW]{}, nHi[PW]{}, nLo[PW]{};
+				for (size_t k0 = 0; k0 < K; k0 += kFold)
+				{
+					const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
+					umat_panel_dot_1x16_avx512_hw(
+						aPtr + i * aStride + k0, bpPanel + k0 * PW, kLen, accEven1, accOdd1);
+					for (size_t m = 0; m < 8; ++m)
+					{
+						const size_t cEven = 2 * m;
+						const int64_t se = accEven1[m];
+						if (se > 0) add_u128(pHi[cEven], pLo[cEven], static_cast<uint64_t>(se));
+						else if (se < 0) add_u128(nHi[cEven], nLo[cEven], 0ULL - static_cast<uint64_t>(se));
+						const size_t cOdd = cEven + 1;
+						const int64_t so = accOdd1[m];
+						if (so > 0) add_u128(pHi[cOdd], pLo[cOdd], static_cast<uint64_t>(so));
+						else if (so < 0) add_u128(nHi[cOdd], nLo[cOdd], 0ULL - static_cast<uint64_t>(so));
+					}
+				}
+				UDecimal<6, 4>* dstRow = outData + i * N + j0;
+				for (size_t c = 0; c < validC; ++c)
+					dstRow[c] = u128_signed_to_wide64(pHi[c], pLo[c], nHi[c], nLo[c]);
+			}
+		}
+		return;
+	}
+#endif  // UMAT_HAS_AVX512
+
+#if UMAT_HAS_AVX2
+	if (eff == UDecBackend::Avx2)
+	{
+		constexpr size_t PW = 8;
+		const size_t nPanels = (N + PW - 1) / PW;
+		const size_t bPanelStride = checked_product(K, PW);
+		AlignedInt32Buf fallbackPanels;
+		const int32_t* bpBase = prepackedBPanels;
+		if (bpBase == nullptr || prepackedPW != PW)
+		{
+			pack_tick_panels(bPtr, K, N, bStride, PW, fallbackPanels);
+			bpBase = fallbackPanels.data();
+		}
+
+		alignas(32) int64_t accEven4[4][4];
+		alignas(32) int64_t accOdd4[4][4];
+		alignas(32) int64_t accEven1[4];
+		alignas(32) int64_t accOdd1[4];
+		uint64_t posHi[4][PW], posLo[4][PW], negHi[4][PW], negLo[4][PW];
+
+		for (size_t p = 0; p < nPanels; ++p)
+		{
+			const size_t j0 = p * PW;
+			const size_t validC = (N - j0 < PW) ? (N - j0) : PW;
+			const int32_t* bpPanel = bpBase + p * bPanelStride;
+			size_t i = 0;
+			for (; i + 4 <= M; i += 4)
+			{
+				std::memset(posHi, 0, sizeof(posHi));
+				std::memset(posLo, 0, sizeof(posLo));
+				std::memset(negHi, 0, sizeof(negHi));
+				std::memset(negLo, 0, sizeof(negLo));
+				for (size_t k0 = 0; k0 < K; k0 += kFold)
+				{
+					const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
+					umat_panel_dot_4x8_avx2_hw(
+						aPtr + (i + 0) * aStride + k0,
+						aPtr + (i + 1) * aStride + k0,
+						aPtr + (i + 2) * aStride + k0,
+						aPtr + (i + 3) * aStride + k0,
+						bpPanel + k0 * PW, kLen,
+						accEven4, accOdd4);
+					for (size_t r = 0; r < 4; ++r)
+					{
+						for (size_t m = 0; m < 4; ++m)
+						{
+							const size_t cEven = 2 * m;
+							const int64_t se = accEven4[r][m];
+							if (se > 0) add_u128(posHi[r][cEven], posLo[r][cEven], static_cast<uint64_t>(se));
+							else if (se < 0) add_u128(negHi[r][cEven], negLo[r][cEven], 0ULL - static_cast<uint64_t>(se));
+							const size_t cOdd = cEven + 1;
+							const int64_t so = accOdd4[r][m];
+							if (so > 0) add_u128(posHi[r][cOdd], posLo[r][cOdd], static_cast<uint64_t>(so));
+							else if (so < 0) add_u128(negHi[r][cOdd], negLo[r][cOdd], 0ULL - static_cast<uint64_t>(so));
+						}
+					}
+				}
+				for (size_t r = 0; r < 4; ++r)
+				{
+					UDecimal<6, 4>* dstRow = outData + (i + r) * N + j0;
+					for (size_t c = 0; c < validC; ++c)
+						dstRow[c] = u128_signed_to_wide64(posHi[r][c], posLo[r][c], negHi[r][c], negLo[r][c]);
+				}
+			}
+			for (; i < M; ++i)
+			{
+				uint64_t pHi[PW]{}, pLo[PW]{}, nHi[PW]{}, nLo[PW]{};
+				for (size_t k0 = 0; k0 < K; k0 += kFold)
+				{
+					const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
+					umat_panel_dot_1x8_avx2_hw(
+						aPtr + i * aStride + k0, bpPanel + k0 * PW, kLen, accEven1, accOdd1);
+					for (size_t m = 0; m < 4; ++m)
+					{
+						const size_t cEven = 2 * m;
+						const int64_t se = accEven1[m];
+						if (se > 0) add_u128(pHi[cEven], pLo[cEven], static_cast<uint64_t>(se));
+						else if (se < 0) add_u128(nHi[cEven], nLo[cEven], 0ULL - static_cast<uint64_t>(se));
+						const size_t cOdd = cEven + 1;
+						const int64_t so = accOdd1[m];
+						if (so > 0) add_u128(pHi[cOdd], pLo[cOdd], static_cast<uint64_t>(so));
+						else if (so < 0) add_u128(nHi[cOdd], nLo[cOdd], 0ULL - static_cast<uint64_t>(so));
+					}
+				}
+				UDecimal<6, 4>* dstRow = outData + i * N + j0;
+				for (size_t c = 0; c < validC; ++c)
+					dstRow[c] = u128_signed_to_wide64(pHi[c], pLo[c], nHi[c], nLo[c]);
+			}
+		}
+		return;
+	}
+#endif  // UMAT_HAS_AVX2
+
+	// Scalar / NEON fallback: reads aligned ticks directly with zero unpack.
+	(void)eff;
+	(void)prepackedBPanels;
+	(void)prepackedPW;
+	std::vector<uint64_t> rowPosHi(N), rowPosLo(N), rowNegHi(N), rowNegLo(N);
+	std::vector<int64_t> rowAcc(N);
+	for (size_t i = 0; i < M; ++i)
+	{
+		std::fill(rowPosHi.begin(), rowPosHi.end(), 0ULL);
+		std::fill(rowPosLo.begin(), rowPosLo.end(), 0ULL);
+		std::fill(rowNegHi.begin(), rowNegHi.end(), 0ULL);
+		std::fill(rowNegLo.begin(), rowNegLo.end(), 0ULL);
+		const int32_t* aRow = aPtr + i * aStride;
+		for (size_t k0 = 0; k0 < K; k0 += kFold)
+		{
+			const size_t kEnd = (k0 + kFold < K) ? (k0 + kFold) : K;
+			std::fill(rowAcc.begin(), rowAcc.end(), 0LL);
+			for (size_t k = k0; k < kEnd; ++k)
+			{
+				const int64_t aik = aRow[k];
+				if (aik == 0) continue;
+				const int32_t* bRow = bPtr + k * bStride;
+				for (size_t j = 0; j < N; ++j)
+					rowAcc[j] += aik * static_cast<int64_t>(bRow[j]);
+			}
+			for (size_t j = 0; j < N; ++j)
+			{
+				const int64_t s = rowAcc[j];
+				if (s > 0) add_u128(rowPosHi[j], rowPosLo[j], static_cast<uint64_t>(s));
+				else if (s < 0) add_u128(rowNegHi[j], rowNegLo[j], 0ULL - static_cast<uint64_t>(s));
+			}
+		}
+		UDecimal<6, 4>* dstRow = outData + i * N;
+		for (size_t j = 0; j < N; ++j)
+			dstRow[j] = u128_signed_to_wide64(rowPosHi[j], rowPosLo[j], rowNegHi[j], rowNegLo[j]);
+	}
+}
+
 } // namespace umat_detail
-#endif  // !__CUDA_ARCH__
+
+class UMatrixTick32;
 
 template <size_t L, size_t R = L>
 class UMatrix
@@ -1649,8 +2030,375 @@ public:
 		data_.swap(next);
 		return true;
 	}
+
 #endif  // __CUDA_ARCH__
+
+	// Convert UMatrix<2, 2> into a 64-byte-aligned 4-byte int32_t tick matrix
+	// (optionally pre-packing RHS micro-panels for zero-unpack matMulWideInto).
+	template <size_t L2 = L, size_t R2 = R,
+	          typename std::enable_if<L2 == 2 && R2 == 2, int>::type = 0>
+	[[nodiscard]] UMatrixTick32 freeze(bool packAsRhs = true) const;
 };
+// 64-byte-aligned 4-byte int32_t tick storage for frozen UMatrix<2, 2> weights
+// and activations (Option C + Option B):
+//   - sizeof(int32_t) == 4 (20% smaller than 5-byte UDecimal<2, 2>)
+//   - Every row starts on a 64-byte cache-line / AVX-512 ZMM boundary
+//     (m_rowStride is a multiple of 16 int32_t with zeroed trailing pad slots)
+//   - Optional pre-packed RHS micro-panels eliminate per-call allocation and
+//     5-byte unpack in matMulWideInto while remaining 100% bit-identical to
+//     UMatrix<2, 2>::matMulWideInto across Scalar, AVX2, and AVX-512.
+#if defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 4324)
+#endif
+class alignas(64) UMatrixTick32
+{
+private:
+	size_t m_rows{0};
+	size_t m_cols{0};
+	size_t m_rowStride{0};
+	umat_detail::AlignedInt32Buf m_ticks{};
+	umat_detail::AlignedInt32Buf m_bPanels{};
+	size_t m_bPanelWidth{0};
+
+	static size_t computeRowStride(size_t cols)
+	{
+		if (cols == 0) return 0;
+		if (cols > std::numeric_limits<size_t>::max() - 15u)
+			throw std::length_error("UMatrixTick32: row stride overflows size_t");
+		return (cols + 15u) & ~size_t{15u};
+	}
+
+	void invalidateRhsPanels() noexcept
+	{
+		m_bPanels = umat_detail::AlignedInt32Buf{};
+		m_bPanelWidth = 0;
+	}
+
+	static int32_t clampTick(int32_t t) noexcept
+	{
+		if (t > umat_detail::UMAT_UDEC2_MAX_TICK) return umat_detail::UMAT_UDEC2_MAX_TICK;
+		if (t < umat_detail::UMAT_UDEC2_MIN_TICK) return umat_detail::UMAT_UDEC2_MIN_TICK;
+		return t;
+	}
+
+public:
+	UMatrixTick32() = default;
+
+	UMatrixTick32(size_t rows, size_t cols)
+		: m_rows(rows)
+		, m_cols(cols)
+		, m_rowStride(computeRowStride(cols))
+		, m_ticks(umat_detail::checked_product(rows, m_rowStride))
+	{
+		const size_t total = m_ticks.count;
+		if (total > 0)
+			std::memset(m_ticks.data(), 0, total * sizeof(int32_t));
+	}
+
+	UMatrixTick32(const UMatrixTick32& other)
+		: m_rows(other.m_rows)
+		, m_cols(other.m_cols)
+		, m_rowStride(other.m_rowStride)
+		, m_ticks(other.m_ticks.count)
+		, m_bPanels(other.m_bPanels.count)
+		, m_bPanelWidth(other.m_bPanelWidth)
+	{
+		if (m_ticks.count > 0)
+			std::memcpy(m_ticks.data(), other.m_ticks.data(), m_ticks.count * sizeof(int32_t));
+		if (m_bPanels.count > 0)
+			std::memcpy(m_bPanels.data(), other.m_bPanels.data(), m_bPanels.count * sizeof(int32_t));
+	}
+
+	UMatrixTick32& operator=(const UMatrixTick32& other)
+	{
+		if (this != &other)
+		{
+			UMatrixTick32 tmp(other);
+			*this = std::move(tmp);
+		}
+		return *this;
+	}
+
+	UMatrixTick32(UMatrixTick32&& other) noexcept
+		: m_rows(other.m_rows)
+		, m_cols(other.m_cols)
+		, m_rowStride(other.m_rowStride)
+		, m_ticks(std::move(other.m_ticks))
+		, m_bPanels(std::move(other.m_bPanels))
+		, m_bPanelWidth(other.m_bPanelWidth)
+	{
+		other.m_rows = 0;
+		other.m_cols = 0;
+		other.m_rowStride = 0;
+		other.m_bPanelWidth = 0;
+	}
+
+	UMatrixTick32& operator=(UMatrixTick32&& other) noexcept
+	{
+		if (this != &other)
+		{
+			m_rows = other.m_rows;
+			m_cols = other.m_cols;
+			m_rowStride = other.m_rowStride;
+			m_ticks = std::move(other.m_ticks);
+			m_bPanels = std::move(other.m_bPanels);
+			m_bPanelWidth = other.m_bPanelWidth;
+			other.m_rows = 0;
+			other.m_cols = 0;
+			other.m_rowStride = 0;
+			other.m_bPanelWidth = 0;
+		}
+		return *this;
+	}
+
+	[[nodiscard]] static UMatrixTick32 fromMatrix(
+		const UMatrix<2, 2>& src, bool packAsRhs = false)
+	{
+		const size_t R = src.rows();
+		const size_t C = src.cols();
+		UMatrixTick32 out(R, C);
+		if (R > 0 && C > 0)
+		{
+			const UDecimal<2, 2>* srcData = src.data();
+#if UMAT_HAS_AVX512
+			const bool useAvx512 = (udec_effective_backend() == UDecBackend::Avx512);
+#endif
+			for (size_t r = 0; r < R; ++r)
+			{
+				const UDecimal<2, 2>* srcRow = srcData + r * C;
+				int32_t* dstRow = out.rowPtr(r);
+#if UMAT_HAS_AVX512
+				if (useAvx512)
+				{
+					umat_detail::umat_unpack_udec2_avx512(srcRow, dstRow, C);
+				}
+				else
+#endif
+				{
+					for (size_t c = 0; c < C; ++c)
+						dstRow[c] = umat_detail::udec2_to_tick32_scalar(srcRow[c]);
+				}
+			}
+		}
+		if (packAsRhs) out.packForRhs();
+		return out;
+	}
+
+	[[nodiscard]] UMatrix<2, 2> toMatrix() const
+	{
+		UMatrix<2, 2> out(m_rows, m_cols);
+		if (m_rows > 0 && m_cols > 0)
+		{
+			UDecimal<2, 2>* dstData = out.data();
+			for (size_t r = 0; r < m_rows; ++r)
+			{
+				const int32_t* srcRow = rowPtr(r);
+				UDecimal<2, 2>* dstRow = dstData + r * m_cols;
+				for (size_t c = 0; c < m_cols; ++c)
+					dstRow[c] = umat_detail::udec2_from_tick32_scalar(srcRow[c]);
+			}
+		}
+		return out;
+	}
+
+	[[nodiscard]] size_t rows() const noexcept { return m_rows; }
+	[[nodiscard]] size_t cols() const noexcept { return m_cols; }
+	[[nodiscard]] size_t rowStride() const noexcept { return m_rowStride; }
+	[[nodiscard]] bool empty() const noexcept { return m_rows == 0 || m_cols == 0; }
+	[[nodiscard]] size_t size() const noexcept { return m_rows * m_cols; }
+
+	[[nodiscard]] int32_t* data() noexcept { return m_ticks.data(); }
+	[[nodiscard]] const int32_t* data() const noexcept { return m_ticks.data(); }
+
+	[[nodiscard]] int32_t* rowPtr(size_t r) noexcept { return m_ticks.data() + r * m_rowStride; }
+	[[nodiscard]] const int32_t* rowPtr(size_t r) const noexcept { return m_ticks.data() + r * m_rowStride; }
+
+	[[nodiscard]] int32_t tickAt(size_t r, size_t c) const noexcept
+	{
+		return m_ticks.data()[r * m_rowStride + c];
+	}
+
+	[[nodiscard]] int32_t at(size_t r, size_t c) const
+	{
+		if (r >= m_rows || c >= m_cols)
+			throw std::out_of_range("UMatrixTick32::at: index out of range");
+		return m_ticks.data()[r * m_rowStride + c];
+	}
+
+	[[nodiscard]] UDecimal<2, 2> getDecimal(size_t r, size_t c) const
+	{
+		return umat_detail::udec2_from_tick32_scalar(at(r, c));
+	}
+
+	void setTick(size_t r, size_t c, int32_t tick)
+	{
+		if (r >= m_rows || c >= m_cols)
+			throw std::out_of_range("UMatrixTick32::setTick: index out of range");
+		m_ticks.data()[r * m_rowStride + c] = clampTick(tick);
+		invalidateRhsPanels();
+	}
+
+	void setDecimal(size_t r, size_t c, const UDecimal<2, 2>& v)
+	{
+		setTick(r, c, umat_detail::udec2_to_tick32_scalar(v));
+	}
+
+	void packForRhs()
+	{
+		if (m_rows == 0 || m_cols == 0)
+		{
+			invalidateRhsPanels();
+			return;
+		}
+#if !defined(__CUDA_ARCH__)
+		const UDecBackend eff = udec_effective_backend();
+#else
+		const int eff = 0;
+#endif
+		size_t pw = 0;
+#if UMAT_HAS_AVX512
+		if (eff == UDecBackend::Avx512) pw = 16;
+#endif
+#if UMAT_HAS_AVX2
+		if (pw == 0 && eff == UDecBackend::Avx2) pw = 8;
+#endif
+		(void)eff;
+		if (pw == 0)
+		{
+			invalidateRhsPanels();
+			return;
+		}
+		umat_detail::pack_tick_panels(m_ticks.data(), m_rows, m_cols, m_rowStride, pw, m_bPanels);
+		m_bPanelWidth = pw;
+	}
+
+	[[nodiscard]] bool isPackedForRhs() const noexcept
+	{
+		return m_bPanelWidth != 0 && m_bPanels.data() != nullptr;
+	}
+
+	[[nodiscard]] size_t packedPanelWidth() const noexcept { return m_bPanelWidth; }
+
+	[[nodiscard]] size_t packedPaddedCols() const noexcept
+	{
+		if (m_bPanelWidth == 0 || m_cols == 0) return 0;
+		return ((m_cols + m_bPanelWidth - 1) / m_bPanelWidth) * m_bPanelWidth;
+	}
+
+	[[nodiscard]] const int32_t* bPanelsData() const noexcept { return m_bPanels.data(); }
+
+	static void matMulWideInto(
+		const UMatrixTick32& a, const UMatrixTick32& b, UMatrix<6, 4>& out)
+	{
+		if (a.m_cols != b.m_rows || out.rows() != a.m_rows || out.cols() != b.m_cols)
+			throw std::invalid_argument("UMatrixTick32::matMulWideInto: dimension mismatch");
+		umat_detail::umat_tick32_matmul_wide_dispatch(
+			a.m_ticks.data(), a.m_rowStride,
+			b.m_ticks.data(), b.m_rowStride,
+			b.m_bPanels.data(), b.m_bPanelWidth,
+			out.data(), a.m_rows, a.m_cols, b.m_cols);
+	}
+
+	static void matMulWideInto(
+		const UMatrix<2, 2>& a, const UMatrixTick32& b, UMatrix<6, 4>& out)
+	{
+		if (a.cols() != b.m_rows || out.rows() != a.rows() || out.cols() != b.m_cols)
+			throw std::invalid_argument("UMatrixTick32::matMulWideInto: dimension mismatch");
+		const size_t M = a.rows();
+		const size_t K = a.cols();
+		const size_t N = b.m_cols;
+		if (M == 0 || N == 0) return;
+		if (K == 0)
+		{
+			const UDecimal<6, 4> zero{};
+			std::fill(out.data(), out.data() + umat_detail::checked_product(M, N), zero);
+			return;
+		}
+		const size_t aSize = umat_detail::checked_product(M, K);
+		umat_detail::AlignedInt32Buf aTicks(aSize);
+#if UMAT_HAS_AVX512
+		if (udec_effective_backend() == UDecBackend::Avx512)
+		{
+			umat_detail::umat_unpack_udec2_avx512(a.data(), aTicks.data(), aSize);
+		}
+		else
+#endif
+		{
+			const UDecimal<2, 2>* src = a.data();
+			int32_t* dst = aTicks.data();
+			for (size_t idx = 0; idx < aSize; ++idx)
+				dst[idx] = umat_detail::udec2_to_tick32_scalar(src[idx]);
+		}
+		umat_detail::umat_tick32_matmul_wide_dispatch(
+			aTicks.data(), K,
+			b.m_ticks.data(), b.m_rowStride,
+			b.m_bPanels.data(), b.m_bPanelWidth,
+			out.data(), M, K, N);
+	}
+
+	static void matVecWideInto(
+		const UMatrixTick32& a, const int32_t* xTicks, size_t xLen, UMatrix<6, 4>& out)
+	{
+		if (xLen != a.m_cols || out.rows() != a.m_rows || out.cols() != 1)
+			throw std::invalid_argument("UMatrixTick32::matVecWideInto: dimension mismatch");
+		if (xLen > 0 && xTicks == nullptr)
+			throw std::invalid_argument("UMatrixTick32::matVecWideInto: null xTicks");
+		if (a.m_rows == 0) return;
+		UDecimal<6, 4>* outData = out.data();
+		if (xLen == 0)
+		{
+			const UDecimal<6, 4> zero{};
+			std::fill(outData, outData + a.m_rows, zero);
+			return;
+		}
+		constexpr size_t kFold = 512;
+		for (size_t r = 0; r < a.m_rows; ++r)
+		{
+			const int32_t* row = a.rowPtr(r);
+			uint64_t posHi = 0, posLo = 0, negHi = 0, negLo = 0;
+			for (size_t k0 = 0; k0 < xLen; k0 += kFold)
+			{
+				const size_t kEnd = (k0 + kFold < xLen) ? (k0 + kFold) : xLen;
+				int64_t acc = 0;
+				for (size_t c = k0; c < kEnd; ++c)
+					acc += static_cast<int64_t>(row[c]) * static_cast<int64_t>(xTicks[c]);
+				if (acc > 0) umat_detail::add_u128(posHi, posLo, static_cast<uint64_t>(acc));
+				else if (acc < 0) umat_detail::add_u128(negHi, negLo, 0ULL - static_cast<uint64_t>(acc));
+			}
+			outData[r] = umat_detail::u128_signed_to_wide64(posHi, posLo, negHi, negLo);
+		}
+	}
+
+	static void matVecWideInto(
+		const UMatrixTick32& a, const UMatrixTick32& x, UMatrix<6, 4>& out)
+	{
+		if (x.m_rows != a.m_cols || x.m_cols != 1 || out.rows() != a.m_rows || out.cols() != 1)
+			throw std::invalid_argument("UMatrixTick32::matVecWideInto: dimension mismatch");
+		if (a.m_rows == 0) return;
+		if (x.m_rows == 0)
+		{
+			const UDecimal<6, 4> zero{};
+			std::fill(out.data(), out.data() + a.m_rows, zero);
+			return;
+		}
+		umat_detail::AlignedInt32Buf xContig(x.m_rows);
+		int32_t* xp = xContig.data();
+		for (size_t c = 0; c < x.m_rows; ++c)
+			xp[c] = x.tickAt(c, 0);
+		matVecWideInto(a, xp, x.m_rows, out);
+	}
+};
+#if defined(_MSC_VER)
+#  pragma warning(pop)
+#endif
+
+template <size_t L, size_t R>
+template <size_t L2, size_t R2, typename std::enable_if<L2 == 2 && R2 == 2, int>::type>
+inline UMatrixTick32 UMatrix<L, R>::freeze(bool packAsRhs) const
+{
+	return UMatrixTick32::fromMatrix(*this, packAsRhs);
+}
 
 #ifdef UMAT_HAS_AVX512
 #  undef UMAT_HAS_AVX512

@@ -161,8 +161,29 @@ static void runCase(const char* label, size_t M, size_t K, size_t N, UDecBackend
     std::sort(ms.begin(), ms.end());
     const double medianMs = ms[ms.size() / 2];
     const std::string sha = hashWideMatrix(C);
-    std::printf("%-18s %-6s %4zux%4zux%4zu  median=%9.3f ms  sha256=%s\n",
-        label, udec_backend_name(udec_effective_backend()), M, K, N, medianMs, sha.c_str());
+
+    // Frozen UMatrixTick32 (freeze once, reuse pre-packed panels)
+    UMatrixTick32 tA = A.freeze(false);
+    UMatrixTick32 tB = B.freeze(true);
+    UMatrix<2, 2>::WideMatrix Cfrozen(M, N);
+    UMatrixTick32::matMulWideInto(tA, tB, Cfrozen);
+    std::vector<double> fms;
+    fms.reserve(size_t(runs));
+    for (int r = 0; r < runs; ++r)
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        UMatrixTick32::matMulWideInto(tA, tB, Cfrozen);
+        const auto t1 = std::chrono::steady_clock::now();
+        fms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
+    std::sort(fms.begin(), fms.end());
+    const double frozenMs = fms[fms.size() / 2];
+    const std::string fsha = hashWideMatrix(Cfrozen);
+    const double speedup = (frozenMs > 0.0) ? (medianMs / frozenMs) : 0.0;
+    const bool shaMatch = (sha == fsha);
+    std::printf("%-14s %-6s %4zux%4zux%4zu  unfrozen=%8.3f ms  frozen=%8.3f ms  speedup=%5.2fx  sha=%s (%s)\n",
+        label, udec_backend_name(udec_effective_backend()), M, K, N,
+        medianMs, frozenMs, speedup, sha.c_str(), shaMatch ? "MATCH" : "MISMATCH");
 }
 
 static void runExtremeCancel(UDecBackend backend)
