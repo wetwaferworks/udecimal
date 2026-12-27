@@ -1,0 +1,98 @@
+# UDecimal
+
+Compact base-100 rolling fixed-point decimal library in C++17 (`UDecimal<N>`) with an exact rational companion (`UDecimalExact`), strict decimal parsing, residual-conserving updates, and opt-in **AVX-512** and **CUDA** acceleration backends.
+
+Portable scalar C++ is the **default**. Both AVX-512 and CUDA are strictly opt-in via CMake options and preprocessor macros.
+
+## Layout
+
+- `include/UDecimal.h` - Core `UDecimal<N>` (`uint8_t` limbs, `sizeof == 2*N + 1`, trivially copyable) and host-only `UDecimalExact`.
+- `include/UDecimal_avx512.h` - Opt-in (`UDEC_ENABLE_AVX512`) runtime CPUID+XGETBV selector (`Auto`, `Scalar`, `Avx512`), x86-64 AT&T inline-assembly ZMM kernels (GCC/Clang) and matching `_mm512_*` intrinsics (MSVC x64, where inline asm is forbidden; compiled without global `/arch:AVX512` so binaries remain safe on non-AVX-512 CPUs), plus safe scalar fallback.
+- `include/UDecimal_cuda.cuh` - Opt-in (`UDEC_ENABLE_CUDA`) CUDA kernels executing `UDecimal<2>` natively on GPU via `UDEC_HD`.
+- `src/udecimal_battery.cpp` - Portable console adversarial & fuzz test battery (1,502,819+ checks, 288,000 fuzz ops, portable pure-C++ 128-bit oracle, SHA-256 verification).
+- `cuda/udecimal_cuda_parity.cu` - Live GPU vs. CPU bit-exact parity harness (16,384 cases across 6 kernels, 98,304 checks).
+- `tools/run_parity.ps1` - Cross-compiler parity runner (MinGW `g++`, MSVC `cl.exe`, Clang, WSL `g++`, CUDA `nvcc`).
+- `tools/oracle_check.py` - Independent Python `fractions.Fraction` exact-rational oracle.
+- `CMakeLists.txt` / `CMakePresets.json` - Multi-compiler CMake support.
+
+## House Rules
+
+- Overflow saturates at the format maximum (`+-9999.9999` at `N = 2`).
+- Narrowing rounds half to even (RNE): multiply, divide, and parsing.
+- No negative zero: any result of zero clears the sign.
+- Division by zero saturates (`0 / 0 == 0`).
+- `++` / `--` step by `1.000...0`; `tickUp()` / `tickDown()` step by one smallest unit, crossing zero cleanly.
+- `uint8_t` base-100 limbs everywhere.
+- `bool` is excluded from the integral constructor; string constructors are `explicit` and throw `std::invalid_argument` on invalid text or `nullptr`.
+- Widths `N <= 1024` stay stack-only, `noexcept`, and CUDA-device compatible; widths `N > 1024` use a single heap scratch vector on the host so `UDecimal<20000>` multiply/divide run cleanly even on a 1 MB Windows default thread stack.
+- Opt-in AVX-512 operator hooks (`+`, `-`, `*`, `/`) are guarded with `if constexpr (N == 2)` so wider formats pay zero packing or stack overhead.
+
+## Build & Run (CMake Presets)
+
+```sh
+# Portable scalar default (GCC / MinGW)
+cmake --preset gcc-release && cmake --build --preset gcc-release
+./build/gcc-release/udecimal_battery
+
+# Opt-in AVX-512 inline assembly (runtime CPUID+XGETBV gated; safe on AVX2 CPUs)
+cmake --preset gcc-avx512 && cmake --build --preset gcc-avx512
+./build/gcc-avx512/udecimal_battery --backend avx512
+
+# Clang (scalar or opt-in AVX-512)
+cmake --preset clang-release && cmake --build --preset clang-release
+cmake --preset clang-avx512 && cmake --build --preset clang-avx512
+
+# MSVC (scalar, opt-in AVX-512 intrinsics without global /arch:AVX512, or CUDA)
+cmake --preset msvc-release && cmake --build --preset msvc-release
+cmake --preset msvc-avx512 && cmake --build --preset msvc-avx512
+cmake --preset msvc-cuda && cmake --build --preset msvc-cuda
+# Override GPU architecture as needed:
+cmake --preset msvc-cuda -DCMAKE_CUDA_ARCHITECTURES=89
+```
+
+## Battery Flags
+
+- `--backend auto|scalar|avx512` - Select runtime backend (automatically falls back to `Scalar` on CPUs without AVX-512F/DQ/BW/VL or OS ZMM state `XCR0 & 0xE6 == 0xE6`).
+- `--test-large-n` - Verify `UDecimal<20000>` multiply and divide (pair with a 1 MB stack limit to test stack safety).
+- `--quiet-hash` - Emit compact summary and SHA-256 digests for automated parity checks.
+- `--avx512-count <N>` - Number of elements in the 16-wide batch parity sweep (default `100000`).
+- `--dump <file>` - Write the full canonical transcript.
+- `--cases <file>` - Export arithmetic cases for `tools/oracle_check.py`.
+
+## Canonical Parity Digests
+
+- `TRANSCRIPT_SHA256=a03fc6e335ee5edf5af96c112d346a18e3f914e72abf70687f0aed490a896a61`
+- `BATCH_SHA256=f71f33226fed089383dec56ff5edd48d175386aae5bb850dbd49868dd1572fc0` (default `--avx512-count 100000`)
+- `CUDA_SHA256=e7565500784be234195975ea097ad50a4f4628311177054fd5655c4ce37e08a6` (16,384 cases x 6 kernels = 98,304 checks)
+
+Note: `UDecimal.h` intentionally differs from the legacy pre-review test transcript because `bool` is now excluded from `UDecimal(I v)`.
+
+## Verified Platforms (2026-12-26)
+
+| Platform / Compiler | Flags / Mode | Warnings | Result |
+| --- | --- | --- | --- |
+| Linux Xeon, GCC 14.2.0 | Scalar default (`-Wall -Wextra -Wpedantic`), 0 ZMM ops | 0 | `checks=1502819 fails=0` |
+| Linux Xeon, GCC 14.2.0 | Opt-in AVX-512 live ZMM (224 ZMM ops) | 0 | `checks=1502820 fails=0` |
+| Linux Xeon, Clang 19.1.7 | Scalar default & Opt-in AVX-512 live ZMM | 0 | Bit-exact match |
+| Linux Xeon, GCC & Clang | ASan + UBSan (AVX-512 ON, `--avx512-count 10000`) | 0 | 0 findings |
+| Windows i5-12450H, MinGW GCC 16.2.0 | Scalar (1 MB stack `--test-large-n`) & AVX-512 fallback | 0 | Bit-exact match |
+| Windows i5-12450H, MSVC 19.52 | Scalar (`/W4`, 1 MB stack) & AVX-512 fallback (no `/arch:AVX512`) | 0 | Bit-exact match |
+| Windows WSL Ubuntu, GCC 13.3.0 | Scalar (1 MB stack `ulimit -s 1024`, `--test-large-n`) | 0 | Bit-exact match |
+| Windows RTX 3050 Ti (`sm_86`), NVCC 13.5 | CUDA 6 kernels vs CPU `UDecimal<2>` | 0 | `checks=98304 fails=0` |
+
+## Practical Tradeoffs (Base-100 Fixed-Point vs. LLM Weights)
+
+As documented in Helium's senior C/C++ review:
+
+- **Where `UDecimal` shines:** Deterministic financial/accounting ledgers, exact decimal accumulation, compiler-independent golden-reference arithmetic, and residual-conserving verification baselines where exact base-10 behavior matters more than raw bit density.
+- **Where it does not fit directly:** Production LLM weight storage or inner-loop GEMV/GEMM. Each `uint8_t` base-100 limb stores `log2(100) ~= 6.64` bits instead of `8` (~17% bit-density loss), `sizeof(UDecimal<2>) == 5` is non-power-of-two aligned, uniform fixed-point resolution spends equal budget near `9999` and near `0.0001`, and `UDecimalExact` allocates on the heap.
+- **How opt-in AVX-512 & CUDA help:** Batch conversion and arithmetic kernels (`udec2_add_batch`, `sub`, `mul`, `div`, `to_ticks`, `from_ticks`) amortize overhead across 16-wide ZMM lanes or thousands of GPU threads when batch base-100 processing is needed, while live LLM weights should stay in packed power-of-two formats (such as NanoTensor/int4/int8 with block scales).
+
+## Credits
+
+- David Rittenhouse - Jaydee Wetwork
+- ELFIE - Meta Muse Wonder AI
+- GIZMO - OpenAI ChatGPT Sol 6.2
+- GADGET - OpenAI ChatGPT Astra 6.3
+- CORTANA - Grok Bot by SpaceX SI
+- HELIUM - Google Gemini

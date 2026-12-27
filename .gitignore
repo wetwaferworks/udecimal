@@ -1,0 +1,11 @@
+build/
+out/
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+cases.txt
+*.log

@@ -1,0 +1,1173 @@
+// udecimal_battery.cpp
+// Portable console adversarial & fuzz test battery for UDecimal.h.
+// Compiles cleanly under MSVC (/W4), GCC (-Wall -Wextra -Wpedantic), and Clang.
+//
+// Flags:
+//   --backend auto|scalar|avx512  Force runtime backend (when UDEC_ENABLE_AVX512 is on)
+//   --quiet-hash                  Print compact summary + SHA-256 only
+//   --dump <path>                 Write full canonical transcript to <path>
+//   --cases <path>                Write arithmetic cases for Python oracle_check.py
+//   --test-large-n                Run UDecimal<20000> multiply & divide stack check
+//   --avx512-count <N>            Batch parity count for Section [6] (default: 100000)
+//
+// Credits:
+// David Rittenhouse - Jaydee Wetwork
+// ELFIE - Meta Muse Wonder AI
+// GIZMO - OpenAI ChatGPT Sol 6.2
+// GADGET - OpenAI ChatGPT Astra 6.3
+// CORTANA - Grok Bot by SpaceX SI
+// HELIUM - Google Gemini
+
+#include "UDecimal.h"
+#ifndef UDEC_ENABLE_AVX512
+#  include "UDecimal_avx512.h"
+#endif
+
+#include <chrono>
+#include <climits>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+// ---------- Minimal portable SHA-256 ----------
+struct Sha256
+{
+	uint32_t h[8] = {
+		0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+		0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+	};
+	uint64_t len = 0;
+	uint8_t buf[64]{};
+	size_t bl = 0;
+
+	static uint32_t ro(uint32_t x, int n) noexcept { return (x >> n) | (x << (32 - n)); }
+	void block(const uint8_t* p) noexcept
+	{
+		static const uint32_t k[64] = {
+			0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+			0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+			0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+			0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+			0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+			0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+			0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+			0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+		};
+		uint32_t w[64];
+		for (int i = 0; i < 16; ++i)
+			w[i] = (uint32_t(p[4 * i]) << 24) | (uint32_t(p[4 * i + 1]) << 16)
+				| (uint32_t(p[4 * i + 2]) << 8) | uint32_t(p[4 * i + 3]);
+		for (int i = 16; i < 64; ++i)
+		{
+			uint32_t s0 = ro(w[i - 15], 7) ^ ro(w[i - 15], 18) ^ (w[i - 15] >> 3);
+			uint32_t s1 = ro(w[i - 2], 17) ^ ro(w[i - 2], 19) ^ (w[i - 2] >> 10);
+			w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+		}
+		uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+		for (int i = 0; i < 64; ++i)
+		{
+			uint32_t S1 = ro(e, 6) ^ ro(e, 11) ^ ro(e, 25);
+			uint32_t ch = (e & f) ^ (~e & g);
+			uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+			uint32_t S0 = ro(a, 2) ^ ro(a, 13) ^ ro(a, 22);
+			uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+			uint32_t t2 = S0 + mj;
+			hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+		}
+		h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+		h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+	}
+	void update(const void* data, size_t n) noexcept
+	{
+		const uint8_t* p = static_cast<const uint8_t*>(data);
+		for (size_t i = 0; i < n; ++i)
+		{
+			buf[bl++] = p[i];
+			++len;
+			if (bl == 64) { block(buf); bl = 0; }
+		}
+	}
+	void update(const std::string& s) noexcept { update(s.data(), s.size()); }
+	std::string hex()
+	{
+		uint64_t bits = len * 8ULL;
+		buf[bl++] = 0x80u;
+		if (bl > 56) { while (bl < 64) buf[bl++] = 0; block(buf); bl = 0; }
+		while (bl < 56) buf[bl++] = 0;
+		for (int i = 7; i >= 0; --i) buf[bl++] = static_cast<uint8_t>(bits >> (8 * i));
+		block(buf);
+		char out[65];
+		for (int i = 0; i < 8; ++i) std::snprintf(out + 8 * i, 9, "%08x", h[i]);
+		return std::string(out, 64);
+	}
+};
+
+// ---------- Portable unsigned/signed 128-bit integer (no __int128 needed) ----------
+struct U128
+{
+	uint64_t lo = 0;
+	uint64_t hi = 0;
+
+	U128() = default;
+	U128(uint64_t l, uint64_t h = 0) : lo(l), hi(h) {}
+
+	bool isZero() const noexcept { return lo == 0 && hi == 0; }
+	bool operator==(const U128& o) const noexcept { return lo == o.lo && hi == o.hi; }
+	bool operator!=(const U128& o) const noexcept { return !(*this == o); }
+	bool operator<(const U128& o) const noexcept { return hi != o.hi ? hi < o.hi : lo < o.lo; }
+	bool operator>(const U128& o) const noexcept { return o < *this; }
+	bool operator<=(const U128& o) const noexcept { return !(o < *this); }
+	bool operator>=(const U128& o) const noexcept { return !(*this < o); }
+
+	U128 operator+(const U128& o) const noexcept
+	{
+		uint64_t nl = lo + o.lo;
+		uint64_t c = (nl < lo) ? 1ULL : 0ULL;
+		return U128(nl, hi + o.hi + c);
+	}
+	U128 operator-(const U128& o) const noexcept
+	{
+		uint64_t nl = lo - o.lo;
+		uint64_t b = (lo < o.lo) ? 1ULL : 0ULL;
+		return U128(nl, hi - o.hi - b);
+	}
+	U128 operator<<(int s) const noexcept
+	{
+		if (s == 0) return *this;
+		if (s >= 128) return U128(0, 0);
+		if (s >= 64) return U128(0, lo << (s - 64));
+		return U128(lo << s, (hi << s) | (lo >> (64 - s)));
+	}
+	U128 operator>>(int s) const noexcept
+	{
+		if (s == 0) return *this;
+		if (s >= 128) return U128(0, 0);
+		if (s >= 64) return U128(hi >> (s - 64), 0);
+		return U128((lo >> s) | (hi << (64 - s)), hi >> s);
+	}
+	static U128 mul64(uint64_t a, uint64_t b) noexcept
+	{
+		uint64_t a0 = a & 0xFFFFFFFFULL, a1 = a >> 32;
+		uint64_t b0 = b & 0xFFFFFFFFULL, b1 = b >> 32;
+		uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+		uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+		uint64_t lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+		uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+		return U128(lo, hi);
+	}
+	U128 operator*(const U128& o) const noexcept
+	{
+		U128 r = mul64(lo, o.lo);
+		r.hi += lo * o.hi + hi * o.lo;
+		return r;
+	}
+	static void divmod(U128 a, U128 b, U128& q, U128& r) noexcept
+	{
+		q = U128(0, 0);
+		r = U128(0, 0);
+		for (int i = 127; i >= 0; --i)
+		{
+			r = r << 1;
+			uint64_t bit = (i >= 64) ? ((a.hi >> (i - 64)) & 1ULL) : ((a.lo >> i) & 1ULL);
+			r.lo |= bit;
+			if (r >= b)
+			{
+				r = r - b;
+				if (i >= 64) q.hi |= (1ULL << (i - 64));
+				else q.lo |= (1ULL << i);
+			}
+		}
+	}
+	U128 operator/(const U128& o) const noexcept { U128 q, r; divmod(*this, o, q, r); return q; }
+	U128 operator%(const U128& o) const noexcept { U128 q, r; divmod(*this, o, q, r); return r; }
+};
+
+struct I128
+{
+	U128 mag{};
+	bool neg = false;
+
+	I128() = default;
+	I128(int64_t v)
+	{
+		if (v < 0) { neg = true; mag = U128(0ULL - static_cast<uint64_t>(v), 0); }
+		else { neg = false; mag = U128(static_cast<uint64_t>(v), 0); }
+	}
+	I128(int v) : I128(static_cast<int64_t>(v)) {}
+	I128(unsigned int v) : mag(static_cast<uint64_t>(v), 0), neg(false) {}
+	I128(unsigned long long v) : mag(static_cast<uint64_t>(v), 0), neg(false) {}
+	I128(U128 m, bool n) : mag(m), neg(n && !m.isZero()) {}
+
+	bool isZero() const noexcept { return mag.isZero(); }
+	I128 operator-() const noexcept { return I128(mag, !neg); }
+	bool operator==(const I128& o) const noexcept { return neg == o.neg && mag == o.mag; }
+	bool operator!=(const I128& o) const noexcept { return !(*this == o); }
+	bool operator<(const I128& o) const noexcept
+	{
+		if (neg != o.neg) return neg;
+		return neg ? (mag > o.mag) : (mag < o.mag);
+	}
+	bool operator>(const I128& o) const noexcept { return o < *this; }
+	bool operator<=(const I128& o) const noexcept { return !(o < *this); }
+	bool operator>=(const I128& o) const noexcept { return !(*this < o); }
+	I128 operator+(const I128& o) const noexcept
+	{
+		if (neg == o.neg) return I128(mag + o.mag, neg);
+		if (mag >= o.mag) return I128(mag - o.mag, neg);
+		return I128(o.mag - mag, o.neg);
+	}
+	I128 operator-(const I128& o) const noexcept { return *this + (-o); }
+	I128 operator*(const I128& o) const noexcept { return I128(mag * o.mag, neg != o.neg); }
+	I128 operator/(const I128& o) const noexcept { return I128(mag / o.mag, neg != o.neg); }
+	I128 operator%(const I128& o) const noexcept { return I128(mag % o.mag, neg); }
+};
+
+static std::string u128str(U128 u)
+{
+	if (u.isZero()) return "0";
+	std::string s;
+	U128 ten(10, 0);
+	while (!u.isZero())
+	{
+		U128 q, r;
+		U128::divmod(u, ten, q, r);
+		s.push_back(static_cast<char>('0' + r.lo));
+		u = q;
+	}
+	std::reverse(s.begin(), s.end());
+	return s;
+}
+
+static I128 ipow128(uint64_t b, int e)
+{
+	U128 r(1, 0), base(b, 0);
+	while (e-- > 0) r = r * base;
+	return I128(r, false);
+}
+
+// ---------- Independent Oracle ----------
+template <size_t N>
+struct Oracle
+{
+	static I128 scale() { return ipow128(100, static_cast<int>(N)); }
+	static I128 maxT() { return ipow128(100, static_cast<int>(2 * N)) - I128(1); }
+	static std::string fmt(I128 t)
+	{
+		U128 sc = scale().mag;
+		U128 ip, fp;
+		U128::divmod(t.mag, sc, ip, fp);
+		std::string a = u128str(ip);
+		std::string b = u128str(fp);
+		while (b.size() < 2 * N) b.insert(b.begin(), '0');
+		return (t.neg && !t.mag.isZero() ? "-" : "") + a + "." + b;
+	}
+	static U128 rneMag(U128 p, U128 q)
+	{
+		U128 fl, r;
+		U128::divmod(p, q, fl, r);
+		U128 twice = r << 1;
+		if (twice > q || (twice == q && (fl.lo & 1ULL))) fl = fl + U128(1, 0);
+		return fl;
+	}
+	static I128 sat(I128 t)
+	{
+		I128 m = maxT();
+		if (t > m) return m;
+		if (t < -m) return -m;
+		return t;
+	}
+	static I128 add(I128 a, I128 b) { return sat(a + b); }
+	static I128 mul(I128 a, I128 b)
+	{
+		U128 m = rneMag(a.mag * b.mag, scale().mag);
+		return sat(I128(m, a.neg != b.neg));
+	}
+	static I128 div(I128 a, I128 b)
+	{
+		if (b.isZero()) { if (a.isZero()) return I128(0); return a.neg ? -maxT() : maxT(); }
+		U128 p = a.mag * scale().mag;
+		U128 m = rneMag(p, b.mag);
+		return sat(I128(m, a.neg != b.neg));
+	}
+	static bool parse(const std::string& s, I128& out)
+	{
+		size_t i = 0; bool neg = false;
+		if (!s.empty() && (s[0] == '+' || s[0] == '-')) { neg = (s[0] == '-'); ++i; }
+		std::string ip, fp; bool point = false;
+		for (; i < s.size(); ++i)
+		{
+			char c = s[i];
+			if (c == '.' && !point) { point = true; continue; }
+			if (c < '0' || c > '9') return false;
+			(point ? fp : ip).push_back(c);
+		}
+		if (ip.empty() && fp.empty()) return false;
+		U128 v(0, 0), mx = maxT().mag, mx1 = mx + U128(1, 0), ten(10, 0);
+		bool big = false;
+		for (char c : ip)
+		{
+			v = v * ten + U128(static_cast<uint64_t>(c - '0'), 0);
+			if (v > mx) { big = true; v = mx1; }
+		}
+		U128 t = big ? (mx1 * scale().mag) : (v * scale().mag);
+		std::string f = fp;
+		while (f.size() < 2 * N) f.push_back('0');
+		U128 fr(0, 0);
+		for (size_t k = 0; k < 2 * N; ++k) fr = fr * ten + U128(static_cast<uint64_t>(f[k] - '0'), 0);
+		t = t + fr;
+		if (f.size() > 2 * N)
+		{
+			char g = f[2 * N]; bool sticky = false;
+			for (size_t k = 2 * N + 1; k < f.size(); ++k) if (f[k] != '0') sticky = true;
+			if (g > '5' || (g == '5' && (sticky || (t.lo & 1ULL)))) t = t + U128(1, 0);
+		}
+		if (t > mx) t = mx;
+		out = I128(t, neg);
+		return true;
+	}
+};
+
+// ---------- Global test counters & transcript ----------
+static long checks = 0, fails = 0, fuzzops = 0;
+static std::string transcript;
+static std::ofstream casesOut;
+static bool quietHash = false;
+
+static void logline(const std::string& s) { transcript += s; transcript += '\n'; }
+static void expect(bool ok, const std::string& what)
+{
+	++checks;
+	if (!ok) { ++fails; if (fails <= 40) std::printf("  FAIL: %s\n", what.c_str()); }
+}
+static void eq_s(const std::string& got, const std::string& want, const std::string& what)
+{
+	expect(got == want, what + " got " + got + " want " + want);
+	logline(what + " = " + got);
+}
+
+template <size_t N> static I128 ticksOf(const UDecimal<N>& v)
+{
+	I128 t;
+	if (!Oracle<N>::parse(v.toString(), t)) { std::printf("decode fail\n"); std::exit(2); }
+	return t;
+}
+template <size_t N> static UDecimal<N> fromTicks(I128 t) { return UDecimal<N>(Oracle<N>::fmt(t)); }
+
+template <size_t N> static void inv(const UDecimal<N>& v, const std::string& where)
+{
+	++checks;
+	if (v.isZero() && v.getSign()) { ++fails; std::printf("  FAIL negative zero at %s\n", where.c_str()); }
+	std::string s = v.toString();
+	if (s.size() >= 2 && s[0] == '-' && s[1] == '0' && s.find_first_not_of("0.", 1) == std::string::npos)
+	{
+		++fails; std::printf("  FAIL printed -0 at %s: %s\n", where.c_str(), s.c_str());
+	}
+}
+
+// ---------- Compile-time API contracts (Helium review fixes) ----------
+template <size_t N>
+static void checkStaticContracts()
+{
+	static_assert(sizeof(UDecimal<N>) == 2 * N + 1, "UDecimal layout must remain 2*N+1 bytes");
+	static_assert(std::is_trivially_copyable<UDecimal<N>>::value, "UDecimal must be trivially copyable");
+	static_assert(std::is_nothrow_default_constructible<UDecimal<N>>::value, "default ctor must be noexcept");
+	static_assert(!std::is_constructible<UDecimal<N>, bool>::value, "bool must be excluded from integral ctor");
+	static_assert(!std::is_convertible<const char*, UDecimal<N>>::value, "const char* ctor must be explicit");
+	static_assert(!std::is_convertible<std::string, UDecimal<N>>::value, "std::string ctor must be explicit");
+	UDecimal<N> a, b;
+	static_assert(noexcept(a.isZero()), "isZero noexcept");
+	static_assert(noexcept(a.getSign()), "getSign noexcept");
+	static_assert(noexcept(a == b), "operator== noexcept");
+	static_assert(noexcept(a < b), "operator< noexcept");
+	static_assert(noexcept(a + b), "operator+ noexcept");
+	static_assert(noexcept(a - b), "operator- noexcept");
+	static_assert(noexcept(a * b) == (N <= 1024), "operator* noexcept iff stack-sized");
+	static_assert(noexcept(a / b) == (N <= 1024), "operator/ noexcept iff stack-sized");
+	static_assert(noexcept(a.tickUp()), "tickUp noexcept");
+	static_assert(noexcept(a.tickDown()), "tickDown noexcept");
+	static_assert(noexcept(++a), "operator++ noexcept");
+	static_assert(noexcept(--a), "operator-- noexcept");
+	(void)a; (void)b;
+}
+
+// ---------- Section [1]: House rules & edge cases ----------
+template <size_t N>
+static void directed()
+{
+	typedef UDecimal<N> D;
+	checkStaticContracts<N>();
+	const std::string tag = "N=" + std::to_string(N) + " ";
+	auto P = [](const std::string& s) { return D(s).toString(); };
+	std::string z = Oracle<N>::fmt(0);
+	std::string mx = Oracle<N>::fmt(Oracle<N>::maxT());
+	std::string nmx = Oracle<N>::fmt(-Oracle<N>::maxT());
+	std::string tick = Oracle<N>::fmt(1);
+	std::string ntick = Oracle<N>::fmt(-1);
+	auto eq = [&](const std::string& got, const std::string& want, const std::string& what) {
+		expect(got == want, tag + what + " got " + got + " want " + want);
+		logline(tag + what + " = " + got);
+	};
+
+	eq(D().toString(), z, "default");
+	eq(P("-0"), z, "parse -0");
+	eq(P("-0.0000"), z, "parse -0.0000");
+	eq(P("+0"), z, "parse +0");
+	eq(P(".5"), Oracle<N>::fmt(Oracle<N>::scale() / I128(2)), "parse .5");
+	eq(P("5."), Oracle<N>::fmt(I128(5) * Oracle<N>::scale()), "parse 5.");
+	eq(P("-.5"), Oracle<N>::fmt(-(Oracle<N>::scale() / I128(2))), "parse -.5");
+	eq(P("000000000000000000000.5"), Oracle<N>::fmt(Oracle<N>::scale() / I128(2)), "leading zeros");
+	eq(P("000000000000000000099.25"), Oracle<N>::fmt(I128(99) * Oracle<N>::scale() + Oracle<N>::scale() / I128(4)), "leading zeros 99.25");
+
+	// Negative zero traps
+	eq((D("0") * D("-1")).toString(), z, "0 * -1");
+	eq((D("-1") * D("0")).toString(), z, "-1 * 0");
+	eq((D("-0") / D("1")).toString(), z, "-0 / 1");
+	eq((D("0") / D("-0")).toString(), z, "0 / -0");
+	eq((D("0") - D("0")).toString(), z, "0 - 0");
+	eq((D("0") - D("-0")).toString(), z, "0 - -0");
+	eq((D("-0") + D("-0")).toString(), z, "-0 + -0");
+	eq((-D("0")).toString(), z, "-(0)");
+	eq((D(tick) * D("-0.5")).toString(), z, "tick * -0.5 (tie to even zero)");
+	eq((D(ntick) + D(tick)).toString(), z, "-tick + tick");
+	eq((D(tick) + D(ntick)).toString(), z, "tick + -tick");
+
+	// Saturation
+	eq((D(mx) + D(tick)).toString(), mx, "max + tick");
+	eq((D(nmx) - D(tick)).toString(), nmx, "-max - tick");
+	eq((D(mx) + D(mx)).toString(), mx, "max + max");
+	eq((D(nmx) + D(nmx)).toString(), nmx, "-max + -max");
+	eq((D(mx) - D(nmx)).toString(), mx, "max - -max");
+	eq((D(mx) * D(mx)).toString(), mx, "max * max");
+	eq((D(nmx) * D(mx)).toString(), nmx, "-max * max");
+	eq((D(mx) / D(tick)).toString(), mx, "max / tick");
+	eq((D(nmx) / D(tick)).toString(), nmx, "-max / tick");
+	eq((D(mx) / D(ntick)).toString(), nmx, "max / -tick");
+
+	// Division by zero
+	eq((D("1.5") / D("0")).toString(), mx, "1.5/0");
+	eq((D("-1.5") / D("0")).toString(), nmx, "-1.5/0");
+	eq((D("-1.5") / D("-0")).toString(), nmx, "-1.5/-0");
+	eq((D("0") / D("0")).toString(), z, "0/0");
+	eq((D("1") / D(tick)).toString(), Oracle<N>::fmt(Oracle<N>::sat(Oracle<N>::scale() * Oracle<N>::scale())), "1/tick");
+
+	// Integer conversions (bool deliberately excluded per Helium review)
+	eq(D(0).toString(), z, "int 0");
+	eq(D(-0).toString(), z, "int -0");
+	eq(D(INT_MIN).toString(), Oracle<N>::fmt(Oracle<N>::sat(I128(static_cast<int64_t>(INT_MIN)) * Oracle<N>::scale())), "INT_MIN");
+	eq(D(LLONG_MIN).toString(), Oracle<N>::fmt(Oracle<N>::sat(I128(static_cast<int64_t>(LLONG_MIN)) * Oracle<N>::scale())), "LLONG_MIN");
+	eq(D(ULLONG_MAX).toString(), Oracle<N>::fmt(Oracle<N>::sat(I128(static_cast<unsigned long long>(ULLONG_MAX)) * Oracle<N>::scale())), "ULLONG_MAX");
+	eq(D(UINT_MAX).toString(), Oracle<N>::fmt(Oracle<N>::sat(I128(UINT_MAX) * Oracle<N>::scale())), "UINT_MAX");
+	eq(D(static_cast<signed char>(-128)).toString(), Oracle<N>::fmt(Oracle<N>::sat(I128(-128) * Oracle<N>::scale())), "signed char -128");
+	eq(D(static_cast<uint8_t>(255)).toString(), Oracle<N>::fmt(Oracle<N>::sat(I128(255u) * Oracle<N>::scale())), "uint8_t 255");
+	eq(D(42).toString(), Oracle<N>::fmt(I128(42) * Oracle<N>::scale()), "int 42");
+	eq(D(-42).toString(), Oracle<N>::fmt(I128(-42) * Oracle<N>::scale()), "int -42");
+
+	// Layout & memcpy roundtrip
+	expect(sizeof(D) == 2 * N + 1, tag + "sizeof == 2N+1");
+	expect(std::is_trivially_copyable<D>::value, tag + "trivially copyable");
+	{ D a("-12.34"), b; std::memcpy(&b, &a, sizeof(D)); eq(b.toString(), a.toString(), "memcpy copy"); }
+	{ D a("-12.34"); (void)ticksOf(a); }
+}
+
+// ---------- Section [2]: Odometer & operator crossings ----------
+template <size_t N>
+static void odometerAndAliasing()
+{
+	typedef UDecimal<N> D;
+	const std::string tag = "N=" + std::to_string(N) + " ";
+	auto P = [](const std::string& s) { return D(s).toString(); };
+	std::string z = Oracle<N>::fmt(0);
+	std::string mx = Oracle<N>::fmt(Oracle<N>::maxT());
+	std::string nmx = Oracle<N>::fmt(-Oracle<N>::maxT());
+	std::string tick = Oracle<N>::fmt(1);
+	std::string ntick = Oracle<N>::fmt(-1);
+	auto eq = [&](const std::string& got, const std::string& want, const std::string& what) {
+		expect(got == want, tag + what + " got " + got + " want " + want);
+		logline(tag + what + " = " + got);
+	};
+
+	{ D a(ntick); ++a; eq(a.toString(), Oracle<N>::fmt(Oracle<N>::scale() - I128(1)), "++(-tick)"); }
+	{ D a(tick); --a; eq(a.toString(), Oracle<N>::fmt(I128(1) - Oracle<N>::scale()), "--(tick)"); }
+	{ D a("-0.5"); ++a; eq(a.toString(), Oracle<N>::fmt(Oracle<N>::scale() / I128(2)), "++(-0.5)"); }
+	{ D a("0.5"); --a; eq(a.toString(), Oracle<N>::fmt(-(Oracle<N>::scale() / I128(2))), "--(0.5)"); }
+	{ D a; --a; eq(a.toString(), "-1." + z.substr(2), "--(0)"); }
+	{ D a(ntick); a.tickUp(); eq(a.toString(), z, "tickUp(-tick)"); }
+	{ D a; a.tickDown(); eq(a.toString(), ntick, "tickDown(0)"); }
+	{ D a(ntick); D b = a; b.tickUp().tickUp(); eq(b.toString(), tick, "-tick tickUp twice"); }
+	{ D a("1.25"); D b = a++; eq(b.toString(), P("1.25"), "postfix++ old"); eq(a.toString(), P("2.25"), "postfix++ new"); }
+	{ D a("1.25"); D& b = ++a; eq(b.toString(), P("2.25"), "prefix++ new"); expect(&b == &a, tag + "prefix++ returns self"); }
+	{ D a("1.25"); D b = a--; eq(b.toString(), P("1.25"), "postfix-- old"); eq(a.toString(), P("0.25"), "postfix-- new"); }
+	{ D a("1.25"); D& b = --a; eq(b.toString(), P("0.25"), "prefix-- new"); expect(&b == &a, tag + "prefix-- returns self"); }
+	{ D a(mx); ++a; eq(a.toString(), mx, "++max"); a.tickUp(); eq(a.toString(), mx, "tickUp max"); }
+	{ D a(nmx); --a; eq(a.toString(), nmx, "-- -max"); a.tickDown(); eq(a.toString(), nmx, "tickDown -max"); }
+	{ D a(mx); D b = a++; eq(b.toString(), mx, "postfix++ max returns max"); eq(a.toString(), mx, "postfix++ max stays"); }
+
+	{ D a("3.5"); a += a; eq(a.toString(), P("7"), "a += a"); }
+	{ D a("3.5"); a -= a; eq(a.toString(), z, "a -= a"); }
+	{ D a("-3.5"); a -= a; eq(a.toString(), z, "neg a -= a"); }
+	{ D a("3.5"); a *= a; eq(a.toString(), P("12.25"), "a *= a"); }
+	{ D a("-3.5"); a *= a; eq(a.toString(), P("12.25"), "neg a *= a"); }
+	{ D a("3.5"); a /= a; eq(a.toString(), P("1"), "a /= a"); }
+	{ D a("-3.5"); a /= a; eq(a.toString(), P("1"), "neg a /= a"); }
+	{ D a; a /= a; eq(a.toString(), z, "0 a /= a"); }
+	{ D a(mx); a += a; eq(a.toString(), mx, "max a += a"); }
+	{ D a(mx); a *= a; eq(a.toString(), mx, "max a *= a"); }
+}
+
+// ---------- Section [3]: Strict parser & stream extraction ----------
+template <size_t N>
+static void parseTests()
+{
+	typedef UDecimal<N> D;
+	const std::string tag = "N=" + std::to_string(N) + " ";
+	const char* bad[] = {
+		"", "+", "-", ".", "+.", "-.", "1e5", " 1", "1 ", "1_000", "+-1", "-+1",
+		"1.2.3", "abc", "1,5", "0x10", "--1", "1-", "5..", "..5", "1. 2", "\t1", "1\n", "nan", "inf"
+	};
+	for (const char* b : bad)
+	{
+		bool threw = false;
+		try { D d(b); (void)d; } catch (const std::invalid_argument&) { threw = true; } catch (...) {}
+		expect(threw, tag + "ctor rejects [" + b + "]");
+		D dest("7.25");
+		bool ok = D::tryParse(std::string(b), dest);
+		expect(!ok && dest.toString() == D("7.25").toString(), tag + "tryParse preserves [" + b + "]");
+		std::istringstream in{std::string(b)};
+		D sd("7.25");
+		in >> sd;
+		bool empty = std::string(b).find_first_not_of(" \t\n") == std::string::npos;
+		if (!empty)
+		{
+			logline(tag + "stream [" + std::string(b) + "] -> " + sd.toString() + (in.fail() ? " fail" : " ok"));
+			if (in.fail()) expect(sd.toString() == D("7.25").toString(), tag + "operator>> preserves [" + b + "]");
+		}
+		logline(tag + "reject [" + b + "] threw=" + (threw ? "1" : "0"));
+	}
+	{ D d; bool threw = false; try { d = D(static_cast<const char*>(nullptr)); } catch (const std::invalid_argument&) { threw = true; } expect(threw, tag + "nullptr ctor throws"); }
+	{ D dest("7.25"); expect(!D::tryParse(static_cast<const char*>(nullptr), dest) && dest.toString() == D("7.25").toString(), tag + "tryParse nullptr"); }
+
+	std::string mx = Oracle<N>::fmt(Oracle<N>::maxT());
+	std::string allnines(2 * N, '9');
+	std::string half = allnines + "." + allnines + "5";
+	I128 t; Oracle<N>::parse(half, t);
+	expect(D(half).toString() == Oracle<N>::fmt(t), tag + "parse half saturation");
+	expect(D("-" + half).toString() == Oracle<N>::fmt(-t), tag + "parse -half saturation");
+	logline(tag + "parse " + half + " = " + D(half).toString() + " / -" + D("-" + half).toString());
+
+	std::string just_below = allnines + "." + allnines + "49999999";
+	expect(D(just_below).toString() == mx, tag + "parse just below");
+	std::string over = "1" + std::string(2 * N, '0');
+	expect(D(over).toString() == mx, tag + "parse overflow integer");
+	expect(D("-" + over).toString() == Oracle<N>::fmt(-Oracle<N>::maxT()), tag + "parse negative overflow");
+
+	std::string tiny = "-0." + std::string(2 * N, '0') + "1";
+	expect(D(tiny).toString() == Oracle<N>::fmt(0) && !D(tiny).getSign(), tag + "tiny negative -> +0");
+	std::string tinyhalf = "-0." + std::string(2 * N - 1, '0') + "5";
+	I128 th; Oracle<N>::parse(tinyhalf, th);
+	expect(D(tinyhalf).toString() == Oracle<N>::fmt(th), tag + "negative half tick");
+	std::string sticky = "0." + std::string(2 * N - 1, '0') + "5000000000000000000001";
+	I128 ts; Oracle<N>::parse(sticky, ts);
+	expect(D(sticky).toString() == Oracle<N>::fmt(ts), tag + "sticky");
+	logline(tag + "sticky = " + D(sticky).toString() + " tinyhalf = " + D(tinyhalf).toString());
+
+	std::string lng = std::string(10000, '0') + "1.25";
+	expect(D(lng).toString() == D("1.25").toString(), tag + "10000 leading zeros");
+	std::string lng2 = "0." + std::string(10000, '0');
+	expect(D(lng2).toString() == Oracle<N>::fmt(0), tag + "10000 fraction zeros");
+	std::string lng3 = "0." + std::string(2 * N - 1, '0') + "5" + std::string(10000, '0') + "1";
+	I128 t3; Oracle<N>::parse(lng3, t3);
+	expect(D(lng3).toString() == Oracle<N>::fmt(t3), tag + "long sticky");
+	std::string lng4(10000, '9');
+	expect(D(lng4).toString() == mx, tag + "10000 nines saturates");
+	std::string lng5 = "1." + std::string(10000, '9');
+	I128 t5; Oracle<N>::parse(lng5, t5);
+	expect(D(lng5).toString() == Oracle<N>::fmt(t5), tag + "1.9999..");
+	logline(tag + "long = " + D(lng3).toString() + " " + D(lng5).toString());
+
+	{ std::istringstream in("   2.5"); D d; in >> d; logline(tag + "stream '   2.5' -> " + d.toString() + (in.fail() ? " fail" : " ok")); }
+	{ std::istringstream in("2.5"); D d; in >> d; expect(d.toString() == D("2.5").toString() && !in.fail(), tag + "stream 2.5"); }
+}
+
+template <size_t N>
+static void rneTests()
+{
+	typedef UDecimal<N> D;
+	const std::string tag = "N=" + std::to_string(N) + " ";
+	std::vector<std::string> lines;
+	for (int k = -6; k <= 6; ++k)
+	{
+		std::string a = Oracle<N>::fmt(I128(2 * k + 1));
+		D x(a), h("0.5");
+		D r = x * h;
+		I128 want = Oracle<N>::mul(I128(2 * k + 1), Oracle<N>::scale() / I128(2));
+		expect(r.toString() == Oracle<N>::fmt(want), tag + "tie mul");
+		D rn = (-x) * h;
+		expect(rn.toString() == Oracle<N>::fmt(-want), tag + "tie mul neg");
+		D q = x / D("2");
+		expect(q.toString() == Oracle<N>::fmt(want), tag + "tie div");
+		D qn = x / D("-2");
+		expect(qn.toString() == Oracle<N>::fmt(-want), tag + "tie div neg");
+		lines.push_back(a + "*0.5=" + r.toString() + " /2=" + q.toString() + " neg=" + rn.toString());
+	}
+	for (int k = -30; k <= 30; ++k)
+	{
+		for (int d = -7; d <= 7; ++d)
+		{
+			if (d == 0) continue;
+			D a = fromTicks<N>(I128(k)), b = fromTicks<N>(I128(d));
+			D q = a / b, m = a * b;
+			expect(q.toString() == Oracle<N>::fmt(Oracle<N>::div(I128(k), I128(d))), tag + "div small");
+			expect(m.toString() == Oracle<N>::fmt(Oracle<N>::mul(I128(k), I128(d))), tag + "mul small");
+		}
+	}
+	for (const auto& l : lines) logline(tag + "rne " + l);
+}
+
+// ---------- Section [4]: UDecimalExact & residual conservation ----------
+template <size_t N>
+static void exactTests()
+{
+	typedef UDecimal<N> D;
+	const std::string tag = "N=" + std::to_string(N) + " ";
+	eq_s(D("0.5").exact().toString(), "1/2", tag + "exact 0.5");
+	eq_s(D("-0.25").exact().toString(), "-1/4", tag + "exact -0.25");
+	eq_s(D("2").exact().toString(), "2", tag + "exact 2");
+	eq_s(D("-0").exact().toString(), "0", tag + "exact -0");
+	eq_s(UDecimalExact::fromDecimal("-.50").toString(), "-1/2", tag + "fromDecimal -.50");
+	eq_s(UDecimalExact::fromDecimal("5.").toString(), "5", tag + "fromDecimal 5.");
+	eq_s(UDecimalExact::fromDecimal("00012.34500").toString(), "2469/200", tag + "fromDecimal odd frac");
+	eq_s(UDecimalExact::fromDecimal("-0.000125").toString(), "-1/8000", tag + "fromDecimal -0.000125");
+	eq_s(D("1").divideExact(D("3")).toString(), "1/3", tag + "1/3 exact");
+	eq_s(D("-1").divideExact(D("3")).toString(), "-1/3", tag + "-1/3 exact");
+	eq_s(D("1").divideExact(D("-3")).toString(), "-1/3", tag + "1/-3 exact");
+	eq_s(D("0.1").multiplyExact(D("0.1")).toString(), "1/100", tag + "0.1*0.1 exact");
+	eq_s((UDecimalExact::fromDecimal("1") / UDecimalExact::fromDecimal("3") * UDecimalExact::fromDecimal("3")).toString(), "1", tag + "(1/3)*3");
+	eq_s((UDecimalExact::fromDecimal("2") / UDecimalExact::fromDecimal("4") + UDecimalExact::fromDecimal("-1") / UDecimalExact::fromDecimal("2")).toString(), "0", tag + "1/2 - 1/2");
+	eq_s((-UDecimalExact()).toString(), "0", tag + "-exact 0");
+
+	if (N == 2)
+	{
+		std::string big = std::string(1000, '0') + "12345." + std::string(995, '0') + "5";
+		auto ex1 = UDecimalExact::fromDecimal(big);
+		auto ex2 = UDecimalExact::fromDecimal("12345") + UDecimalExact::fromDecimal("0." + std::string(995, '0') + "5");
+		expect(ex1 == ex2, "linear fromDecimal 2000-digit exact equality");
+	}
+
+	{ bool threw = false; try { (void)D("1").divideExact(D("0")); } catch (const std::domain_error&) { threw = true; } expect(threw, tag + "divideExact by zero throws"); }
+	{ bool threw = false; try { (void)(UDecimalExact::fromDecimal("1") / UDecimalExact::fromDecimal("-0.0")); } catch (const std::domain_error&) { threw = true; } expect(threw, tag + "Exact / zero throws"); }
+	{ bool threw = false; try { (void)UDecimalExact::fromDecimal("1e3"); } catch (const std::invalid_argument&) { threw = true; } expect(threw, tag + "fromDecimal rejects exponent"); }
+	{ bool threw = false; try { (void)UDecimalExact::fromDecimal("."); } catch (const std::invalid_argument&) { threw = true; } expect(threw, tag + "fromDecimal rejects '.'"); }
+
+	UDecimalExact a = UDecimalExact::fromDecimal("-0.5"), b = UDecimalExact::fromDecimal("-0.25"), c = UDecimalExact::fromDecimal("0.125");
+	expect(a < b && b < c && c > a && a <= a && !(a > b) && a != b && b == UDecimalExact::fromDecimal("-1") / UDecimalExact::fromDecimal("4"), tag + "exact comparisons");
+
+	{
+		UDecimalExact s;
+		UDecimalExact prod = UDecimalExact::fromDecimal("1");
+		for (int k = 1; k <= 60; ++k)
+		{
+			UDecimalExact f = UDecimalExact::fromDecimal(std::to_string(k));
+			s += UDecimalExact::fromDecimal("1") / f;
+			prod *= f / (f + UDecimalExact::fromDecimal("1"));
+		}
+		logline(tag + "harmonic60 = " + s.toString() + " prod = " + prod.toString());
+		expect(prod.toString() == "1/61", tag + "telescoping product");
+		UDecimalExact back = s;
+		for (int k = 60; k >= 1; --k)
+			back -= UDecimalExact::fromDecimal("1") / UDecimalExact::fromDecimal(std::to_string(k));
+		expect(back.isZero() && !back.getSign(), tag + "harmonic unwinds to +0");
+	}
+
+	{ D out("7.25"); bool ok = D::tryAssignExact(D("1").divideExact(D("3")), out); expect(!ok && out.toString() == D("7.25").toString(), tag + "tryAssignExact 1/3 fails"); }
+	{ D out; bool ok = D::tryAssignExact(D("1").divideExact(D("4")), out); expect(ok && out.toString() == D("0.25").toString(), tag + "tryAssignExact 1/4 ok"); }
+	{ D out("7.25"); UDecimalExact over = D(Oracle<N>::fmt(Oracle<N>::maxT())).exact() + UDecimalExact::fromDecimal("1"); bool ok = D::tryAssignExact(over, out); expect(!ok && out.toString() == D("7.25").toString(), tag + "tryAssignExact overflow fails"); }
+	{ bool threw = false; try { (void)D::requireExact(D("1").divideExact(D("3"))); } catch (const std::range_error&) { threw = true; } expect(threw, tag + "requireExact 1/3 throws"); }
+	eq_s(D::requireExact(D("-2.5").exact()).toString(), D("-2.5").toString(), tag + "requireExact -2.5");
+
+	std::string halfTickPrefix = "0." + std::string(2 * N - 1, '0');
+	std::vector<std::string> qs = {
+		halfTickPrefix + "5", "-" + halfTickPrefix + "5", halfTickPrefix + "500001", halfTickPrefix + "499999",
+		"0." + std::string(2 * N, '0').replace(2 * N - 1, 1, "1") + "5", "1.5", "-1.5",
+		Oracle<N>::fmt(I128(1)) + "5",
+		Oracle<N>::fmt(I128(2)) + "5",
+		"-" + Oracle<N>::fmt(I128(2)) + "5",
+		Oracle<N>::fmt(I128(3)) + "5",
+		Oracle<N>::fmt(Oracle<N>::maxT()) + "5",
+		Oracle<N>::fmt(Oracle<N>::maxT()) + "49999",
+		"-" + Oracle<N>::fmt(Oracle<N>::maxT()) + "5",
+		"-" + halfTickPrefix + "1"
+	};
+	for (const auto& q : qs)
+	{
+		typename D::QuantizationStatus st{};
+		D r = D::quantizeExact(UDecimalExact::fromDecimal(q), st);
+		I128 t; bool ok = Oracle<N>::parse(q, t);
+		expect(ok && r.toString() == Oracle<N>::fmt(t), tag + "quantizeExact " + q);
+		inv(r, "quantizeExact");
+		logline(tag + "quantizeExact " + q + " = " + r.toString() + " rounded=" + std::to_string(st.rounded) + " sat=" + std::to_string(st.saturated) + " under=" + std::to_string(st.underflow));
+	}
+	{ typename D::QuantizationStatus st{}; D r = D::quantizeExact(UDecimalExact::fromDecimal("-0." + std::string(2 * N, '0') + "1"), st); expect(st.underflow && st.rounded && !r.getSign(), tag + "underflow flag on tiny negative"); }
+	{ typename D::QuantizationStatus st{}; D r = D::quantizeExact(D("1.25").exact(), st); expect(st.exact() && !st.underflow && r.toString() == D("1.25").toString(), tag + "quantizeExact exact status"); }
+
+	{
+		D g; UDecimalExact res;
+		UDecimalExact tiny = UDecimalExact::fromDecimal("0." + std::string(2 * N, '0') + "1");
+		UDecimalExact sum;
+		for (int k = 0; k < 1000; ++k)
+		{
+			g.applyExactUpdate(tiny, res); sum += tiny;
+			expect(g.exact() + res == sum, tag + "residual tiny");
+			inv(g, "applyExactUpdate tiny");
+		}
+		logline(tag + "tiny updates x1000: grid=" + g.toString() + " residual=" + res.toString() + " sum=" + sum.toString());
+		for (int k = 0; k < 2000; ++k)
+		{
+			g.applyExactUpdate(-tiny, res); sum += -tiny;
+			expect(g.exact() + res == sum, tag + "residual neg tiny");
+			inv(g, "applyExactUpdate neg tiny");
+		}
+		logline(tag + "neg tiny x2000: grid=" + g.toString() + " residual=" + res.toString() + " sum=" + sum.toString());
+	}
+	{
+		D g(Oracle<N>::fmt(Oracle<N>::maxT())); UDecimalExact res; UDecimalExact sum = g.exact();
+		for (int k = 0; k < 5; ++k)
+		{
+			UDecimalExact d = UDecimalExact::fromDecimal("0.75");
+			auto st = g.applyExactUpdate(d, res); sum += d;
+			expect(g.exact() + res == sum && st.saturated, tag + "overflow residual");
+		}
+		logline(tag + "overflow updates: grid=" + g.toString() + " residual=" + res.toString());
+		for (int k = 0; k < 5; ++k)
+		{
+			UDecimalExact d = UDecimalExact::fromDecimal("-0.75");
+			g.applyExactUpdate(d, res); sum += d;
+			expect(g.exact() + res == sum, tag + "drain residual");
+		}
+		logline(tag + "after drain: grid=" + g.toString() + " residual=" + res.toString());
+		expect(g.toString() == Oracle<N>::fmt(Oracle<N>::maxT()) && res.isZero(), tag + "drain returns max with zero residual");
+		UDecimalExact before = res;
+		auto st = g.applyExactUpdate(UDecimalExact(), res);
+		expect(res == before && !st.rounded && !st.saturated && !st.underflow, tag + "zero delta identity");
+		UDecimalExact r2 = UDecimalExact::fromDecimal("0.3");
+		D g2("1");
+		UDecimalExact target = g2.exact() + r2 + r2;
+		g2.applyExactUpdate(r2, r2);
+		expect(g2.exact() + r2 == target, tag + "aliased delta==residual");
+	}
+}
+
+// ---------- Section [5]: Randomized fuzz battery ----------
+static uint64_t rng = 0x9E3779B97F4A7C15ULL;
+static uint64_t nextRng() noexcept { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
+
+template <size_t N>
+static I128 randTicks(bool wide)
+{
+	I128 m = Oracle<N>::maxT();
+	U128 v(0, 0), hundred(100, 0);
+	for (size_t i = 0; i < 2 * N; ++i)
+		v = v * hundred + U128(nextRng() % 100ULL, 0);
+	if (!wide)
+	{
+		switch (nextRng() % 6)
+		{
+			case 0: v = v % U128(5, 0); break;
+			case 1: v = v % U128(100, 0); break;
+			case 2: v = m.mag - (v % U128(3, 0)); break;
+			case 3: v = v % (Oracle<N>::scale().mag * U128(2, 0)); break;
+			default: break;
+		}
+	}
+	return I128(v, (nextRng() & 1ULL) != 0ULL);
+}
+
+template <size_t N>
+static void fuzz(int ops)
+{
+	typedef UDecimal<N> D;
+	const std::string tag = "N=" + std::to_string(N) + " ";
+	Sha256 h;
+	for (int k = 0; k < ops; ++k)
+	{
+		I128 ta = randTicks<N>((k & 1) != 0), tb = randTicks<N>(false);
+		if (k % 17 == 0) tb = I128(0);
+		if (k % 23 == 0) ta = I128(0);
+		D a = fromTicks<N>(ta), b = fromTicks<N>(tb);
+		D r;
+		I128 want;
+		int op = static_cast<int>(nextRng() % 10);
+		std::string name;
+		switch (op)
+		{
+			case 0: r = a + b; want = Oracle<N>::add(ta, tb); name = "+"; break;
+			case 1: r = a - b; want = Oracle<N>::add(ta, -tb); name = "-"; break;
+			case 2: r = a * b; want = Oracle<N>::mul(ta, tb); name = "*"; break;
+			case 3: r = a / b; want = Oracle<N>::div(ta, tb); name = "/"; break;
+			case 4: r = -a; want = -ta; name = "neg"; break;
+			case 5: r = a; ++r; want = Oracle<N>::add(ta, Oracle<N>::scale()); name = "++"; break;
+			case 6: r = a; --r; want = Oracle<N>::add(ta, -Oracle<N>::scale()); name = "--"; break;
+			case 7: r = a; r.tickUp(); want = Oracle<N>::add(ta, I128(1)); name = "tickUp"; break;
+			case 8: r = a; r.tickDown(); want = Oracle<N>::add(ta, I128(-1)); name = "tickDown"; break;
+			default:
+			{
+				int which = static_cast<int>(nextRng() % 4);
+				r = a;
+				if (which == 0) { r += r; want = Oracle<N>::add(ta, ta); name = "+=self"; }
+				else if (which == 1) { r -= r; want = I128(0); name = "-=self"; }
+				else if (which == 2) { r *= r; want = Oracle<N>::mul(ta, ta); name = "*=self"; }
+				else { r /= r; want = Oracle<N>::div(ta, ta); name = "/=self"; }
+				break;
+			}
+		}
+		std::string got = r.toString(), exp = Oracle<N>::fmt(want);
+		++checks; ++fuzzops;
+		if (got != exp) { ++fails; if (fails <= 40) std::printf("  FAIL fuzz %s%s got %s want %s\n", tag.c_str(), name.c_str(), got.c_str(), exp.c_str()); }
+		if (r.isZero() && r.getSign()) { ++fails; std::printf("  FAIL fuzz -0 %s\n", tag.c_str()); }
+		++checks; if ((a < b) != (ta < tb)) { ++fails; std::printf("  FAIL cmp %s\n", tag.c_str()); }
+		++checks; if ((a == b) != (ta == tb)) { ++fails; std::printf("  FAIL eq %s\n", tag.c_str()); }
+		h.update(a.toString() + " " + name + " " + b.toString() + " = " + got + "\n");
+		if (casesOut.is_open() && k < 500)
+		{
+			casesOut << N << ' ' << a.toString() << ' ' << b.toString() << ' '
+				<< (a + b).toString() << ' ' << (a - b).toString() << ' '
+				<< (a * b).toString() << ' ' << (a / b).toString() << '\n';
+		}
+		if (op == 2 || op == 3)
+		{
+			if (!(op == 3 && tb.isZero()))
+			{
+				UDecimalExact e = (op == 2) ? a.multiplyExact(b) : a.divideExact(b);
+				typename D::QuantizationStatus st{};
+				D q = D::quantizeExact(e, st);
+				++checks;
+				if (q.toString() != got) { ++fails; if (fails <= 40) std::printf("  FAIL bridge %s\n", tag.c_str()); }
+				h.update("bridge " + q.toString() + "\n");
+			}
+		}
+	}
+	for (int k = 0; k < ops / 5; ++k)
+	{
+		std::string s;
+		size_t li = static_cast<size_t>(nextRng() % 8);
+		size_t lf = static_cast<size_t>(nextRng() % (2 * N + 5));
+		if (nextRng() % 3 == 0) s += (nextRng() & 1ULL) ? "-" : "+";
+		for (size_t i = 0; i < li; ++i) s += static_cast<char>('0' + nextRng() % 10ULL);
+		if ((nextRng() & 1ULL) || li == 0)
+		{
+			s += '.';
+			for (size_t i = 0; i < lf; ++i) s += static_cast<char>('0' + nextRng() % 10ULL);
+		}
+		if (s.empty() || s == "." || s == "-." || s == "+.") s = "0";
+		I128 t; bool ok = Oracle<N>::parse(s, t);
+		D d; bool pok = D::tryParse(s, d);
+		++checks; ++fuzzops;
+		if (!ok || !pok || d.toString() != Oracle<N>::fmt(t)) { ++fails; }
+		h.update("parse " + s + " = " + d.toString() + "\n");
+		typename D::QuantizationStatus st{};
+		D q = D::quantizeExact(UDecimalExact::fromDecimal(s), st);
+		++checks;
+		if (q.toString() != d.toString()) { ++fails; }
+	}
+	logline(tag + "fuzz digest " + h.hex());
+}
+
+// ---------- Section [6]: AVX-512 Inline-Asm vs Scalar Batch Parity ----------
+static std::string runAvx512Parity(size_t count, long& avxChecks, long& avxFails, bool& usedHwAvx512)
+{
+	avxChecks = 0;
+	avxFails = 0;
+	const UDecBackend eff = udec_effective_backend();
+	usedHwAvx512 = (eff == UDecBackend::Avx512);
+
+	const int32_t edgeA[] = {
+		0, 0, 1, -1, 99999999, -99999999, 99999999, -99999999,
+		1, -1, 3, -3, 5, -5, 10000, -10000,
+		99999998, 99999999, 100000, -100000, 12345678, -87654321, 5000, -5000,
+		1, 2, 3, 4, 99999999, -99999999, 7, -7
+	};
+	const int32_t edgeB[] = {
+		0, -1, 0, 0, 0, 0, 1, -1,
+		5000, 5000, 5000, 5000, 20000, -20000, 1, -1,
+		10000, 10000, 10, -10, 10001, 9999, 5000, -5000,
+		2, 3, 7, 9, 99999999, 99999999, 14, -14
+	};
+	const size_t nEdge = sizeof(edgeA) / sizeof(edgeA[0]);
+	const size_t total = count + nEdge;
+
+	std::vector<int32_t> ta(total), tb(total);
+	for (size_t i = 0; i < nEdge; ++i) { ta[i] = edgeA[i]; tb[i] = edgeB[i]; }
+	uint64_t s = 0xD1B54A32D192ED03ULL;
+	auto nxt = [&]() noexcept { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; };
+	for (size_t i = nEdge; i < total; ++i)
+	{
+		int32_t a = static_cast<int32_t>(nxt() % 100000000ULL);
+		int32_t b = static_cast<int32_t>(nxt() % 100000000ULL);
+		if (nxt() % 5 == 0) a %= 1000;
+		if (nxt() % 5 == 0) b %= 1000;
+		if (nxt() % 19 == 0) b = 0;
+		if (nxt() % 23 == 0) a = 0;
+		if (nxt() & 1ULL) a = -a;
+		if (nxt() & 1ULL) b = -b;
+		ta[i] = a; tb[i] = b;
+	}
+
+	std::vector<UDecimal<2>> da(total), db(total), da_ref(total), db_ref(total);
+	std::vector<int32_t> rt_a(total), rt_a_ref(total);
+
+	UDecBackend saved = udec_get_backend();
+
+	udec_set_backend(UDecBackend::Scalar);
+	ticks_to_udec2_batch(ta.data(), da_ref.data(), total);
+	ticks_to_udec2_batch(tb.data(), db_ref.data(), total);
+	udec2_to_ticks_batch(da_ref.data(), rt_a_ref.data(), total);
+
+	std::vector<UDecimal<2>> add_ref(total), sub_ref(total), mul_ref(total), div_ref(total);
+	udec2_add_batch(da_ref.data(), db_ref.data(), add_ref.data(), total);
+	udec2_sub_batch(da_ref.data(), db_ref.data(), sub_ref.data(), total);
+	udec2_mul_batch(da_ref.data(), db_ref.data(), mul_ref.data(), total);
+	udec2_div_batch(da_ref.data(), db_ref.data(), div_ref.data(), total);
+
+	udec_set_backend(saved);
+	ticks_to_udec2_batch(ta.data(), da.data(), total);
+	ticks_to_udec2_batch(tb.data(), db.data(), total);
+	udec2_to_ticks_batch(da.data(), rt_a.data(), total);
+
+	std::vector<UDecimal<2>> add_got(total), sub_got(total), mul_got(total), div_got(total);
+	udec2_add_batch(da.data(), db.data(), add_got.data(), total);
+	udec2_sub_batch(da.data(), db.data(), sub_got.data(), total);
+	udec2_mul_batch(da.data(), db.data(), mul_got.data(), total);
+	udec2_div_batch(da.data(), db.data(), div_got.data(), total);
+
+	Sha256 h;
+	for (size_t i = 0; i < total; ++i)
+	{
+		++avxChecks; if (std::memcmp(&da[i], &da_ref[i], sizeof(UDecimal<2>)) != 0) ++avxFails;
+		++avxChecks; if (rt_a[i] != ta[i] || rt_a[i] != rt_a_ref[i]) ++avxFails;
+		++avxChecks; if (std::memcmp(&add_got[i], &add_ref[i], sizeof(UDecimal<2>)) != 0) ++avxFails;
+		++avxChecks; if (std::memcmp(&sub_got[i], &sub_ref[i], sizeof(UDecimal<2>)) != 0) ++avxFails;
+		++avxChecks; if (std::memcmp(&mul_got[i], &mul_ref[i], sizeof(UDecimal<2>)) != 0) ++avxFails;
+		++avxChecks; if (std::memcmp(&div_got[i], &div_ref[i], sizeof(UDecimal<2>)) != 0) ++avxFails;
+		h.update(&add_got[i], sizeof(UDecimal<2>));
+		h.update(&sub_got[i], sizeof(UDecimal<2>));
+		h.update(&mul_got[i], sizeof(UDecimal<2>));
+		h.update(&div_got[i], sizeof(UDecimal<2>));
+	}
+
+	const size_t opCheckCount = total < 2048 ? total : 2048;
+	for (size_t i = 0; i < opCheckCount; ++i)
+	{
+		UDecimal<2> ea = da_ref[i], eb = db_ref[i];
+		++avxChecks; if ((ea + eb) != add_got[i]) ++avxFails;
+		++avxChecks; if ((ea - eb) != sub_got[i]) ++avxFails;
+		++avxChecks; if ((ea * eb) != mul_got[i]) ++avxFails;
+		++avxChecks; if ((ea / eb) != div_got[i]) ++avxFails;
+	}
+
+	const size_t tails[] = {1, 7, 15, 16, 17, 31, 32, 33};
+	for (size_t tn : tails)
+	{
+		std::vector<UDecimal<2>> tr(tn), tm(tn);
+		udec2_mul_batch(da_ref.data(), db_ref.data(), tm.data(), tn);
+		for (size_t i = 0; i < tn; ++i)
+		{
+			++avxChecks;
+			if (std::memcmp(&tm[i], &mul_ref[i], sizeof(UDecimal<2>)) != 0) ++avxFails;
+		}
+		udec2_div_batch(da_ref.data(), db_ref.data(), tr.data(), tn);
+		for (size_t i = 0; i < tn; ++i)
+		{
+			++avxChecks;
+			if (std::memcmp(&tr[i], &div_ref[i], sizeof(UDecimal<2>)) != 0) ++avxFails;
+		}
+	}
+
+#if defined(UDEC_ENABLE_AVX512)
+	if (usedHwAvx512 && saved != UDecBackend::Scalar)
+	{
+		udec_reset_avx512_hook_calls();
+		UDecimal<2> x("12.3456"), y("-7.8901");
+		volatile auto s1 = (x + y).getSign(); (void)s1;
+		volatile auto s2 = (x - y).getSign(); (void)s2;
+		volatile auto s3 = (x * y).getSign(); (void)s3;
+		volatile auto s4 = (x / y).getSign(); (void)s4;
+		++avxChecks;
+		if (udec_avx512_hook_calls() < 4) ++avxFails;
+	}
+#endif
+	return h.hex();
+}
+
+static bool runLargeNProbe()
+{
+	const size_t BIG = 20000;
+	UDecimal<BIG> a("12.5"), b("2.5");
+	UDecimal<BIG> prod = a * b;
+	UDecimal<BIG> quot = a / b;
+	bool ok = (prod.leftPair(BIG - 1) == 31 && prod.rightPair(0) == 25 && !prod.getSign())
+		&& (quot.leftPair(BIG - 1) == 5 && quot.rightPair(0) == 0 && !quot.getSign());
+	for (size_t i = 0; i + 1 < BIG; ++i)
+		if (prod.leftPair(i) != 0 || quot.leftPair(i) != 0) ok = false;
+	for (size_t i = 1; i < BIG; ++i)
+		if (prod.rightPair(i) != 0 || quot.rightPair(i) != 0) ok = false;
+	return ok;
+}
+
+int main(int argc, char** argv)
+{
+	std::string dumpPath, casesPath;
+	bool doLargeN = false;
+	size_t avxCount = 100000;
+	std::string reqBackend = "auto";
+
+	for (int i = 1; i < argc; ++i)
+	{
+		std::string arg = argv[i];
+		if (arg == "--quiet-hash") quietHash = true;
+		else if (arg == "--test-large-n") doLargeN = true;
+		else if (arg == "--dump" && i + 1 < argc) dumpPath = argv[++i];
+		else if (arg == "--cases" && i + 1 < argc) casesPath = argv[++i];
+		else if (arg == "--backend" && i + 1 < argc) reqBackend = argv[++i];
+		else if (arg == "--avx512-count" && i + 1 < argc) avxCount = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+	}
+
+	if (reqBackend == "scalar") udec_set_backend(UDecBackend::Scalar);
+	else if (reqBackend == "avx512") udec_set_backend(UDecBackend::Avx512);
+	else udec_set_backend(UDecBackend::Auto);
+
+	if (!casesPath.empty()) casesOut.open(casesPath);
+
+	auto t0 = std::chrono::steady_clock::now();
+	const auto& ci = udec_cpu_info();
+	const UDecBackend eff = udec_effective_backend();
+
+	if (!quietHash)
+	{
+		std::printf("=================================================================\n");
+		std::printf("  UDecimal Adversarial & Parity Battery\n");
+		std::printf("=================================================================\n");
+#if defined(UDEC_ENABLE_AVX512)
+		std::printf("  Build AVX-512 : ENABLED (%s)\n", udec_avx512_impl_name());
+#else
+		std::printf("  Build AVX-512 : OFF (portable scalar C++ default)\n");
+#endif
+#if defined(UDEC_ENABLE_CUDA) || defined(__CUDACC__)
+		std::printf("  Build CUDA    : ENABLED\n");
+#else
+		std::printf("  Build CUDA    : OFF (opt-in via -DUDEC_CUDA=ON)\n");
+#endif
+		std::printf("  CPU AVX-512   : usable=%s (F=%d DQ=%d BW=%d VL=%d OSXSAVE=%d XCR0=0x%llx)\n",
+			ci.usable ? "YES" : "NO",
+			ci.avx512f ? 1 : 0, ci.avx512dq ? 1 : 0, ci.avx512bw ? 1 : 0, ci.avx512vl ? 1 : 0,
+			ci.osxsave ? 1 : 0, static_cast<unsigned long long>(ci.xcr0));
+		std::printf("  Backend       : requested=%s effective=%s\n",
+			udec_backend_name(udec_get_backend()), udec_backend_name(eff));
+		std::printf("-----------------------------------------------------------------\n");
+	}
+
+	auto secStart = std::chrono::steady_clock::now();
+	long c0 = checks, f0 = fails;
+
+	directed<1>(); directed<2>(); directed<3>(); directed<4>();
+	{
+		UDecimal<8> a(LLONG_MIN); logline("N=8 LLONG_MIN = " + a.toString());
+		UDecimal<10> b(LLONG_MIN); logline("N=10 LLONG_MIN = " + b.toString());
+		UDecimal<9> c(LLONG_MIN); logline("N=9 LLONG_MIN = " + c.toString());
+		expect(b.toString() == "-9223372036854775808.00000000000000000000", "N=10 LLONG_MIN exact");
+		UDecimal<10> u(ULLONG_MAX); logline("N=10 ULLONG_MAX = " + u.toString());
+		expect(u.toString() == "18446744073709551615.00000000000000000000", "N=10 ULLONG_MAX exact");
+	}
+	auto secEnd = std::chrono::steady_clock::now();
+	if (!quietHash)
+		std::printf("[1] House Rules & Edge Cases (N=1..4, 8..10) : %7ld checks, %ld fails (%.1f ms)\n",
+			checks - c0, fails - f0, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
+
+	secStart = secEnd; c0 = checks; f0 = fails;
+	odometerAndAliasing<1>(); odometerAndAliasing<2>(); odometerAndAliasing<3>(); odometerAndAliasing<4>();
+	secEnd = std::chrono::steady_clock::now();
+	if (!quietHash)
+		std::printf("[2] Odometer & Operator Crossings            : %7ld checks, %ld fails (%.1f ms)\n",
+			checks - c0, fails - f0, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
+
+	secStart = secEnd; c0 = checks; f0 = fails;
+	parseTests<1>(); parseTests<2>(); parseTests<3>(); parseTests<4>();
+	rneTests<1>(); rneTests<2>(); rneTests<3>(); rneTests<4>();
+	secEnd = std::chrono::steady_clock::now();
+	if (!quietHash)
+		std::printf("[3] Strict Parser, Streams & RNE Ties        : %7ld checks, %ld fails (%.1f ms)\n",
+			checks - c0, fails - f0, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
+
+	secStart = secEnd; c0 = checks; f0 = fails;
+	exactTests<1>(); exactTests<2>(); exactTests<3>(); exactTests<4>();
+	secEnd = std::chrono::steady_clock::now();
+	if (!quietHash)
+		std::printf("[4] UDecimalExact & Residual Conservation    : %7ld checks, %ld fails (%.1f ms)\n",
+			checks - c0, fails - f0, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
+
+	secStart = secEnd; c0 = checks; f0 = fails;
+	fuzz<1>(60000); fuzz<2>(60000); fuzz<3>(60000); fuzz<4>(60000);
+	secEnd = std::chrono::steady_clock::now();
+	if (!quietHash)
+		std::printf("[5] Randomized Fuzz Battery (%ld ops)     : %7ld checks, %ld fails (%.1f ms)\n",
+			fuzzops, checks - c0, fails - f0, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
+
+	secStart = secEnd;
+	long avxChecks = 0, avxFails = 0;
+	bool usedHwAvx512 = false;
+	std::string batchHash = runAvx512Parity(avxCount, avxChecks, avxFails, usedHwAvx512);
+	checks += avxChecks;
+	fails += avxFails;
+	secEnd = std::chrono::steady_clock::now();
+	if (!quietHash)
+		std::printf("[6] AVX-512 Batch Parity (%-6s)           : %7ld checks, %ld fails (%.1f ms)\n",
+			usedHwAvx512 ? "HW-ZMM" : "SCALAR",
+			avxChecks, avxFails, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
+
+	if (doLargeN)
+	{
+		secStart = secEnd;
+		bool largeNOk = runLargeNProbe();
+		++checks;
+		if (!largeNOk) ++fails;
+		secEnd = std::chrono::steady_clock::now();
+		if (!quietHash)
+			std::printf("[+] Large-N Probe UDecimal<20000> mul/div    : %s (%.1f ms)\n",
+				largeNOk ? "PASS" : "FAIL", std::chrono::duration<double, std::milli>(secEnd - secStart).count());
+	}
+
+	if (!dumpPath.empty())
+	{
+		std::ofstream df(dumpPath, std::ios::binary);
+		df.write(transcript.data(), static_cast<std::streamsize>(transcript.size()));
+	}
+
+	Sha256 all;
+	all.update(transcript);
+	const std::string transcriptSha = all.hex();
+	auto t1 = std::chrono::steady_clock::now();
+	const double totalMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+	if (!quietHash)
+	{
+		std::printf("-----------------------------------------------------------------\n");
+		std::printf("[7] Summary\n");
+		std::printf("  checks=%ld fuzzops=%ld fails=%ld elapsed_ms=%.1f\n", checks, fuzzops, fails, totalMs);
+		std::printf("  BACKEND_EFFECTIVE=%s\n", udec_backend_name(eff));
+		std::printf("  TRANSCRIPT_SHA256=%s\n", transcriptSha.c_str());
+		std::printf("  BATCH_SHA256=%s\n", batchHash.c_str());
+		std::printf("=================================================================\n");
+	}
+	else
+	{
+		std::printf("checks=%ld fuzzops=%ld fails=%ld backend=%s hw_avx512=%d elapsed_ms=%.1f\n",
+			checks, fuzzops, fails, udec_backend_name(eff), usedHwAvx512 ? 1 : 0, totalMs);
+		std::printf("TRANSCRIPT_SHA256=%s\n", transcriptSha.c_str());
+		std::printf("BATCH_SHA256=%s\n", batchHash.c_str());
+	}
+	return fails ? 1 : 0;
+}

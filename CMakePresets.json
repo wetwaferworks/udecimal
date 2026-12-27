@@ -1,0 +1,120 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "gcc-release",
+      "displayName": "GCC/MinGW Release (Scalar Default)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/gcc-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "g++",
+        "UDEC_AVX512": "OFF",
+        "UDEC_CUDA": "OFF"
+      }
+    },
+    {
+      "name": "gcc-avx512",
+      "displayName": "GCC/MinGW Release (Opt-In AVX-512 Inline Asm)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/gcc-avx512",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "g++",
+        "UDEC_AVX512": "ON",
+        "UDEC_CUDA": "OFF"
+      }
+    },
+    {
+      "name": "clang-release",
+      "displayName": "Clang Release (Scalar Default)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/clang-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "UDEC_AVX512": "OFF",
+        "UDEC_CUDA": "OFF"
+      }
+    },
+    {
+      "name": "clang-avx512",
+      "displayName": "Clang Release (Opt-In AVX-512 Inline Asm)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/clang-avx512",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "UDEC_AVX512": "ON",
+        "UDEC_CUDA": "OFF"
+      }
+    },
+    {
+      "name": "msvc-release",
+      "displayName": "MSVC Release (Scalar Default)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/msvc-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "cl",
+        "UDEC_AVX512": "OFF",
+        "UDEC_CUDA": "OFF"
+      }
+    },
+    {
+      "name": "msvc-avx512",
+      "displayName": "MSVC Release (Opt-In AVX-512 Intrinsics)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/msvc-avx512",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "cl",
+        "UDEC_AVX512": "ON",
+        "UDEC_CUDA": "OFF"
+      }
+    },
+    {
+      "name": "msvc-cuda",
+      "displayName": "MSVC + CUDA Release (Opt-In GPU Parity)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/msvc-cuda",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "cl",
+        "UDEC_AVX512": "OFF",
+        "UDEC_CUDA": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "86"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "gcc-release",
+      "configurePreset": "gcc-release"
+    },
+    {
+      "name": "gcc-avx512",
+      "configurePreset": "gcc-avx512"
+    },
+    {
+      "name": "clang-release",
+      "configurePreset": "clang-release"
+    },
+    {
+      "name": "clang-avx512",
+      "configurePreset": "clang-avx512"
+    },
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release"
+    },
+    {
+      "name": "msvc-avx512",
+      "configurePreset": "msvc-avx512"
+    },
+    {
+      "name": "msvc-cuda",
+      "configurePreset": "msvc-cuda"
+    }
+  ]
+}
