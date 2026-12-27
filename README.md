@@ -129,6 +129,14 @@ Alongside `UDecimalExact` (`multiplyExact`, `divideExact`, `applyExactUpdate`, a
 - `include/UDecimal_cuda.cuh` provides portable C++ `static __global__` CUDA kernels (`udec_add_wide_kernel`, `udec_sub_wide_kernel`, `udec_mul_wide_kernel`, `udec_div_rem_kernel`, `umatrix_matvec_wide_kernel`, `umatrix_matmul_wide_kernel`) with zero inline PTX.
 - Canonical digest: `LOSSLESS_SHA256=0a81d86cba324b69dc73d9143258839c44b1b4f10b8ad9ed8a511d152ec3a5ca`
 
+## Noisy CAPTCHA Learner Demo (`udecimal_captcha_demo`)
+
+A standalone, zero-dependency learning example (`src/udecimal_captcha_demo.cpp`, built alongside `udecimal_battery` when `UDEC_BUILD_TESTS=ON`) that:
+
+- Procedurally generates **1,024 noisy 4–8 character alphanumeric CAPTCHAs** (896 train / 128 held-out test, 37 classes `[0-9, A-Z, <BLANK>]`, 64×10 canvas with jitter and speckle noise using an embedded 5×7 glyph table).
+- Trains a shared-weight per-slot **`UMatrix<4, 8>`** classifier (`37 x 80 + 37 = 2,997` `UDecimal<4, 8>` parameters = `38,961` bytes, `sizeof == 13`, 8 integer digits / 16 decimal places) using `matVecInto` with zero loop-internal heap allocations.
+- Smoke-tests `UMatrix<4, 8>` operators (`+`, `-`, `*`, `s * m`, `==`), prints per-epoch loss / char accuracy / exact-match accuracy (~99.3% held-out char accuracy, ~94.5–96.9% full-CAPTCHA exact-match accuracy in 10 epochs), and renders ASCII previews of 10 held-out predictions.
+
 ## Credits
 
 - David Rittenhouse - Jaydee Wetwork
