@@ -589,6 +589,9 @@ public:
 		double r = 0.0;
 		__asm__("sqrtsd %1, %0" : "=x"(r) : "x"(v));
 		return r;
+#elif U_MATH_X86_64 && defined(_MSC_VER)
+		// SSE2 sqrtsd is correctly rounded, matching the GCC/Clang path.
+		return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(v)));
 #else
 		if (isNaN(v) || v == 0.0) return v;
 		if (v < 0.0) return bitsToDouble(0x7FF8000000000000ULL);

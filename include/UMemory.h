@@ -69,7 +69,10 @@ namespace u_mem_detail
 inline uint32_t detect_simd_mask() noexcept
 {
 	uint32_t mask = 0u;
-	uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+	uint32_t ebx = 0u, ecx = 0u;
+#if !defined(_MSC_VER)
+	uint32_t eax = 0u, edx = 0u;
+#endif
 #if defined(_MSC_VER)
 	int regs[4] = { 0, 0, 0, 0 };
 	__cpuid(regs, 0);

@@ -375,8 +375,9 @@ public:
 		if constexpr (u_is_same_v<T, uint8_t> || u_is_same_v<T, char> || u_is_same_v<T, int8_t>)
 		{
 			UMemory::fillBytes(dst, static_cast<uint8_t>(val), n);
-			return;
 		}
+		else
+		{
 #if !defined(__CUDA_ARCH__)
 		if constexpr (u_is_same_v<T, int32_t>)
 		{
@@ -397,6 +398,7 @@ public:
 		}
 #endif
 		for (size_t i = 0; i < n; ++i) dst[i] = val;
+	}
 	}
 
 	template <typename T, typename V>

@@ -47,7 +47,7 @@ struct USpan
 	T* ptr{nullptr};
 	size_t count{0};
 
-	U_VEC_HD constexpr USpan() noexcept = default;
+	U_VEC_HD constexpr USpan() noexcept {}
 	U_VEC_HD constexpr USpan(T* p, size_t n) noexcept : ptr(p), count(n) {}
 	template <typename U, u_enable_if_t<u_is_same_v<const U, T>, int> = 0>
 	U_VEC_HD constexpr USpan(USpan<U> o) noexcept : ptr(o.ptr), count(o.count) {}
