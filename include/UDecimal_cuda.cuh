@@ -346,4 +346,302 @@ static __global__ void umatrix_matmul_wide_kernel(
 }
 
 #endif  // __CUDACC__
+
+// ---------- Seven: PTX u128 Deferred-Saturation Wide Accumulators ----------
+// Host+device safe 128-bit positive/negative accumulators (eliminates early
+// saturation drift vs AVX-512 on large inner dimensions with sign cancellation).
+#if defined(__CUDACC__)
+#  define UDEC_CUDA_HD __host__ __device__
+#else
+#  define UDEC_CUDA_HD
+#endif
+
+namespace udec_cuda {
+
+struct U128Acc {
+	uint64_t hi{0};
+	uint64_t lo{0};
+
+	UDEC_CUDA_HD inline void addU64(uint64_t v) noexcept {
+#if defined(__CUDA_ARCH__)
+		asm("add.cc.u64 %0, %0, %2;\n\t"
+		    "addc.u64 %1, %1, 0;"
+		    : "+l"(lo), "+l"(hi)
+		    : "l"(v));
+#else
+		const uint64_t prev = lo;
+		lo += v;
+		if (lo < prev) ++hi;
+#endif
+	}
+
+	UDEC_CUDA_HD inline void addU128(uint64_t ohi, uint64_t olo) noexcept {
+#if defined(__CUDA_ARCH__)
+		asm("add.cc.u64 %0, %0, %2;\n\t"
+		    "addc.u64 %1, %1, %3;"
+		    : "+l"(lo), "+l"(hi)
+		    : "l"(olo), "l"(ohi));
+#else
+		const uint64_t prev = lo;
+		lo += olo;
+		hi += ohi + (lo < prev ? 1ULL : 0ULL);
+#endif
+	}
+
+	UDEC_CUDA_HD inline void subU128(uint64_t ohi, uint64_t olo) noexcept {
+#if defined(__CUDA_ARCH__)
+		asm("sub.cc.u64 %0, %0, %2;\n\t"
+		    "subc.u64 %1, %1, %3;"
+		    : "+l"(lo), "+l"(hi)
+		    : "l"(olo), "l"(ohi));
+#else
+		const uint64_t borrow = (lo < olo) ? 1ULL : 0ULL;
+		lo -= olo;
+		hi -= ohi + borrow;
+#endif
+	}
+};
+
+UDEC_CUDA_HD inline int32_t udec2ToTick(const UDecimal<2, 2>& v) noexcept {
+	const int32_t mag = ((static_cast<int32_t>(v.leftPair(0)) * 100
+		+ static_cast<int32_t>(v.leftPair(1))) * 100
+		+ static_cast<int32_t>(v.rightPair(0))) * 100
+		+ static_cast<int32_t>(v.rightPair(1));
+	return (v.getSign() && mag != 0) ? -mag : mag;
+}
+
+UDEC_CUDA_HD inline uint8_t u128DivMod100(uint64_t& hi, uint64_t& lo) noexcept {
+	uint32_t w[4] = {
+		static_cast<uint32_t>(hi >> 32),
+		static_cast<uint32_t>(hi & 0xFFFFFFFFULL),
+		static_cast<uint32_t>(lo >> 32),
+		static_cast<uint32_t>(lo & 0xFFFFFFFFULL)
+	};
+	uint64_t rem = 0;
+	for (int i = 0; i < 4; ++i) {
+		const uint64_t cur = (rem << 32) | w[i];
+		w[i] = static_cast<uint32_t>(cur / 100ULL);
+		rem = cur % 100ULL;
+	}
+	hi = (static_cast<uint64_t>(w[0]) << 32) | w[1];
+	lo = (static_cast<uint64_t>(w[2]) << 32) | w[3];
+	return static_cast<uint8_t>(rem);
+}
+
+UDEC_CUDA_HD inline UDecimal<6, 4> u128DiffToWide64(const U128Acc& pos, const U128Acc& neg) noexcept {
+	const bool isNeg = (neg.hi > pos.hi) || (neg.hi == pos.hi && neg.lo > pos.lo);
+	U128Acc diff = isNeg ? neg : pos;
+	const U128Acc& smaller = isNeg ? pos : neg;
+	diff.subU128(smaller.hi, smaller.lo);
+
+	UDecimal<6, 4> out{};
+	if (diff.hi == 0ULL && diff.lo == 0ULL) return out;
+
+	uint64_t hi = diff.hi;
+	uint64_t lo = diff.lo;
+	for (size_t k = 0; k < 4; ++k) out.setRightPair(3 - k, u128DivMod100(hi, lo));
+	for (size_t k = 0; k < 6; ++k) out.setLeftPair(5 - k, u128DivMod100(hi, lo));
+
+	if (hi != 0ULL || lo != 0ULL) {
+		for (size_t i = 0; i < 6; ++i) out.setLeftPair(i, 99u);
+		for (size_t i = 0; i < 4; ++i) out.setRightPair(i, 99u);
+	}
+	out.setSignRaw(isNeg);
+	return out;
+}
+
+inline void matMulWideU128HostRef(
+	const UDecimal<2, 2>* a, const UDecimal<2, 2>* b,
+	UDecimal<6, 4>* c, size_t rows, size_t inner, size_t cols) noexcept
+{
+	for (size_t i = 0; i < rows; ++i) {
+		for (size_t j = 0; j < cols; ++j) {
+			U128Acc pos{}, neg{};
+			for (size_t k = 0; k < inner; ++k) {
+				const int64_t prod = static_cast<int64_t>(udec2ToTick(a[i * inner + k]))
+				                   * static_cast<int64_t>(udec2ToTick(b[k * cols + j]));
+				if (prod > 0) pos.addU64(static_cast<uint64_t>(prod));
+				else if (prod < 0) neg.addU64(static_cast<uint64_t>(-prod));
+			}
+			c[i * cols + j] = u128DiffToWide64(pos, neg);
+		}
+	}
+}
+
+// ---------- Kelly: Adaptive CUDA Tile Sizing & Safe Launch Helpers ----------
+
+inline constexpr size_t kStaticSharedBudgetBytes = 48u * 1024u;
+inline constexpr size_t kDefaultDeviceStackBytes = 1024u;
+inline constexpr size_t kMaxGridDimY = 65535u;
+
+template <size_t L, size_t R>
+constexpr int adaptive_tile_size(size_t sharedBudgetBytes = kStaticSharedBudgetBytes) noexcept {
+	constexpr size_t elemBytes = sizeof(UDecimal<L, R>);
+	if (2u * 16u * 16u * elemBytes <= sharedBudgetBytes) return 16;
+	if (2u * 8u * 8u * elemBytes <= sharedBudgetBytes) return 8;
+	if (2u * 4u * 4u * elemBytes <= sharedBudgetBytes) return 4;
+	return 0;
+}
+
+template <size_t L, size_t R>
+constexpr size_t adaptive_shared_bytes(size_t sharedBudgetBytes = kStaticSharedBudgetBytes) noexcept {
+	const int tile = adaptive_tile_size<L, R>(sharedBudgetBytes);
+	return (tile > 0)
+		? (2u * static_cast<size_t>(tile) * static_cast<size_t>(tile) * sizeof(UDecimal<L, R>))
+		: 0u;
+}
+
+template <size_t L, size_t R>
+constexpr size_t estimated_thread_stack_bytes() noexcept {
+	return 8u * (L + R) + 4u * sizeof(UDecimal<L, R>) + 128u;
+}
+
+template <size_t L, size_t R>
+constexpr bool needs_stack_limit_raise() noexcept {
+	return estimated_thread_stack_bytes<L, R>() > kDefaultDeviceStackBytes;
+}
+
+inline bool pointers_overlap(
+	const void* p1, size_t n1Bytes, const void* p2, size_t n2Bytes) noexcept {
+	if (n1Bytes == 0 || n2Bytes == 0) return false;
+	const uintptr_t a0 = reinterpret_cast<uintptr_t>(p1);
+	const uintptr_t b0 = reinterpret_cast<uintptr_t>(p2);
+	return (a0 < b0 + n2Bytes) && (b0 < a0 + n1Bytes);
+}
+
+#if defined(__CUDACC__)
+
+// [16][17] bank-conflict-free tiled wide matMul with PTX u128 deferred saturation.
+template <int TILE = 16>
+static __global__ void umatrix_matmul_wide_tiled_u128_kernel(
+	const UDecimal<2, 2>* __restrict__ a,
+	const UDecimal<2, 2>* __restrict__ b,
+	UDecimal<6, 4>* __restrict__ c,
+	size_t rows, size_t inner, size_t cols)
+{
+	__shared__ int32_t sA[TILE][TILE + 1];
+	__shared__ int32_t sB[TILE][TILE + 1];
+
+	const size_t row = static_cast<size_t>(blockIdx.y) * TILE + threadIdx.y;
+	const size_t col = static_cast<size_t>(blockIdx.x) * TILE + threadIdx.x;
+
+	U128Acc pos{}, neg{};
+	const size_t numTiles = (inner + TILE - 1) / TILE;
+	for (size_t t = 0; t < numTiles; ++t) {
+		const size_t kA = t * TILE + threadIdx.x;
+		const size_t kB = t * TILE + threadIdx.y;
+		sA[threadIdx.y][threadIdx.x] = (row < rows && kA < inner) ? udec2ToTick(a[row * inner + kA]) : 0;
+		sB[threadIdx.y][threadIdx.x] = (kB < inner && col < cols) ? udec2ToTick(b[kB * cols + col]) : 0;
+		__syncthreads();
+		#pragma unroll
+		for (int k = 0; k < TILE; ++k) {
+			const int64_t prod = static_cast<int64_t>(sA[threadIdx.y][k])
+			                   * static_cast<int64_t>(sB[k][threadIdx.x]);
+			if (prod > 0) pos.addU64(static_cast<uint64_t>(prod));
+			else if (prod < 0) neg.addU64(static_cast<uint64_t>(-prod));
+		}
+		__syncthreads();
+	}
+	if (row < rows && col < cols) {
+		c[row * cols + col] = u128DiffToWide64(pos, neg);
+	}
+}
+
+// 32-lane warp-reduced wide matVec with PTX u128 deferred saturation.
+static __global__ void umatrix_matvec_wide_warp_u128_kernel(
+	const UDecimal<2, 2>* __restrict__ w,
+	const UDecimal<2, 2>* __restrict__ x,
+	UDecimal<6, 4>* __restrict__ y,
+	size_t rows, size_t cols)
+{
+	const size_t globalThread = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const size_t warpId = globalThread >> 5;
+	const unsigned lane = static_cast<unsigned>(threadIdx.x & 31);
+	const size_t totalWarps = (static_cast<size_t>(gridDim.x) * blockDim.x) >> 5;
+
+	for (size_t r = warpId; r < rows; r += totalWarps) {
+		const size_t base = r * cols;
+		U128Acc pos{}, neg{};
+		for (size_t c = lane; c < cols; c += 32) {
+			const int64_t prod = static_cast<int64_t>(udec2ToTick(w[base + c]))
+			                   * static_cast<int64_t>(udec2ToTick(x[c]));
+			if (prod > 0) pos.addU64(static_cast<uint64_t>(prod));
+			else if (prod < 0) neg.addU64(static_cast<uint64_t>(-prod));
+		}
+		const unsigned mask = 0xFFFFFFFFu;
+		#pragma unroll
+		for (int offset = 16; offset > 0; offset >>= 1) {
+			const uint64_t pHi = __shfl_down_sync(mask, pos.hi, offset);
+			const uint64_t pLo = __shfl_down_sync(mask, pos.lo, offset);
+			const uint64_t nHi = __shfl_down_sync(mask, neg.hi, offset);
+			const uint64_t nLo = __shfl_down_sync(mask, neg.lo, offset);
+			pos.addU128(pHi, pLo);
+			neg.addU128(nHi, nLo);
+		}
+		if (lane == 0) {
+			y[r] = u128DiffToWide64(pos, neg);
+		}
+	}
+}
+
+// Aliasing-checked adaptive host launcher with automatic cudaLimitStackSize adjustment.
+template <size_t L, size_t R>
+inline cudaError_t launch_matmul_adaptive(
+	const UDecimal<L, R>* d_a,
+	const UDecimal<L, R>* d_b,
+	UDecimal<L, R>* d_c,
+	size_t rows,
+	size_t inner,
+	size_t cols,
+	cudaStream_t stream = nullptr)
+{
+	static_assert(L + R <= udec_detail::UDEC_STACK_LIMIT_TOTAL,
+		"CUDA kernel requires L + R <= UDEC_STACK_LIMIT_TOTAL");
+	if (rows == 0 || cols == 0) return cudaSuccess;
+
+	const size_t elemBytes = sizeof(UDecimal<L, R>);
+	if (pointers_overlap(d_c, rows * cols * elemBytes, d_a, rows * inner * elemBytes) ||
+		pointers_overlap(d_c, rows * cols * elemBytes, d_b, inner * cols * elemBytes))
+	{
+		return cudaErrorInvalidValue;
+	}
+
+	if constexpr (needs_stack_limit_raise<L, R>()) {
+		size_t currentLimit = 0;
+		cudaError_t st = cudaDeviceGetLimit(&currentLimit, cudaLimitStackSize);
+		if (st != cudaSuccess) return st;
+		const size_t needed = (estimated_thread_stack_bytes<L, R>() + 255u) & ~size_t{255u};
+		if (currentLimit < needed) {
+			st = cudaDeviceSetLimit(cudaLimitStackSize, needed);
+			if (st != cudaSuccess) return st;
+		}
+	}
+
+	constexpr int kTile = adaptive_tile_size<L, R>();
+	if constexpr (kTile > 0) {
+		const size_t gy = (rows + static_cast<size_t>(kTile) - 1u) / static_cast<size_t>(kTile);
+		const size_t gx = (cols + static_cast<size_t>(kTile) - 1u) / static_cast<size_t>(kTile);
+		if (gy <= kMaxGridDimY && gx <= 0x7fffffffu) {
+			dim3 block(static_cast<unsigned>(kTile), static_cast<unsigned>(kTile));
+			dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy));
+			umatrix_matmul_tiled_kernel<L, R, kTile><<<grid, block, 0, stream>>>(
+				d_a, d_b, d_c, rows, inner, cols);
+			return cudaGetLastError();
+		}
+	}
+
+	const size_t total = rows * cols;
+	const unsigned threads = 256u;
+	const size_t blocks = (total + threads - 1u) / threads;
+	const unsigned gridX = static_cast<unsigned>(blocks > 65535u ? 65535u : blocks);
+	umatrix_matmul_kernel<L, R><<<gridX, threads, 0, stream>>>(d_a, d_b, d_c, rows, inner, cols);
+	return cudaGetLastError();
+}
+
+#endif // __CUDACC__
+
+} // namespace udec_cuda
+
+#undef UDEC_CUDA_HD
+
 #endif  // UDECIMAL_INCLUDE_UDECIMAL_CUDA_CUH_

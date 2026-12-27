@@ -59,6 +59,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 #if !defined(__CUDA_ARCH__)
@@ -514,6 +515,359 @@ struct UDecimalQuantizationStatus
 };
 
 namespace udec_detail {
+
+// ---------- Shared Portable Bit Primitives (CUDA PTX / MSVC / GCC / Clang) ----------
+
+UDEC_HD inline int bit_clz32(uint32_t x) noexcept
+{
+	if (x == 0u) return 32;
+#if defined(__CUDA_ARCH__)
+	int res = 0;
+	asm("clz.b32 %0, %1;" : "=r"(res) : "r"(x));
+	return res;
+#elif defined(_MSC_VER) && !defined(__clang__)
+	unsigned long idx = 0;
+	_BitScanReverse(&idx, static_cast<unsigned long>(x));
+	return 31 - static_cast<int>(idx);
+#elif defined(__GNUC__) || defined(__clang__)
+	return __builtin_clz(x);
+#else
+	int n = 0;
+	if ((x & 0xFFFF0000u) == 0u) { n += 16; x <<= 16; }
+	if ((x & 0xFF000000u) == 0u) { n += 8;  x <<= 8;  }
+	if ((x & 0xF0000000u) == 0u) { n += 4;  x <<= 4;  }
+	if ((x & 0xC0000000u) == 0u) { n += 2;  x <<= 2;  }
+	if ((x & 0x80000000u) == 0u) { n += 1; }
+	return n;
+#endif
+}
+
+UDEC_HD inline uint64_t bit_extract64(uint64_t x, uint32_t start, uint32_t len) noexcept
+{
+#if defined(__CUDA_ARCH__)
+	uint64_t out = 0;
+	asm("bfe.u64 %0, %1, %2, %3;" : "=l"(out) : "l"(x), "r"(start), "r"(len));
+	return out;
+#else
+	if (len >= 64u) return x >> start;
+	return (x >> start) & ((uint64_t{1} << len) - uint64_t{1});
+#endif
+}
+
+// Stack-only big unsigned integer (zero heap, CUDA-safe, zero __uint128_t).
+template <size_t WORDS = 48>
+struct BigUInt {
+	uint32_t w[WORDS];
+	size_t len{0};
+
+	UDEC_HD void zero() noexcept { len = 0; }
+	UDEC_HD bool isZero() const noexcept { return len == 0; }
+
+	UDEC_HD void normalize() noexcept
+	{
+		while (len > 0 && w[len - 1] == 0u) --len;
+	}
+
+	UDEC_HD void setU64(uint64_t v) noexcept
+	{
+		if (v == 0u) { len = 0; return; }
+		w[0] = static_cast<uint32_t>(v & 0xFFFFFFFFu);
+		const uint32_t hi = static_cast<uint32_t>(v >> 32);
+		if (hi != 0u) { w[1] = hi; len = 2; }
+		else { len = 1; }
+	}
+
+	UDEC_HD int bitLength() const noexcept
+	{
+		if (len == 0) return 0;
+		return static_cast<int>((len - 1u) * 32u) + (32 - bit_clz32(w[len - 1]));
+	}
+
+	UDEC_HD bool mulSmall(uint32_t m) noexcept
+	{
+		if (len == 0 || m == 1u) return true;
+		if (m == 0u) { len = 0; return true; }
+		uint64_t carry = 0;
+		for (size_t i = 0; i < len; ++i)
+		{
+			const uint64_t prod = static_cast<uint64_t>(w[i]) * m + carry;
+			w[i] = static_cast<uint32_t>(prod & 0xFFFFFFFFu);
+			carry = prod >> 32;
+		}
+		if (carry != 0u)
+		{
+			if (len >= WORDS) return false;
+			w[len++] = static_cast<uint32_t>(carry);
+		}
+		return true;
+	}
+
+	UDEC_HD bool addSmall(uint32_t a) noexcept
+	{
+		if (a == 0u) return true;
+		if (len == 0) { w[0] = a; len = 1; return true; }
+		uint64_t carry = a;
+		for (size_t i = 0; i < len && carry != 0u; ++i)
+		{
+			const uint64_t s = static_cast<uint64_t>(w[i]) + carry;
+			w[i] = static_cast<uint32_t>(s & 0xFFFFFFFFu);
+			carry = s >> 32;
+		}
+		if (carry != 0u)
+		{
+			if (len >= WORDS) return false;
+			w[len++] = static_cast<uint32_t>(carry);
+		}
+		return true;
+	}
+
+	UDEC_HD uint32_t divSmall(uint32_t d) noexcept
+	{
+		uint64_t rem = 0;
+		for (size_t i = len; i-- > 0;)
+		{
+			const uint64_t cur = (rem << 32) | w[i];
+			w[i] = static_cast<uint32_t>(cur / d);
+			rem = cur % d;
+		}
+		normalize();
+		return static_cast<uint32_t>(rem);
+	}
+
+	UDEC_HD bool mulPow5(size_t exp5) noexcept
+	{
+		while (exp5 >= 13u)
+		{
+			if (!mulSmall(1220703125u)) return false;
+			exp5 -= 13u;
+		}
+		static constexpr uint32_t kPow5[13] = {
+			1u, 5u, 25u, 125u, 625u, 3125u, 15625u, 78125u,
+			390625u, 1953125u, 9765625u, 48828125u, 244140625u
+		};
+		if (exp5 > 0u) return mulSmall(kPow5[exp5]);
+		return true;
+	}
+
+	UDEC_HD bool shl(int bits) noexcept
+	{
+		if (len == 0 || bits <= 0) return true;
+		const size_t wordShift = static_cast<size_t>(bits / 32);
+		const int bitShift = bits % 32;
+		if (wordShift >= WORDS) return false;
+		if (bitShift == 0)
+		{
+			if (len + wordShift > WORDS) return false;
+			for (size_t i = len; i-- > 0;) w[i + wordShift] = w[i];
+			for (size_t i = 0; i < wordShift; ++i) w[i] = 0u;
+			len += wordShift;
+			return true;
+		}
+		const uint32_t topCarry = w[len - 1] >> (32 - bitShift);
+		const size_t finalLen = len + wordShift + (topCarry != 0u ? 1u : 0u);
+		if (finalLen > WORDS) return false;
+		if (topCarry != 0u) w[len + wordShift] = topCarry;
+		for (size_t i = len; i-- > 0;)
+		{
+			const uint32_t lo = (i > 0) ? (w[i - 1] >> (32 - bitShift)) : 0u;
+			w[i + wordShift] = (w[i] << bitShift) | lo;
+		}
+		for (size_t i = 0; i < wordShift; ++i) w[i] = 0u;
+		len = finalLen;
+		normalize();
+		return true;
+	}
+
+	UDEC_HD void shrRNE(int bits) noexcept
+	{
+		if (len == 0 || bits <= 0) return;
+		const int bl = bitLength();
+		if (bits > bl) { len = 0; return; }
+
+		const int gBit = bits - 1;
+		const size_t gWord = static_cast<size_t>(gBit / 32);
+		const int gOff = gBit % 32;
+		const bool guard = (gWord < len) && (((w[gWord] >> gOff) & 1u) != 0u);
+		bool sticky = false;
+		if (gWord < len && gOff > 0)
+		{
+			const uint32_t mask = (uint32_t{1} << gOff) - 1u;
+			if ((w[gWord] & mask) != 0u) sticky = true;
+		}
+		for (size_t i = 0; !sticky && i < gWord && i < len; ++i)
+		{
+			if (w[i] != 0u) sticky = true;
+		}
+
+		const size_t wordShift = static_cast<size_t>(bits / 32);
+		const int bitShift = bits % 32;
+		if (wordShift >= len)
+		{
+			len = 0;
+		}
+		else if (bitShift == 0)
+		{
+			const size_t newLen = len - wordShift;
+			for (size_t i = 0; i < newLen; ++i) w[i] = w[i + wordShift];
+			len = newLen;
+		}
+		else
+		{
+			const size_t newLen = len - wordShift;
+			for (size_t i = 0; i < newLen; ++i)
+			{
+				const uint32_t hi = (i + wordShift + 1u < len) ? (w[i + wordShift + 1u] << (32 - bitShift)) : 0u;
+				w[i] = (w[i + wordShift] >> bitShift) | hi;
+			}
+			len = newLen;
+		}
+		normalize();
+
+		const bool lsbOdd = (len > 0) && ((w[0] & 1u) != 0u);
+		if (guard && (sticky || lsbOdd))
+		{
+			(void)addSmall(1u);
+		}
+	}
+
+	UDEC_HD static int cmp(const BigUInt& a, const BigUInt& b) noexcept
+	{
+		if (a.len != b.len) return (a.len < b.len) ? -1 : 1;
+		for (size_t i = a.len; i-- > 0;)
+		{
+			if (a.w[i] != b.w[i]) return (a.w[i] < b.w[i]) ? -1 : 1;
+		}
+		return 0;
+	}
+
+	UDEC_HD void subInPlace(const BigUInt& o) noexcept
+	{
+		uint64_t borrow = 0;
+		for (size_t i = 0; i < len; ++i)
+		{
+			const uint64_t av = w[i];
+			const uint64_t bv = (i < o.len) ? o.w[i] : 0u;
+			const uint64_t sub = bv + borrow;
+			if (av >= sub)
+			{
+				w[i] = static_cast<uint32_t>(av - sub);
+				borrow = 0;
+			}
+			else
+			{
+				w[i] = static_cast<uint32_t>((uint64_t{1} << 32) + av - sub);
+				borrow = 1;
+			}
+		}
+		normalize();
+	}
+};
+
+// Exact base-100 limbs -> IEEE-754 binary64 bit pattern (zero float casts, 0 ULP,
+// rounding-mode independent, CUDA-safe). Supports L + R <= 64.
+template <size_t L, size_t R>
+UDEC_HD inline uint64_t limbs_to_fp64_bits_exact(
+	bool sign, const uint8_t* left, const uint8_t* right) noexcept
+{
+	BigUInt<48> num;
+	num.zero();
+	for (size_t i = 0; i < L; ++i)
+	{
+		(void)num.mulSmall(100u);
+		(void)num.addSmall(left[i]);
+	}
+	for (size_t i = 0; i < R; ++i)
+	{
+		(void)num.mulSmall(100u);
+		(void)num.addSmall(right[i]);
+	}
+	if (num.isZero()) return 0u;
+
+	const uint64_t signBit = sign ? (uint64_t{1} << 63) : 0u;
+	BigUInt<48> den;
+	den.setU64(1u);
+	(void)den.mulPow5(2u * R);
+
+	int e = num.bitLength() - den.bitLength() - 2 * static_cast<int>(R);
+	auto cmpScaled = [&](int candE) noexcept -> int {
+		const int s = candE + 2 * static_cast<int>(R);
+		if (s >= 0)
+		{
+			BigUInt<48> rhs = den;
+			if (!rhs.shl(s)) return -1;
+			return BigUInt<48>::cmp(num, rhs);
+		}
+		BigUInt<48> lhs = num;
+		if (!lhs.shl(-s)) return 1;
+		return BigUInt<48>::cmp(lhs, den);
+	};
+
+	while (cmpScaled(e) < 0) --e;
+	while (cmpScaled(e + 1) >= 0) ++e;
+
+	constexpr int eMin = -1022;
+	constexpr int eMax = 1023;
+	constexpr int fracBits = 52;
+	if (e > eMax) return signBit | (uint64_t{0x7FFu} << fracBits);
+	if (e < eMin - fracBits - 1) return signBit;
+
+	const bool isSub = (e < eMin);
+	const int pBits = isSub ? (fracBits + 1 + (e - eMin)) : (fracBits + 1);
+	const int baseE = isSub ? eMin : e;
+	const int shift = fracBits - baseE - 2 * static_cast<int>(R);
+
+	BigUInt<48> rem = num;
+	BigUInt<48> div = den;
+	if (shift >= 0)
+	{
+		if (!rem.shl(shift)) return signBit | (uint64_t{0x7FFu} << fracBits);
+	}
+	else
+	{
+		if (!div.shl(-shift)) return signBit;
+	}
+
+	uint64_t q = 0;
+	const int topBit = (pBits > 0) ? (pBits - 1) : 0;
+	for (int bit = topBit; bit >= 0; --bit)
+	{
+		BigUInt<48> trial = div;
+		if (bit > 0)
+		{
+			if (!trial.shl(bit)) continue;
+		}
+		if (BigUInt<48>::cmp(rem, trial) >= 0)
+		{
+			rem.subInPlace(trial);
+			q |= (uint64_t{1} << bit);
+		}
+	}
+
+	BigUInt<48> rem2 = rem;
+	(void)rem2.shl(1);
+	const int rcmp = BigUInt<48>::cmp(rem2, div);
+	if (rcmp > 0 || (rcmp == 0 && (q & 1u) != 0u)) ++q;
+
+	if (isSub)
+	{
+		if (q >= (uint64_t{1} << fracBits)) return signBit | (uint64_t{1} << fracBits);
+		return signBit | q;
+	}
+	if (q >= (uint64_t{1} << (fracBits + 1)))
+	{
+		q >>= 1;
+		++e;
+		if (e > eMax) return signBit | (uint64_t{0x7FFu} << fracBits);
+	}
+	const uint64_t expField = static_cast<uint64_t>(e + 1023);
+	const uint64_t fracField = q & ((uint64_t{1} << fracBits) - 1u);
+	return signBit | (expField << fracBits) | fracField;
+}
+
+} // namespace udec_detail
+
+namespace udec_detail {
+
 	template <size_t L, size_t R>
 	struct Avx512OpHook
 	{
@@ -1499,12 +1853,26 @@ public:
 	// ---------- Explicit double / float conversion bridge (host & device safe) ----------
 	[[nodiscard]] UDEC_HD double toDouble() const noexcept
 	{
-		double mag = 0.0;
-		for (size_t i = 0; i < L; ++i) mag = mag * 100.0 + static_cast<double>(left[i]);
-		double frac = 0.0;
-		for (size_t i = R; i-- > 0;) frac = (frac + static_cast<double>(right[i])) * 0.01;
-		mag += frac;
-		return (bSign && mag != 0.0) ? -mag : mag;
+		if constexpr (L + R <= 64)
+		{
+			const uint64_t bits = udec_detail::limbs_to_fp64_bits_exact<L, R>(bSign, left, right);
+			double out = 0.0;
+#ifdef __CUDA_ARCH__
+			out = __longlong_as_double(static_cast<long long>(bits));
+#else
+			std::memcpy(&out, &bits, sizeof(out));
+#endif
+			return out;
+		}
+		else
+		{
+			double mag = 0.0;
+			for (size_t i = 0; i < L; ++i) mag = mag * 100.0 + static_cast<double>(left[i]);
+			double frac = 0.0;
+			for (size_t i = R; i-- > 0;) frac = (frac + static_cast<double>(right[i])) * 0.01;
+			mag += frac;
+			return (bSign && mag != 0.0) ? -mag : mag;
+		}
 	}
 
 	[[nodiscard]] UDEC_HD float toFloat() const noexcept
@@ -3334,17 +3702,9 @@ inline constexpr bool udec_avx2_compiled_in() noexcept { return (UDEC_HAS_AVX2_I
 inline constexpr bool udec_neon_compiled_in() noexcept { return (UDEC_HAS_NEON_IMPL != 0); }
 inline const char* udec_avx512_impl_name() noexcept { return UDEC_AVX512_IMPL_NAME; }
 
-inline void udec_set_backend(UDecBackend b) noexcept
+namespace udec_detail {
+inline UDecBackend resolve_backend(UDecBackend req) noexcept
 {
-	udec_detail::backend_state().store(static_cast<int>(b), std::memory_order_relaxed);
-}
-inline UDecBackend udec_get_backend() noexcept
-{
-	return static_cast<UDecBackend>(udec_detail::backend_state().load(std::memory_order_relaxed));
-}
-inline UDecBackend udec_effective_backend() noexcept
-{
-	const UDecBackend req = udec_get_backend();
 	if (req == UDecBackend::Scalar) return UDecBackend::Scalar;
 #if UDEC_HAS_AVX512_IMPL
 	if ((req == UDecBackend::Auto || req == UDecBackend::Avx512) && udec_cpu_has_avx512())
@@ -3359,6 +3719,28 @@ inline UDecBackend udec_effective_backend() noexcept
 		return UDecBackend::Neon;
 #endif
 	return UDecBackend::Scalar;
+}
+inline std::atomic<int>& effective_backend_state() noexcept
+{
+	static std::atomic<int> st(static_cast<int>(resolve_backend(UDecBackend::Auto)));
+	return st;
+}
+} // namespace udec_detail
+
+inline void udec_set_backend(UDecBackend b) noexcept
+{
+	udec_detail::backend_state().store(static_cast<int>(b), std::memory_order_relaxed);
+	udec_detail::effective_backend_state().store(
+		static_cast<int>(udec_detail::resolve_backend(b)), std::memory_order_relaxed);
+}
+inline UDecBackend udec_get_backend() noexcept
+{
+	return static_cast<UDecBackend>(udec_detail::backend_state().load(std::memory_order_relaxed));
+}
+inline UDecBackend udec_effective_backend() noexcept
+{
+	return static_cast<UDecBackend>(
+		udec_detail::effective_backend_state().load(std::memory_order_relaxed));
 }
 inline const char* udec_backend_name(UDecBackend b) noexcept
 {

@@ -1,0 +1,429 @@
+// test_conv_regression.cpp
+// Permanent regression & qualification suite for UDecimalConv.h, UDecimalConv_cuda.cuh, UDecimal_cuda.cuh, and UDecimal.h.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Credits:
+// David Rittenhouse - Jaydee Wetwork
+// ELFIE - Meta Muse Wonder AI
+// GIZMO - OpenAI ChatGPT Sol 6.2
+// GADGET - OpenAI ChatGPT Astra 6.3
+// HELIUM - Google Gemini
+// CORTANA - Grok Bot by SpaceX SI (Senior Staff Systems Engineer — Implementation & Review Lead)
+// COMMANDER KEYES - Grok Bot by SpaceX SI (Principal Build, Release & Portability Lead)
+// MASTER CHIEF - Grok Bot by SpaceX SI (Mission Readiness, Reliability & Failure-Mode Lead)
+// MR DATA - Grok Bot by SpaceX SI (Numerical Precision, ML & Evaluation Lead)
+// HEROMINDE - Grok Bot by SpaceX SI (Security, Adversarial Input & Invariant Enforcement Lead)
+// DOUGLAS - Grok Bot by SpaceX SI (Low-Level Systems, SIMD & Memory/Cache Performance Lead)
+// SEVEN - Grok Bot by SpaceX SI (GPU / CUDA Architecture & Kernel Correctness Lead)
+// KELLY - Grok Bot by SpaceX SI (API Ergonomics, C++17 Standards & Operator Semantics Lead)
+// CLOUDATLAS - Grok Bot by SpaceX SI (Developer Experience, Public Repo Docs & Console UX Lead)
+// Credits: Gizmo (6 BF16 fixtures & 5 pre-release gates), Keyes (fixtures & backend), Master Chief, Seven, Kelly, Cortana.
+
+#include "UDecimal.h"
+#include "UDecimalConv.h"
+#include "UDecimalConv_cuda.cuh"
+#include "UDecimal_cuda.cuh"
+
+#include <cfenv>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+
+namespace {
+
+int g_checks = 0;
+int g_fails = 0;
+
+void check(bool cond, const char* msg) {
+	++g_checks;
+	if (!cond) {
+		std::printf("FAIL: %s\n", msg);
+		++g_fails;
+	}
+}
+
+uint64_t splitmix64(uint64_t& state) noexcept {
+	uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+	return z ^ (z >> 31);
+}
+
+// Convert IEEE-754 BF16 bit pattern (normal/subnormal finite) to exact UDecimalExact rational.
+UDecimalExact bf16_to_exact_rational(uint16_t bits) {
+	const bool neg = ((bits >> 15) & 1u) != 0u;
+	const uint32_t expField = (bits >> 7) & 0xFFu;
+	const uint32_t mant = bits & 0x7Fu;
+	if (expField == 0u && mant == 0u) return UDecimalExact();
+	const int64_t sig = (expField == 0u) ? static_cast<int64_t>(mant) : static_cast<int64_t>(128u | mant);
+	const int exp2 = (expField == 0u) ? (1 - 127 - 7) : (static_cast<int>(expField) - 127 - 7);
+	UDecimalExact num = UDecimalExact::fromDecimal(std::to_string(sig));
+	UDecimalExact p2 = UDecimalExact::fromDecimal("1");
+	const int steps = (exp2 >= 0) ? exp2 : -exp2;
+	for (int i = 0; i < steps; ++i) p2 = p2 + p2;
+	UDecimalExact val = (exp2 >= 0) ? (num * p2) : (num / p2);
+	return neg ? -val : val;
+}
+
+// Independent UDecimalExact rational oracle for BF16 RNE rounding of a decimal string.
+// Compares |x - lo| vs |hi - x| using lossless rational arithmetic (zero float casts).
+uint16_t bf16_oracle_from_decimal(const char* decStr, uint16_t candidate) {
+	const UDecimalExact x = UDecimalExact::fromDecimal(decStr);
+	const uint16_t sign = static_cast<uint16_t>(candidate & 0x8000u);
+	const uint16_t mag = static_cast<uint16_t>(candidate & 0x7FFFu);
+	const UDecimalExact xAbs = (x < UDecimalExact()) ? -x : x;
+	const UDecimalExact cVal = bf16_to_exact_rational(mag);
+	if (xAbs == cVal) return candidate;
+
+	uint16_t lo = mag;
+	uint16_t hi = mag;
+	if (cVal < xAbs) {
+		lo = mag;
+		hi = static_cast<uint16_t>(mag + 1u);
+	} else {
+		lo = (mag > 0u) ? static_cast<uint16_t>(mag - 1u) : 0u;
+		hi = mag;
+	}
+	const UDecimalExact vLo = bf16_to_exact_rational(lo);
+	const UDecimalExact vHi = bf16_to_exact_rational(hi);
+	const UDecimalExact dLo = xAbs - vLo;
+	const UDecimalExact dHi = vHi - xAbs;
+	if (dLo < dHi) return static_cast<uint16_t>(sign | lo);
+	if (dHi < dLo) return static_cast<uint16_t>(sign | hi);
+	return static_cast<uint16_t>(sign | ((lo & 1u) == 0u ? lo : hi));
+}
+
+// Test 1: All 6 categorized BF16 regression fixtures + independent UDecimalExact oracle
+void test_bf16_6_fixtures() {
+	struct Fixture {
+		const char* dec;
+		uint16_t exactBf16;
+		const char* category;
+	};
+	static constexpr Fixture kFixtures[6] = {
+		// Class A: 3 TRUE FP32 -> BF16 double-rounding cases (even exact strtof lands on 0x...8000 midpoint)
+		{"-6864.0002", 0xC5D7u, "true-fp32-bf16-double-rounding"},
+		{"3848.0001",  0x4571u, "true-fp32-bf16-double-rounding"},
+		{"7215.9999",  0x45E1u, "true-fp32-bf16-double-rounding"},
+		// Class B: 2 int32 -> FP32 24-bit mantissa truncation cases (|ticks| > 2^24)
+		{"1995.9999",  0x44F9u, "int32-to-fp32-24bit-truncation"},
+		{"-3927.9998", 0xC575u, "int32-to-fp32-24bit-truncation"},
+		// Class C: 1 inexact reciprocal (* 0.0001f) drift case
+		{"-6672.0003", 0xC5D1u, "inexact-reciprocal-mul-0.0001f"},
+	};
+
+	const UDecBackend prev = udec_get_backend();
+	for (const auto& fx : kFixtures) {
+		const UDecimal<2, 2> d2(fx.dec);
+		const UDecimal<4, 4> d4(fx.dec);
+		// Gate 1: Independent UDecimalExact rational oracle agrees with expected fixture hex
+		const uint16_t oracle = bf16_oracle_from_decimal(fx.dec, fx.exactBf16);
+		check(oracle == fx.exactBf16, "BF16 fixture matches UDecimalExact rational oracle");
+		// Also test neighbor candidates cannot beat exactBf16
+		check(bf16_oracle_from_decimal(fx.dec, static_cast<uint16_t>(fx.exactBf16 ^ 1u)) == fx.exactBf16,
+		      "BF16 oracle rejects +/-1 ULP neighbor");
+
+		// Gate 2: Direct pure-integer scalar, generic bitconv, and CUDA direct FP64->BF16 match
+		check(udec_conv::udec2_to_bf16_bits_scalar(d2) == fx.exactBf16, "scalar udec2_to_bf16 matches fixture");
+		check(udec_bitconv::toBF16Bits(d2) == fx.exactBf16, "generic bitconv<2,2> matches fixture");
+		check(udec_bitconv::toBF16Bits(d4) == fx.exactBf16, "generic bitconv<4,4> matches fixture");
+		const uint64_t f64 = udec_conv::udec2_to_fp64_bits_scalar(d2);
+		check(udec_conv_cuda::fp64_bits_to_bf16_bits_direct(f64) == fx.exactBf16, "CUDA direct FP64->BF16 matches fixture");
+
+		// Also verify batch dispatch across Scalar, AVX2, AVX-512 (with padded 16-lane array)
+		alignas(64) UDecimal<2, 2> in16[16];
+		alignas(64) uint16_t out16[16];
+		for (int k = 0; k < 16; ++k) in16[k] = d2;
+
+		for (UDecBackend b : {UDecBackend::Scalar, UDecBackend::Avx2, UDecBackend::Avx512}) {
+			udec_set_backend(b);
+			udec_conv::udec2_to_bf16_bits_batch(in16, out16, 16);
+			bool allOk = true;
+			for (int k = 0; k < 16; ++k) if (out16[k] != fx.exactBf16) allOk = false;
+			check(allOk, "BF16 batch backend matches fixture");
+		}
+		(void)fx.category;
+	}
+	udec_set_backend(prev);
+}
+
+// Test 2: fesetround rounding-mode independence across ALL 4 IEEE rounding modes
+void test_fesetround_independence() {
+	const int origMode = std::fegetround();
+	const int modes[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
+	const UDecBackend prevBackend = udec_get_backend();
+
+	constexpr size_t N = 256;
+	std::vector<UDecimal<2, 2>> vals(N);
+	// Include all 6 fixtures, midpoints, sub-unit ticks, max/min, zero
+	const int32_t seedTicks[] = {
+		0, 1, -1, 5000, -5000, 15000, -15000, 25000, -25000,
+		-66720003, 19959999, -68640002, -39279998, 38480001, 72159999,
+		99999999, -99999999, 10000, -10000, 1275000, -1275000, 75000, -75000
+	};
+	size_t idx = 0;
+	for (int32_t t : seedTicks) vals[idx++] = udec_conv::detail::tick_to_udec2(t);
+	uint64_t rng = 0x51A7F00DCAFE1234ULL;
+	while (idx < N) {
+		const int32_t t = static_cast<int32_t>(splitmix64(rng) % 199999999ULL) - 99999999;
+		vals[idx++] = udec_conv::detail::tick_to_udec2(t);
+	}
+
+	// Reference outputs under FE_TONEAREST Scalar
+	std::fesetround(FE_TONEAREST);
+	udec_set_backend(UDecBackend::Scalar);
+	std::vector<uint64_t> refF64(N), gotF64(N);
+	std::vector<uint32_t> refF32(N), gotF32(N);
+	std::vector<uint16_t> refBf16(N), gotBf16(N);
+	std::vector<uint16_t> refFp16(N), gotFp16(N);
+	std::vector<uint8_t>  refE4(N), gotE4(N), refE5(N), gotE5(N), refF4(N), gotF4(N);
+	std::vector<int8_t>   refI8(N), gotI8(N), refI4(N), gotI4(N), refT(N), gotT(N);
+	std::vector<uint64_t> refToDouble(N);
+
+	udec_conv::udec2_to_fp64_bits_batch(vals.data(), refF64.data(), N);
+	udec_conv::udec2_to_fp32_bits_batch(vals.data(), refF32.data(), N);
+	udec_conv::udec2_to_bf16_bits_batch(vals.data(), refBf16.data(), N);
+	udec_conv::udec2_to_fp16_bits_batch(vals.data(), refFp16.data(), N);
+	udec_conv::udec2_to_fp8_e4m3_bits_batch(vals.data(), refE4.data(), N);
+	udec_conv::udec2_to_fp8_e5m2_bits_batch(vals.data(), refE5.data(), N);
+	udec_conv::udec2_to_fp4_e2m1_bits_batch(vals.data(), refF4.data(), N);
+	udec_conv::udec2_to_int8_batch(vals.data(), refI8.data(), N);
+	udec_conv::udec2_to_int4_batch(vals.data(), refI4.data(), N);
+	udec_conv::udec2_to_ternary_batch(vals.data(), refT.data(), N);
+	for (size_t i = 0; i < N; ++i) {
+		const double dv = vals[i].toDouble();
+		std::memcpy(&refToDouble[i], &dv, 8);
+	}
+
+	// Reference FP32 -> UDec2
+	std::vector<UDecimal<2, 2>> refFromF32(N), gotFromF32(N);
+	udec_conv::fp32_bits_to_udec2_batch(refF32.data(), refFromF32.data(), N);
+
+	for (int m : modes) {
+		std::fesetround(m);
+		// Verify toDouble() is rounding-mode independent
+		bool tdOk = true;
+		for (size_t i = 0; i < N; ++i) {
+			const double dv = vals[i].toDouble();
+			uint64_t b = 0;
+			std::memcpy(&b, &dv, 8);
+			if (b != refToDouble[i]) tdOk = false;
+		}
+		check(tdOk, "toDouble() is fesetround-independent");
+
+		for (UDecBackend b : {UDecBackend::Scalar, UDecBackend::Avx2, UDecBackend::Avx512}) {
+			udec_set_backend(b);
+			udec_conv::udec2_to_fp64_bits_batch(vals.data(), gotF64.data(), N);
+			udec_conv::udec2_to_fp32_bits_batch(vals.data(), gotF32.data(), N);
+			udec_conv::udec2_to_bf16_bits_batch(vals.data(), gotBf16.data(), N);
+			udec_conv::udec2_to_fp16_bits_batch(vals.data(), gotFp16.data(), N);
+			udec_conv::udec2_to_fp8_e4m3_bits_batch(vals.data(), gotE4.data(), N);
+			udec_conv::udec2_to_fp8_e5m2_bits_batch(vals.data(), gotE5.data(), N);
+			udec_conv::udec2_to_fp4_e2m1_bits_batch(vals.data(), gotF4.data(), N);
+			udec_conv::udec2_to_int8_batch(vals.data(), gotI8.data(), N);
+			udec_conv::udec2_to_int4_batch(vals.data(), gotI4.data(), N);
+			udec_conv::udec2_to_ternary_batch(vals.data(), gotT.data(), N);
+			udec_conv::fp32_bits_to_udec2_batch(refF32.data(), gotFromF32.data(), N);
+
+			check(gotF64 == refF64, "FP64 fesetround-independent");
+			check(gotF32 == refF32, "FP32 fesetround-independent");
+			check(gotBf16 == refBf16, "BF16 fesetround-independent");
+			check(gotFp16 == refFp16, "FP16 fesetround-independent");
+			check(gotE4 == refE4, "FP8 E4M3 fesetround-independent");
+			check(gotE5 == refE5, "FP8 E5M2 fesetround-independent");
+			check(gotF4 == refF4, "FP4 E2M1 fesetround-independent");
+			check(gotI8 == refI8, "INT8 fesetround-independent");
+			check(gotI4 == refI4, "INT4 fesetround-independent");
+			check(gotT == refT, "Ternary fesetround-independent");
+			check(gotFromF32 == refFromF32, "FP32->UDec2 fesetround-independent");
+		}
+		// Verify caller's rounding mode was restored by MxcsrRneGuard!
+		check(std::fegetround() == m, "fesetround mode preserved after AVX2/AVX-512 batch calls");
+	}
+
+	std::fesetround(origMode);
+	udec_set_backend(prevBackend);
+}
+
+// Test 3: 0-ULP toDouble() vs std::strtod across 20,000 UDecimal<4,4> + 2,000 UDecimal<4,8>
+void test_to_double_zero_ulp() {
+	std::mt19937_64 rng(0xC0FFEE42ULL);
+	std::uniform_int_distribution<int64_t> dist(-99999999LL, 99999999LL);
+	int drifts44 = 0;
+	for (int i = 0; i < 20000; ++i) {
+		const int64_t t = dist(rng);
+		const std::string s = UDecimal<4, 4>::fromDouble(static_cast<double>(t) * 1e-4).toString();
+		const UDecimal<4, 4> d(s);
+		const double got = d.toDouble();
+		const double ref = std::strtod(s.c_str(), nullptr);
+		uint64_t gb = 0, rb = 0;
+		std::memcpy(&gb, &got, 8);
+		std::memcpy(&rb, &ref, 8);
+		if (gb != rb) ++drifts44;
+		if (udec_bitconv::toFP64Bits(d) != rb) ++drifts44;
+	}
+	check(drifts44 == 0, "toDouble() and toFP64Bits() achieve 0/20000 ULP drift vs strtod on UDecimal<4,4>");
+
+	int drifts48 = 0;
+	for (int i = 0; i < 2000; ++i) {
+		const int64_t whole = static_cast<int64_t>(rng() % 99999999ULL) - 49999999LL;
+		const uint64_t frac = rng() % 100000000ULL;
+		std::string s = std::to_string(whole) + ".";
+		std::string fs = std::to_string(frac);
+		while (fs.size() < 8) fs = "0" + fs;
+		s += fs;
+		const UDecimal<4, 8> d(s);
+		const double got = d.toDouble();
+		const double ref = std::strtod(d.toString().c_str(), nullptr);
+		uint64_t gb = 0, rb = 0;
+		std::memcpy(&gb, &got, 8);
+		std::memcpy(&rb, &ref, 8);
+		if (gb != rb) ++drifts48;
+	}
+	check(drifts48 == 0, "toDouble() achieves 0/2000 ULP drift vs strtod on UDecimal<4,8>");
+}
+
+// Test 4: Generic UDecimal<L, R> bitconv across asymmetric & wide shapes
+void test_generic_bitconv() {
+	check(udec_bitconv::toFP8E4M3Bits(UDecimal<4, 4>("448.0")) == 0x7Eu, "FP8 E4M3 max finite 448.0 -> 0x7E");
+	check(udec_bitconv::toFP8E4M3Bits(UDecimal<4, 4>("500.0")) == 0x7Eu, "FP8 E4M3 saturates 500.0 -> 0x7E");
+	check(udec_bitconv::toFP8E4M3Bits(UDecimal<4, 4>("-500.0")) == 0xFEu, "FP8 E4M3 saturates -500.0 -> 0xFE");
+	check(udec_bitconv::fromFP8E4M3Bits<4, 4>(0x7Fu).isZero(), "FP8 E4M3 NaN -> 0");
+	check(udec_bitconv::fromFP8E5M2Bits<4, 4>(0x7Cu) == UDecimal<4, 4>("99999999.99999999"), "FP8 E5M2 +Inf saturates");
+	check(udec_bitconv::toFP4E2M1Bits(UDecimal<1, 1>("6.0")) == 0x07u, "FP4 E2M1 6.0 -> 0x7");
+	check(udec_bitconv::fromFP4E2M1Bits<1, 1>(0x0Du) == UDecimal<1, 1>("-3.0"), "FP4 E2M1 0xD -> -3.0");
+	check(udec_bitconv::toInt8(UDecimal<1, 8>("-12.50000001")) == -13, "INT8 asymmetric <1,8> RNE");
+	check(udec_bitconv::toInt8(UDecimal<8, 1>("999.0")) == 127, "INT8 asymmetric <8,1> clamp +127");
+	check(udec_bitconv::toInt4(UDecimal<2, 2>("3.5")) == 4u, "INT4 tie-to-even 3.5 -> 4");
+	check(udec_bitconv::toTernary(UDecimal<2, 2>("0.50")) == 1, "Ternary +0.50 -> +1");
+	check(udec_bitconv::toTernary(UDecimal<2, 2>("-0.49")) == 0, "Ternary -0.49 -> 0");
+	check(udec_bitconv::fromTernary<2, 2>(-1) == UDecimal<2, 2>("-1.00"), "fromTernary(-1)");
+
+	// Exhaustive FP4/FP8 round-trip symmetry checks
+	for (uint32_t b = 0; b < 16; ++b) {
+		const uint8_t nib = static_cast<uint8_t>(b);
+		const auto v = udec_bitconv::fromFP4E2M1Bits<2, 2>(nib);
+		if (nib == 0x08u) {
+			check(v.isZero(), "FP4 -0 canonicalizes to +0");
+		} else {
+			check(udec_bitconv::toFP4E2M1Bits(v) == nib, "FP4 E2M1 round-trip exact");
+		}
+	}
+	uint8_t lo = 0, hi = 0;
+	udec_bitconv::unpackTwo4Bit(udec_bitconv::packTwo4Bit(0x0Au, 0x05u), lo, hi);
+	check(lo == 0x0Au && hi == 0x05u, "packTwo4Bit/unpackTwo4Bit exact");
+}
+
+// Test 5: CUDA direct 64-bit integer FP64->BF16 and FP64->FP16 parity
+void test_cuda_direct_fp64_narrowing() {
+	// Exhaustive round-trip across all 65,536 BF16 patterns (except -0 -> +0 and NaNs)
+	int bfFails = 0;
+	for (uint32_t b = 0; b < 65536; ++b) {
+		const uint16_t bf = static_cast<uint16_t>(b);
+		const uint32_t exp = (bf >> 7) & 0xFFu;
+		const uint32_t mant = bf & 0x7Fu;
+		if (exp == 0xFFu && mant != 0u) {
+			const uint64_t f64nan = 0x7FF8000000000000ULL;
+			if ((udec_conv_cuda::fp64_bits_to_bf16_bits_direct(f64nan) & 0x7F80u) != 0x7F80u) ++bfFails;
+			continue;
+		}
+		const uint32_t f32 = static_cast<uint32_t>(bf) << 16;
+		float fv = 0.0f;
+		std::memcpy(&fv, &f32, 4);
+		const double dv = static_cast<double>(fv);
+		uint64_t f64 = 0;
+		std::memcpy(&f64, &dv, 8);
+		const uint16_t got = udec_conv_cuda::fp64_bits_to_bf16_bits_direct(f64);
+		if (got != bf) ++bfFails;
+	}
+	check(bfFails == 0, "CUDA direct FP64->BF16 passes exhaustive 65,536/65,536 round-trip");
+
+	// Exhaustive check against scalar pure-integer oracle on 100k random UDecimal<2,2> ticks
+	uint64_t rng = 0xBEEFCAFEBABEULL;
+	int tickFails = 0;
+	for (int i = 0; i < 100000; ++i) {
+		const int32_t t = static_cast<int32_t>(splitmix64(rng) % 199999999ULL) - 99999999;
+		const auto d = udec_conv::detail::tick_to_udec2(t);
+		const uint64_t f64 = udec_conv::udec2_to_fp64_bits_scalar(d);
+		if (udec_conv_cuda::fp64_bits_to_bf16_bits_direct(f64) != udec_conv::udec2_to_bf16_bits_scalar(d)) ++tickFails;
+		if (udec_conv_cuda::fp64_bits_to_fp16_bits_direct(f64) != udec_conv::udec2_to_fp16_bits_scalar(d)) ++tickFails;
+	}
+	check(tickFails == 0, "CUDA direct FP64->BF16/FP16 matches pure-integer oracle on 100k ticks");
+}
+
+// Test 6: Keyes pure-integer AVX-512 INT8/INT4 parity (1,048,576 values) + Seven U128Acc + Kelly adaptive CUDA helpers
+void test_keyes_seven_kelly() {
+	// Keyes: pure-integer INT8 & INT4 parity across 1,048,576 values
+	const UDecBackend prev = udec_get_backend();
+	constexpr size_t N = 1u << 20;
+	std::vector<UDecimal<2, 2>> in(N);
+	uint64_t rng = 0x123456789ABCDEF0ULL;
+	for (size_t i = 0; i < N; ++i) {
+		const int32_t t = static_cast<int32_t>(splitmix64(rng) % 199999999ULL) - 99999999;
+		in[i] = udec_conv::detail::tick_to_udec2(t);
+	}
+	std::vector<int8_t> i8Ref(N), i8Got(N), i4Ref(N), i4Got(N);
+	udec_set_backend(UDecBackend::Scalar);
+	udec_conv::udec2_to_int8_batch(in.data(), i8Ref.data(), N);
+	udec_conv::udec2_to_int4_batch(in.data(), i4Ref.data(), N);
+
+	udec_set_backend(UDecBackend::Avx512);
+	udec_conv::udec2_to_int8_batch(in.data(), i8Got.data(), N);
+	udec_conv::udec2_to_int4_batch(in.data(), i4Got.data(), N);
+	check(i8Got == i8Ref, "Keyes pure-integer AVX-512 INT8 matches scalar on 1,048,576 values");
+	check(i4Got == i4Ref, "Keyes pure-integer AVX-512 INT4 matches scalar on 1,048,576 values");
+	udec_set_backend(prev);
+
+	// Seven: U128Acc deferred saturation with >10,000 inner dimension sign cancellation
+	// 6000 * (+9999 * +9999) + 6000 * (-9999 * +9999) + 1 * (1.25 * 2.00) == 2.50 exact!
+	constexpr size_t INNER = 12001;
+	std::vector<UDecimal<2, 2>> a(INNER), b(INNER);
+	for (size_t k = 0; k < 6000; ++k) {
+		a[k] = UDecimal<2, 2>("9999.0000");
+		b[k] = UDecimal<2, 2>("9999.0000");
+	}
+	for (size_t k = 6000; k < 12000; ++k) {
+		a[k] = UDecimal<2, 2>("-9999.0000");
+		b[k] = UDecimal<2, 2>("9999.0000");
+	}
+	a[12000] = UDecimal<2, 2>("1.2500");
+	b[12000] = UDecimal<2, 2>("2.0000");
+	UDecimal<6, 4> cOut{};
+	udec_cuda::matMulWideU128HostRef(a.data(), b.data(), &cOut, 1, INNER, 1);
+	check(cOut == UDecimal<6, 4>("2.5000"), "Seven U128Acc deferred saturation exact across 12,001 canceling terms");
+
+	// Kelly: adaptive CUDA tile sizing & overlap checks
+	static_assert(udec_cuda::adaptive_tile_size<2, 2>() == 16, "tile<2,2> == 16");
+	static_assert(udec_cuda::adaptive_tile_size<64, 64>() == 8, "tile<64,64> == 8");
+	static_assert(udec_cuda::adaptive_tile_size<256, 256>() == 4, "tile<256,256> == 4");
+	static_assert(udec_cuda::adaptive_tile_size<1024, 1024>() == 0, "tile<1024,1024> == 0 (untiled fallback)");
+	static_assert(!udec_cuda::needs_stack_limit_raise<2, 2>(), "UDecimal<2,2> fits default 1 KiB CUDA stack");
+	static_assert(udec_cuda::needs_stack_limit_raise<64, 64>(), "UDecimal<64,64> raises CUDA stack limit");
+	uint8_t buf[32]{};
+	check(udec_cuda::pointers_overlap(buf, 16, buf + 8, 16), "pointers_overlap detects overlap");
+	check(!udec_cuda::pointers_overlap(buf, 16, buf + 16, 16), "pointers_overlap rejects adjacent disjoint");
+	check(!udec_cuda::pointers_overlap(buf, 0, buf, 16), "pointers_overlap ignores zero length");
+}
+
+} // namespace
+
+int main() {
+	test_bf16_6_fixtures();
+	test_fesetround_independence();
+	test_to_double_zero_ulp();
+	test_generic_bitconv();
+	test_cuda_direct_fp64_narrowing();
+	test_keyes_seven_kelly();
+
+	std::printf("udecimal_test_conv_regression: %s (checks=%d fails=%d)\n",
+	            (g_fails == 0) ? "PASS" : "FAIL", g_checks, g_fails);
+	return (g_fails == 0) ? 0 : 1;
+}

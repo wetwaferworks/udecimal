@@ -16,6 +16,12 @@ CMake builds enable **AVX-512** (`UDEC_AVX512=ON`), **AVX2** (`UDEC_AVX2=ON`), a
 - `include/UMatrix.h` - Flat row-major `UMatrix<L, R>` container with zero-allocation `*Into()` ops, operators, and wide accumulators.
 - `src/udecimal_captcha_demo.cpp` - Standalone `UMatrix<4, 8>` noisy CAPTCHA learner demo.
 - `include/UDecimal.h` - Single self-contained header containing core `UDecimal<L, R>` (`uint8_t` limbs, `sizeof == L + R + 1`, trivially copyable), host-only `UDecimalExact`, runtime CPUID+XGETBV selector (`Auto`, `Scalar`, `Avx512`, `Avx2`, `Neon`), and opt-in (`UDEC_ENABLE_AVX512`) x86-64 AT&T inline-assembly ZMM kernels (GCC/Clang, no `-mavx512*` needed) plus matching `__declspec(noinline)` `_mm512_*` intrinsics (MSVC x64, no global `/arch:AVX512` needed) with safe scalar fallback.
+- `include/UDecimalConv.h` - Unified zero-cast bit-exact LLM format converter combining `udec_conv` (10 bidirectional `UDecimal<2, 2>` formats with pure-integer 128-bit scalar core, MSVC-portable `u128` fallback, AVX-512 `{rn-sae}` & pure-integer `vpmuludq` INT8/INT4, and MXCSR-guarded AVX2) and `udec_bitconv` (generic `UDecimal<L, R>` up to `L + R <= 64`, host & CUDA safe).
+- `include/UDecimalConv_cuda.cuh` - CUDA inline PTX converter using direct 64-bit integer `FP64 -> BF16` / `FP64 -> FP16` RNE (zero FP32 intermediate, zero double-rounding).
+- `src/udecimal_conv_suite.cpp` - Exhaustive bit-pattern sweeps, 1M-element SIMD parity checks, and throughput benchmark across all 10 LLM formats.
+- `tests/test_conv_regression.cpp` - Permanent regression suite locking all 6 categorized BF16 fixtures, `fesetround` 4-mode independence, `UDecimalExact` rational oracle checks, 0-ULP `toDouble()` vs `strtod`, CUDA direct FP64 narrowing, Seven `U128Acc` wide cancellation, and Kelly adaptive CUDA tile sizing.
+- `tests/test_adversarial_formats.cpp` - Adversarial `.umat` checkpoint, overlap, extreme-value, and exhaustive bit-exact format torture tests.
+- `tests/test_eval_suite.cpp` - 100k micro-update conservation, 30-epoch softmax determinism hash, and 16,384-weight SQNR quantization drift evaluation suite.
 - `include/UDecimal_cuda.cuh` - Opt-in (`UDEC_ENABLE_CUDA`) CUDA kernels executing `UDecimal<2>` natively on GPU via `UDEC_HD`.
 - `src/udecimal_battery.cpp` - Portable console adversarial & fuzz test battery (1,502,819+ checks, 288,000 fuzz ops, portable pure-C++ 128-bit oracle, SHA-256 verification).
 - `cuda/udecimal_cuda_parity.cu` - Live GPU vs. CPU bit-exact parity harness (16,384 cases across 6 kernels, 98,304 checks).
@@ -163,6 +169,36 @@ A standalone, zero-dependency learning example (`src/udecimal_captcha_demo.cpp`,
 - **Binary checkpoint I/O (`UMatrix`):** `saveBinary(path)` / `loadBinary(path)` via C `FILE*` with versioned `"UMAT"` header, version, `L`, `R`, `rows`, `cols`, and 64-bit FNV-1a payload checksum verified strictly on load.
 - **Runtime-gated SIMD dispatch (`Auto`):** `Avx512 -> Avx2 -> Neon -> Scalar`. The 8-wide AVX2 backend (`OSXSAVE`, `XCR0 & 0x06 == 0x06`, `AVX2` CPUID leaf 7 EBX bit 5) runs without global `/arch:AVX2` or `-mavx2` flags, accelerating non-AVX-512 x86-64 CPUs such as Intel Core i5-12450H live. ARM64 builds enable a compile-time 4-wide NEON (`<arm_neon.h>`) path.
 - **Tiled CUDA `matMul`:** `include/UDecimal_cuda.cuh` provides `umatrix_matmul_tiled_kernel<L, R, 16>` (16x16 `__shared__` memory tiles preserving exact sequential `k` accumulation order for 100% bit-exact CPU parity).
+
+
+## Bit-Exact Format Conversion Throughput & Numerical Accuracy
+
+Measured on Intel(R) Xeon(R) Processor (Clang 19.1.7 `-O3`, `N = 1,048,576`, 10 iterations, 0 parity mismatches vs pure-integer scalar, 100% `fesetround`-independent across all 4 IEEE rounding modes):
+
+| Conversion | Scalar (M elem/s) | AVX2 (M elem/s) | AVX-512 (M elem/s) | Parity Mismatches |
+| --- | ---: | ---: | ---: | ---: |
+| `UDec2 -> FP64` | 47.0 | 439.8 | **520.4** | 0 / 1,048,576 |
+| `UDec2 -> FP32` | 46.5 | 386.7 | **485.4** | 0 / 1,048,576 |
+| `UDec2 -> BF16` (direct FP64→BF16 RNE) | 46.7 | 295.6 | **480.0** | 0 / 1,048,576 |
+| `UDec2 -> INT8` (pure-int `vpmuludq`) | 136.1 | 329.9 | **494.0** | 0 / 1,048,576 |
+| `UDec2 -> INT4` (pure-int `vpmuludq`) | 84.6 | 330.2 | **491.8** | 0 / 1,048,576 |
+| `UDec2 -> Ternary` (1.58-bit) | 680.8 | 502.7 | **653.5** | 0 / 1,048,576 |
+| `FP64 -> UDec2` (exact 128-bit integer) | 55.6 | 57.2 | **57.2** | 0 / 1,048,576 |
+
+*Suite C `FP32 -> BF16` RNE inline-asm throughput (16,384 weights, Clang 19 `-O3`):* **6,740.31 Mval/s** (AVX-512), **4,068.97 Mval/s** (AVX2), 0 / 16,384 + 0 / 32 edge mismatches.
+
+### Numerical Accuracy & Determinism Highlights
+
+- **Exhaustive bit-pattern sweeps:** 65,536/65,536 BF16, 65,536/65,536 FP16, 256/256 FP8 E4M3FN (`0x7E`/`0xFE` saturation), 256/256 FP8 E5M2, 16/16 FP4 E2M1, and all INT8/INT4/Ternary values — **0 failures**.
+- **6 categorized BF16 regression fixtures (locked in `tests/test_conv_regression.cpp`):**
+  - 3 true `FP32 -> BF16` double-rounding cases: `-6864.0002` (`0xC5D7`), `3848.0001` (`0x4571`), `7215.9999` (`0x45E1`).
+  - 2 `int32 -> FP32` 24-bit mantissa truncation cases (`|tick| > 2^24`): `1995.9999` (`0x44F9`), `-3927.9998` (`0xC575`).
+  - 1 inexact reciprocal (`* 0.0001f`) case: `-6672.0003` (`0xC5D1`).
+- **`toDouble()` 0-ULP exactness:** **0 / 20,000** ULP drifts vs `std::strtod` on `UDecimal<4, 4>` and **0 / 2,000** on `UDecimal<4, 8>` (host & CUDA safe pure-integer `BigUInt<48>` for `L + R <= 64`).
+- **100,000 micro-update conservation (Suite A):** `UDec<4, 8>+Res` = **0.000e+00** error across `+1e-7`, alternating `±1e-9`, and sub-grid `+1e-9` (vs `FP64` `5.8e-12`–`8.3e-12`, `FP32` `1.9e-3` drift / 100% swamp, `BF16`/`FP16` 100,000/100,000 swamped).
+- **30-epoch softmax determinism (Suite B):** `UDec<4, 8>+Res` produces identical SHA-256 weight hash `8885ab8d3c3371d8236235d4ff6b2b19898115a9c701e1eefb1d38eded40fa9c` across 1T×2, 4T×2, GCC, Clang, Release, and ASan+UBSan builds.
+- **LLM quantization SQNR curve (Suite C, 16,384 weights):** `FP64` 999.99 dB → `FP32` 151.62 → `FP16` 73.53 → `BF16` 55.48 → `INT8` 31.95 → `FP8 E4M3` 31.76 → `FP8 E5M2` 25.80 → `INT4` 25.53 → `Ternary` 0.18 dB.
+- **Pre-resolved backend dispatch:** `udec_effective_backend()` resolves on write in `udec_set_backend()`, reducing hot-path reads to a single relaxed atomic load (TSan verified race-free across 8 threads).
 
 ## License
 
