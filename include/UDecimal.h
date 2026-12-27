@@ -88,10 +88,10 @@ namespace udec_detail {
 // on a 1 MB Windows default thread stack). Widths <= 1024 stay stack-only and
 // noexcept with zero heap allocation (and full CUDA device compatibility).
 namespace udec_detail {
-	static constexpr size_t UDEC_STACK_LIMIT_N = 1024;
+	static constexpr size_t UDEC_STACK_LIMIT_TOTAL = 2048;
 }
 
-template <size_t N> class UDecimal;
+template <size_t L, size_t R = L> class UDecimal;
 
 #ifndef __CUDA_ARCH__
 // Exact rational companion. Dynamic storage lives outside the compact
@@ -106,7 +106,7 @@ private:
 
 	struct AlreadyReducedTag {};
 
-	template <size_t N> friend class UDecimal;
+	template <size_t L, size_t R> friend class UDecimal;
 
 	static void trim(Mag& a) noexcept
 	{
@@ -464,7 +464,7 @@ struct UDecimalQuantizationStatus
 };
 
 namespace udec_detail {
-	template <size_t N>
+	template <size_t L, size_t R>
 	struct Avx512OpHook
 	{
 		static bool tryAdd(const uint8_t*, const uint8_t*, uint8_t*) noexcept { return false; }
@@ -474,7 +474,7 @@ namespace udec_detail {
 	};
 #if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
 	template <>
-	struct Avx512OpHook<2>
+	struct Avx512OpHook<2, 2>
 	{
 		static bool tryAdd(const uint8_t* a, const uint8_t* b, uint8_t* r) noexcept { return avx512_try_add5(a, b, r); }
 		static bool trySub(const uint8_t* a, const uint8_t* b, uint8_t* r) noexcept { return avx512_try_sub5(a, b, r); }
@@ -484,41 +484,48 @@ namespace udec_detail {
 #endif
 }
 
-template <size_t N>
+template <size_t L, size_t R>
 class UDecimal
 {
-	static_assert(N >= 1, "UDecimal needs at least one byte a side");
-	static_assert(N <= 100000, "UDecimal width exceeds accumulator bounds");
+	static_assert(L >= 1 && R >= 1, "UDecimal needs at least one limb on each side");
+	static_assert(L <= 200000 && R <= 200000 - L, "UDecimal total width exceeds accumulator bounds");
+
+public:
+	static constexpr size_t LEFT_LIMBS = L;
+	static constexpr size_t RIGHT_LIMBS = R;
+	static constexpr size_t TOTAL_LIMBS = L + R;
 
 private:
-	uint8_t left[N]{};   // integer pairs, left[0] is most significant
-	uint8_t right[N]{};  // fraction pairs, right[0] is first past the point
+	uint8_t left[L]{};   // integer pairs, left[0] is most significant
+	uint8_t right[R]{};  // fraction pairs, right[0] is first past the point
 	bool bSign{false};
 
-	static constexpr int PAIRS = static_cast<int>(2 * N);
-	static constexpr int FRAC = static_cast<int>(N);
-	static constexpr bool USE_STACK_SCRATCH = (N <= udec_detail::UDEC_STACK_LIMIT_N);
+	static constexpr int PAIRS = static_cast<int>(TOTAL_LIMBS);
+	static constexpr int FRAC = static_cast<int>(R);
+	static constexpr bool USE_STACK_SCRATCH = (TOTAL_LIMBS <= udec_detail::UDEC_STACK_LIMIT_TOTAL);
 
 	UDEC_HD constexpr uint8_t pairAt(int pos) const noexcept
 	{
 		return (pos < FRAC)
-			? right[N - 1 - static_cast<size_t>(pos)]
-			: left[2 * N - 1 - static_cast<size_t>(pos)];
+			? right[R - 1 - static_cast<size_t>(pos)]
+			: left[TOTAL_LIMBS - 1 - static_cast<size_t>(pos)];
 	}
 	UDEC_HD void setPairAt(int pos, uint8_t v) noexcept
 	{
-		if (pos < FRAC) right[N - 1 - static_cast<size_t>(pos)] = v;
-		else left[2 * N - 1 - static_cast<size_t>(pos)] = v;
+		if (pos < FRAC) right[R - 1 - static_cast<size_t>(pos)] = v;
+		else left[TOTAL_LIMBS - 1 - static_cast<size_t>(pos)] = v;
 	}
 
 	UDEC_HD void setZero() noexcept
 	{
-		for (size_t i = 0; i < N; ++i) { left[i] = 0; right[i] = 0; }
+		for (size_t i = 0; i < L; ++i) left[i] = 0;
+		for (size_t i = 0; i < R; ++i) right[i] = 0;
 		bSign = false;
 	}
 	UDEC_HD void setMaxMag() noexcept
 	{
-		for (size_t i = 0; i < N; ++i) { left[i] = 99; right[i] = 99; }
+		for (size_t i = 0; i < L; ++i) left[i] = 99;
+		for (size_t i = 0; i < R; ++i) right[i] = 99;
 	}
 	UDEC_HD bool isZeroMag() const noexcept
 	{
@@ -603,24 +610,24 @@ private:
 	UDEC_HD static void mulSmall(const uint32_t* b, uint32_t t, uint32_t* out) noexcept
 	{
 		uint32_t carry = 0;
-		for (size_t i = 0; i < 2 * N; ++i)
+		for (size_t i = 0; i < TOTAL_LIMBS; ++i)
 		{
 			uint32_t v = b[i] * t + carry;
 			out[i] = v % 100u;
 			carry = v / 100u;
 		}
-		out[2 * N] = carry;
+		out[TOTAL_LIMBS] = carry;
 	}
 	UDEC_HD static int cmpArr(const uint32_t* a, const uint32_t* b) noexcept
 	{
-		for (size_t i = 2 * N + 1; i-- > 0;)
+		for (size_t i = TOTAL_LIMBS + 1; i-- > 0;)
 			if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
 		return 0;
 	}
 	UDEC_HD static void subArr(uint32_t* a, const uint32_t* b) noexcept
 	{
 		int borrow = 0;
-		for (size_t i = 0; i < 2 * N + 1; ++i)
+		for (size_t i = 0; i < TOTAL_LIMBS + 1; ++i)
 		{
 			int d = static_cast<int>(a[i]) - static_cast<int>(b[i]) - borrow;
 			if (d < 0) { d += 100; borrow = 1; }
@@ -635,26 +642,26 @@ private:
 		for (int i = 0; i < PAIRS; ++i)
 			for (int j = 0; j < PAIRS; ++j)
 				acc[i + j] += static_cast<uint32_t>(lhs.pairAt(i)) * static_cast<uint32_t>(rhs.pairAt(j));
-		for (size_t i = 0; i + 1 < 4 * N; ++i)
+		for (size_t i = 0; i + 1 < 2 * TOTAL_LIMBS; ++i)
 		{
 			acc[i + 1] += acc[i] / 100u;
 			acc[i] %= 100u;
 		}
 		bool ovf = false;
-		for (size_t i = 3 * N; i < 4 * N; ++i)
+		for (size_t i = R + TOTAL_LIMBS; i < 2 * TOTAL_LIMBS; ++i)
 			if (acc[i] != 0) ovf = true;
 		bool up = false;
-		uint32_t top = acc[N - 1];
+		uint32_t top = acc[R - 1];
 		if (top > 50u) up = true;
 		else if (top == 50u)
 		{
 			bool sticky = false;
-			for (size_t i = 0; i + 1 < N; ++i)
+			for (size_t i = 0; i + 1 < R; ++i)
 				if (acc[i] != 0) sticky = true;
-			if (sticky || (acc[N] % 2u == 1u)) up = true;
+			if (sticky || (acc[R] % 2u == 1u)) up = true;
 		}
 		for (int k = 0; k < PAIRS; ++k)
-			r.setPairAt(k, static_cast<uint8_t>(acc[N + static_cast<size_t>(k)]));
+			r.setPairAt(k, static_cast<uint8_t>(acc[R + static_cast<size_t>(k)]));
 		if (up && r.incrementMag()) ovf = true;
 		if (ovf) r.setMaxMag();
 		r.bSign = (lhs.bSign != rhs.bSign);
@@ -670,12 +677,12 @@ private:
 		UDecimal r;
 		for (int i = 0; i < PAIRS; ++i)
 		{
-			dd[N + static_cast<size_t>(i)] = lhs.pairAt(i);
+			dd[R + static_cast<size_t>(i)] = lhs.pairAt(i);
 			bb[i] = rhs.pairAt(i);
 		}
-		for (int pos = static_cast<int>(3 * N) - 1; pos >= 0; --pos)
+		for (int pos = static_cast<int>(TOTAL_LIMBS + R) - 1; pos >= 0; --pos)
 		{
-			for (size_t k = 2 * N; k > 0; --k) rem[k] = rem[k - 1];
+			for (size_t k = TOTAL_LIMBS; k > 0; --k) rem[k] = rem[k - 1];
 			rem[0] = dd[pos];
 			int lo = 0, hi = 99;
 			while (lo < hi)
@@ -693,17 +700,17 @@ private:
 			}
 		}
 		uint32_t carry = 0;
-		for (size_t i = 0; i < 2 * N + 1; ++i)
+		for (size_t i = 0; i < TOTAL_LIMBS + 1; ++i)
 		{
 			uint32_t v = rem[i] * 2u + carry;
 			twice[i] = v % 100u;
 			carry = v / 100u;
 		}
-		twice[2 * N + 1] = carry;
+		twice[TOTAL_LIMBS + 1] = carry;
 		int c = 0;
-		for (size_t i = 2 * N + 2; i-- > 0;)
+		for (size_t i = TOTAL_LIMBS + 2; i-- > 0;)
 		{
-			uint32_t bv = i < 2 * N ? bb[i] : 0u;
+			uint32_t bv = i < TOTAL_LIMBS ? bb[i] : 0u;
 			if (twice[i] != bv) { c = twice[i] < bv ? -1 : 1; break; }
 		}
 		bool up = c > 0 || (c == 0 && (qq[0] % 2u == 1u));
@@ -711,7 +718,7 @@ private:
 		{
 			size_t i = 0;
 			uint32_t cy = 1;
-			while (cy != 0 && i < 3 * N)
+			while (cy != 0 && i < TOTAL_LIMBS + R)
 			{
 				uint32_t v = qq[i] + cy;
 				qq[i] = v % 100u;
@@ -720,7 +727,7 @@ private:
 			}
 		}
 		bool ovf = false;
-		for (size_t i = 2 * N; i < 3 * N; ++i)
+		for (size_t i = TOTAL_LIMBS; i < TOTAL_LIMBS + R; ++i)
 			if (qq[i] != 0) ovf = true;
 		if (ovf) r.setMaxMag();
 		else
@@ -733,38 +740,39 @@ private:
 
 	UDEC_HD UDecimal mulImpl(const UDecimal& rhs, std::true_type) const noexcept
 	{
-		uint32_t acc[4 * N]{};
+		uint32_t acc[2 * TOTAL_LIMBS]{};
 		return mulCore(*this, rhs, acc);
 	}
 #ifndef __CUDA_ARCH__
 	UDecimal mulImpl(const UDecimal& rhs, std::false_type) const
 	{
-		std::vector<uint32_t> acc(4 * N, 0);
+		std::vector<uint32_t> acc(2 * TOTAL_LIMBS, 0);
 		return mulCore(*this, rhs, acc.data());
 	}
 #endif
 
 	UDEC_HD UDecimal divImpl(const UDecimal& rhs, std::true_type) const noexcept
 	{
-		uint32_t dd[3 * N]{};
-		uint32_t bb[2 * N]{};
-		uint32_t qq[3 * N]{};
-		uint32_t rem[2 * N + 1]{};
-		uint32_t prod[2 * N + 1]{};
-		uint32_t twice[2 * N + 2]{};
+		uint32_t dd[TOTAL_LIMBS + R]{};
+		uint32_t bb[TOTAL_LIMBS]{};
+		uint32_t qq[TOTAL_LIMBS + R]{};
+		uint32_t rem[TOTAL_LIMBS + 1]{};
+		uint32_t prod[TOTAL_LIMBS + 1]{};
+		uint32_t twice[TOTAL_LIMBS + 2]{};
 		return divCore(*this, rhs, dd, bb, qq, rem, prod, twice);
 	}
 #ifndef __CUDA_ARCH__
 	UDecimal divImpl(const UDecimal& rhs, std::false_type) const
 	{
-		const size_t n = N;
-		std::vector<uint32_t> scratch(14 * n + 4, 0);
+		const size_t t = TOTAL_LIMBS;
+		const size_t tr = TOTAL_LIMBS + R;
+		std::vector<uint32_t> scratch(2 * tr + 4 * t + 4, 0);
 		uint32_t* dd    = scratch.data();
-		uint32_t* bb    = dd + 3 * n;
-		uint32_t* qq    = bb + 2 * n;
-		uint32_t* rem   = qq + 3 * n;
-		uint32_t* prod  = rem + (2 * n + 1);
-		uint32_t* twice = prod + (2 * n + 1);
+		uint32_t* bb    = dd + tr;
+		uint32_t* qq    = bb + t;
+		uint32_t* rem   = qq + tr;
+		uint32_t* prod  = rem + (t + 1);
+		uint32_t* twice = prod + (t + 1);
 		return divCore(*this, rhs, dd, bb, qq, rem, prod, twice);
 	}
 #endif
@@ -850,9 +858,9 @@ public:
 
 	Exact exact() const
 	{
-		typename Exact::Mag n(2 * N, 0);
+		typename Exact::Mag n(TOTAL_LIMBS, 0);
 		for (int i = 0; i < PAIRS; ++i) n[static_cast<size_t>(i)] = pairAt(i);
-		return Exact(n, Exact::power100(N), bSign);
+		return Exact(n, Exact::power100(R), bSign);
 	}
 	Exact addExact(const UDecimal& rhs) const { return exact() + rhs.exact(); }
 	Exact subtractExact(const UDecimal& rhs) const { return exact() - rhs.exact(); }
@@ -862,8 +870,8 @@ public:
 	static UDecimal quantizeExact(const Exact& value, QuantizationStatus& status)
 	{
 		typename Exact::Mag q, rem;
-		Exact::divmod(Exact::mul(value.num, Exact::power100(N)), value.den, q, rem);
-		typename Exact::Mag cap(2 * N, 99);
+		Exact::divmod(Exact::mul(value.num, Exact::power100(R)), value.den, q, rem);
+		typename Exact::Mag cap(TOTAL_LIMBS, 99);
 		int capCmp = Exact::cmp(q, cap);
 		status.rounded = !Exact::zero(rem);
 		status.saturated = capCmp > 0 || (capCmp == 0 && status.rounded);
@@ -964,15 +972,15 @@ public:
 	std::string toString() const
 	{
 		std::string s;
-		s.reserve(4 * N + 2);
+		s.reserve(2 * TOTAL_LIMBS + 2);
 		if (bSign && !isZeroMag()) s.push_back('-');
 		bool started = false;
-		for (size_t i = 0; i < N; ++i)
+		for (size_t i = 0; i < L; ++i)
 		{
 			uint8_t v = left[i];
 			if (!started)
 			{
-				if (v == 0 && i + 1 < N) continue;
+				if (v == 0 && i + 1 < L) continue;
 				s += std::to_string(static_cast<unsigned>(v));
 				started = true;
 			}
@@ -983,7 +991,7 @@ public:
 			}
 		}
 		s += '.';
-		for (size_t i = 0; i < N; ++i)
+		for (size_t i = 0; i < R; ++i)
 		{
 			uint8_t v = right[i];
 			s += static_cast<char>('0' + v / 10u);
@@ -1034,11 +1042,11 @@ public:
 	UDEC_HD UDecimal operator+(const UDecimal& rhs) const noexcept
 	{
 #if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
-		if constexpr (N == 2)
+		if constexpr (L == 2 && R == 2)
 		{
 			uint8_t a5[5], b5[5], r5[5];
 			pack5(a5); rhs.pack5(b5);
-			if (udec_detail::Avx512OpHook<N>::tryAdd(a5, b5, r5))
+			if (udec_detail::Avx512OpHook<L, R>::tryAdd(a5, b5, r5))
 			{
 				UDecimal r; r.unpack5(r5); return r;
 			}
@@ -1049,11 +1057,11 @@ public:
 	UDEC_HD UDecimal operator-(const UDecimal& rhs) const noexcept
 	{
 #if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
-		if constexpr (N == 2)
+		if constexpr (L == 2 && R == 2)
 		{
 			uint8_t a5[5], b5[5], r5[5];
 			pack5(a5); rhs.pack5(b5);
-			if (udec_detail::Avx512OpHook<N>::trySub(a5, b5, r5))
+			if (udec_detail::Avx512OpHook<L, R>::trySub(a5, b5, r5))
 			{
 				UDecimal r; r.unpack5(r5); return r;
 			}
@@ -1066,11 +1074,11 @@ public:
 	UDEC_HD UDecimal operator*(const UDecimal& rhs) const noexcept(USE_STACK_SCRATCH)
 	{
 #if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
-		if constexpr (N == 2)
+		if constexpr (L == 2 && R == 2)
 		{
 			uint8_t a5[5], b5[5], r5[5];
 			pack5(a5); rhs.pack5(b5);
-			if (udec_detail::Avx512OpHook<N>::tryMul(a5, b5, r5))
+			if (udec_detail::Avx512OpHook<L, R>::tryMul(a5, b5, r5))
 			{
 				UDecimal r; r.unpack5(r5); return r;
 			}
@@ -1086,11 +1094,11 @@ public:
 	UDEC_HD UDecimal operator/(const UDecimal& rhs) const noexcept(USE_STACK_SCRATCH)
 	{
 #if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
-		if constexpr (N == 2)
+		if constexpr (L == 2 && R == 2)
 		{
 			uint8_t a5[5], b5[5], r5[5];
 			pack5(a5); rhs.pack5(b5);
-			if (udec_detail::Avx512OpHook<N>::tryDiv(a5, b5, r5))
+			if (udec_detail::Avx512OpHook<L, R>::tryDiv(a5, b5, r5))
 			{
 				UDecimal r; r.unpack5(r5); return r;
 			}

@@ -19,6 +19,7 @@
 // HELIUM - Google Gemini
 
 #include "UDecimal.h"
+#include "UMatrix.h"
 
 #include <chrono>
 #include <climits>
@@ -1170,6 +1171,441 @@ static std::string runAvx512Parity(size_t count, long& avxChecks, long& avxFails
 	return h.hex();
 }
 
+
+// ---------- Section [7]: Asymmetric UDecimal<L, R> Oracle & Suite ----------
+template <size_t L, size_t R>
+struct OracleLR
+{
+	static I128 scale() { return ipow128(100, static_cast<int>(R)); }
+	static I128 maxT() { return ipow128(100, static_cast<int>(L + R)) - I128(1); }
+	static void fmtInto(I128 t, std::string& out)
+	{
+		out.clear();
+		U128 sc = scale().mag;
+		U128 ip, fp;
+		U128::divmod(t.mag, sc, ip, fp);
+		if (t.neg && !t.mag.isZero()) out.push_back('-');
+		u128Append(ip, out);
+		out.push_back('.');
+		const size_t fracStart = out.size();
+		u128Append(fp, out);
+		const size_t fracLen = out.size() - fracStart;
+		if (fracLen < 2 * R)
+			out.insert(fracStart, 2 * R - fracLen, '0');
+	}
+	static std::string fmt(I128 t)
+	{
+		std::string out;
+		out.reserve(2 * (L + R) + 4);
+		fmtInto(t, out);
+		return out;
+	}
+	static U128 rneMag(U128 p, U128 q)
+	{
+		U128 fl, r;
+		U128::divmod(p, q, fl, r);
+		U128 twice = r << 1;
+		if (twice > q || (twice == q && (fl.lo & 1ULL))) fl = fl + U128(1, 0);
+		return fl;
+	}
+	static I128 clamp(U128 m, bool neg)
+	{
+		U128 mx = maxT().mag;
+		if (m > mx) m = mx;
+		if (m.isZero()) return I128(0);
+		return I128(m, neg);
+	}
+	static I128 add(I128 a, I128 b)
+	{
+		if (a.neg == b.neg) return clamp(a.mag + b.mag, a.neg);
+		if (a.mag == b.mag) return I128(0);
+		if (a.mag > b.mag) return clamp(a.mag - b.mag, a.neg);
+		return clamp(b.mag - a.mag, b.neg);
+	}
+	static I128 mul(I128 a, I128 b)
+	{
+		if (a.isZero() || b.isZero()) return I128(0);
+		return clamp(rneMag(a.mag * b.mag, scale().mag), a.neg != b.neg);
+	}
+	static I128 div(I128 a, I128 b)
+	{
+		if (b.isZero()) return a.isZero() ? I128(0) : I128(maxT().mag, a.neg);
+		if (a.isZero()) return I128(0);
+		return clamp(rneMag(a.mag * scale().mag, b.mag), a.neg != b.neg);
+	}
+};
+
+template <size_t L, size_t R>
+static void fmtUdecLRInto(const UDecimal<L, R>& v, std::string& s)
+{
+	s.clear();
+	if (v.getSign() && !v.isZero()) s.push_back('-');
+	bool started = false;
+	for (size_t i = 0; i < L; ++i)
+	{
+		uint8_t val = v.leftPair(i);
+		if (!started)
+		{
+			if (val == 0 && i + 1 < L) continue;
+			if (val >= 10u) s.push_back(static_cast<char>('0' + val / 10u));
+			s.push_back(static_cast<char>('0' + val % 10u));
+			started = true;
+		}
+		else
+		{
+			s.push_back(static_cast<char>('0' + val / 10u));
+			s.push_back(static_cast<char>('0' + val % 10u));
+		}
+	}
+	s.push_back('.');
+	for (size_t i = 0; i < R; ++i)
+	{
+		uint8_t val = v.rightPair(i);
+		s.push_back(static_cast<char>('0' + val / 10u));
+		s.push_back(static_cast<char>('0' + val % 10u));
+	}
+}
+
+template <size_t L, size_t R>
+static UDecimal<L, R> fromTicksLR(I128 t) noexcept
+{
+	UDecimal<L, R> out;
+	U128 m = t.mag;
+	const U128 maxM = OracleLR<L, R>::maxT().mag;
+	if (m > maxM) m = maxM;
+	const U128 hundred(100, 0);
+	U128 q, r;
+	for (size_t i = R; i-- > 0;)
+	{
+		U128::divmod(m, hundred, q, r);
+		out.setRightPair(i, static_cast<uint8_t>(r.lo));
+		m = q;
+	}
+	for (size_t i = L; i-- > 0;)
+	{
+		U128::divmod(m, hundred, q, r);
+		out.setLeftPair(i, static_cast<uint8_t>(r.lo));
+		m = q;
+	}
+	out.setSignRaw(t.neg && !t.mag.isZero());
+	return out;
+}
+
+template <size_t L, size_t R>
+static I128 randTicksLR(bool wide)
+{
+	I128 m = OracleLR<L, R>::maxT();
+	U128 v(0, 0), hundred(100, 0);
+	for (size_t i = 0; i < L + R; ++i)
+		v = v * hundred + U128(nextRng() % 100ULL, 0);
+	if (!wide)
+	{
+		switch (nextRng() % 6)
+		{
+			case 0: v = v % U128(5, 0); break;
+			case 1: v = v % U128(100, 0); break;
+			case 2: v = m.mag - (v % U128(3, 0)); break;
+			case 3: v = v % (OracleLR<L, R>::scale().mag * U128(2, 0)); break;
+			default: break;
+		}
+	}
+	return I128(v, (nextRng() & 1ULL) != 0ULL);
+}
+
+template <size_t L, size_t R>
+static void testAsymmetricFormat(int fuzzOps, long& ac, long& af, Sha256& hash)
+{
+	using D = UDecimal<L, R>;
+	static_assert(sizeof(D) == L + R + 1, "UDecimal<L,R> layout must be L+R+1 bytes");
+	static_assert(D::LEFT_LIMBS == L && D::RIGHT_LIMBS == R && D::TOTAL_LIMBS == L + R, "limb constants");
+	static_assert(std::is_trivially_copyable<D>::value, "trivially copyable");
+	static_assert(!std::is_constructible<D, bool>::value, "bool excluded");
+	static_assert(!std::is_convertible<const char*, D>::value, "explicit const char* ctor");
+	static_assert(noexcept(D{} * D{}) == (L + R <= 2048), "noexcept iff stack-sized");
+	static_assert(noexcept(D{} / D{}) == (L + R <= 2048), "noexcept iff stack-sized");
+
+	const std::string mx = OracleLR<L, R>::fmt(OracleLR<L, R>::maxT());
+	const std::string nmx = OracleLR<L, R>::fmt(-OracleLR<L, R>::maxT());
+	const std::string z = OracleLR<L, R>::fmt(I128(0));
+	const std::string tk = OracleLR<L, R>::fmt(I128(1));
+	const std::string ntk = OracleLR<L, R>::fmt(I128(-1));
+	const std::string one = OracleLR<L, R>::fmt(OracleLR<L, R>::scale());
+	const std::string none = OracleLR<L, R>::fmt(-OracleLR<L, R>::scale());
+
+	auto chk = [&](bool ok, const std::string& msg) {
+		++ac;
+		if (!ok) { ++af; if (af <= 40) std::printf("  [FAIL] asym<%zu,%zu> %s\n", L, R, msg.c_str()); }
+		else if (!quietHash) std::printf("  [PASS] asym<%zu,%zu> %s\n", L, R, msg.c_str());
+	};
+
+	if (!quietHash)
+		std::printf("  -- UDecimal<%zu, %zu> (sizeof=%zu, range=[%s, %s]) --\n", L, R, sizeof(D), nmx.c_str(), mx.c_str());
+
+	D dmax(mx), dmin(nmx), dtk(tk), dntk(ntk), dz;
+	chk((dmax + dtk).toString() == mx, mx + " + " + tk + " = " + (dmax + dtk).toString() + " (sat)");
+	chk((dmin + dntk).toString() == nmx, nmx + " + " + ntk + " = " + (dmin + dntk).toString() + " (sat)");
+	chk((dntk + dtk).toString() == z && !(dntk + dtk).getSign(), ntk + " + " + tk + " = " + z + " (no -0)");
+	chk((dtk / dz).toString() == mx, tk + " / 0 = " + mx);
+	chk((dntk / dz).toString() == nmx, ntk + " / 0 = " + nmx);
+	chk((dz / dz).toString() == z && !(dz / dz).getSign(), "0 / 0 = " + z);
+	{ D a(ntk); a.tickUp(); chk(a.toString() == z && !a.getSign(), "tickUp(" + ntk + ") = " + z); a.tickDown(); chk(a.toString() == ntk, "tickDown(" + z + ") = " + ntk); }
+	{ D a(dz); ++a; chk(a.toString() == one, "++(" + z + ") = " + one); --a; --a; chk(a.toString() == none, "--(" + z + ") = " + none); }
+
+	// RNE half-to-even parse tie at 2*R+1 fractional digit
+	std::string tie1 = "0." + std::string(2 * R, '0') + "5";
+	std::string tie2 = "0." + std::string(2 * R - 1, '0') + "15";
+	std::string tie2exp = "0." + std::string(2 * R - 1, '0') + "2";
+	std::string tie3 = "0." + std::string(2 * R - 1, '0') + "25";
+	std::string tie3exp = "0." + std::string(2 * R - 1, '0') + "2";
+	chk(D(tie1).toString() == z, "RNE parse " + tie1 + " -> " + z + " (to even)");
+	chk(D(tie2).toString() == tie2exp, "RNE parse " + tie2 + " -> " + tie2exp + " (to even)");
+	chk(D(tie3).toString() == tie3exp, "RNE parse " + tie3 + " -> " + tie3exp + " (to even)");
+
+	// UDecimalExact residual conservation check (3 * 1/3 == 1.0 exactly with residual)
+	{
+		D acc;
+		UDecimalExact res;
+		UDecimalExact third = UDecimalExact::fromDecimal("1") / UDecimalExact::fromDecimal("3");
+		for (int i = 0; i < 3; ++i) acc.applyExactUpdate(third, res);
+		chk(acc.toString() == one && res.isZero(), "applyExactUpdate 3 x (1/3) = " + acc.toString() + " (residual=0)");
+	}
+
+	// Randomized fuzz vs 128-bit OracleLR<L, R> with hoisted buffers (0 loop heap allocs)
+	std::string sa, sb, got, exp, line;
+	sa.reserve(2 * (L + R) + 4);
+	sb.reserve(2 * (L + R) + 4);
+	got.reserve(2 * (L + R) + 4);
+	exp.reserve(2 * (L + R) + 4);
+	line.reserve(8 * (L + R) + 32);
+	const int sampleStep = (fuzzOps >= 2) ? (fuzzOps / 2) : 1;
+	for (int k = 0; k < fuzzOps; ++k)
+	{
+		I128 ta = randTicksLR<L, R>((k & 1) != 0);
+		I128 tb = randTicksLR<L, R>(false);
+		if (k % 17 == 0) tb = I128(0);
+		D a = fromTicksLR<L, R>(ta), b = fromTicksLR<L, R>(tb);
+		D r;
+		I128 want;
+		const char* opName = "+";
+		int op = static_cast<int>(nextRng() % 8);
+		switch (op)
+		{
+			case 0: r = a + b; want = OracleLR<L, R>::add(ta, tb); opName = "+"; break;
+			case 1: r = a - b; want = OracleLR<L, R>::add(ta, -tb); opName = "-"; break;
+			case 2: r = a * b; want = OracleLR<L, R>::mul(ta, tb); opName = "*"; break;
+			case 3: r = a / b; want = OracleLR<L, R>::div(ta, tb); opName = "/"; break;
+			case 4: r = a; ++r; want = OracleLR<L, R>::add(ta, OracleLR<L, R>::scale()); opName = "++"; break;
+			case 5: r = a; --r; want = OracleLR<L, R>::add(ta, -OracleLR<L, R>::scale()); opName = "--"; break;
+			case 6: r = a; r.tickUp(); want = OracleLR<L, R>::add(ta, I128(1)); opName = "tickUp"; break;
+			default: r = a; r.tickDown(); want = OracleLR<L, R>::add(ta, I128(-1)); opName = "tickDown"; break;
+		}
+		fmtUdecLRInto(a, sa);
+		fmtUdecLRInto(b, sb);
+		fmtUdecLRInto(r, got);
+		OracleLR<L, R>::fmtInto(want, exp);
+		++ac;
+		if (got != exp || (r.isZero() && r.getSign()))
+		{
+			++af;
+			if (af <= 40) std::printf("  [FAIL] asym<%zu,%zu> %s %s %s got=%s want=%s\n", L, R, sa.c_str(), opName, sb.c_str(), got.c_str(), exp.c_str());
+		}
+		else if (!quietHash && (k == 0 || k == sampleStep))
+		{
+			if (op <= 3)
+				std::printf("  [PASS] fuzz %5d/%d | %s %s %s = %s (oracle %s)\n", k + 1, fuzzOps, sa.c_str(), opName, sb.c_str(), got.c_str(), exp.c_str());
+			else
+				std::printf("  [PASS] fuzz %5d/%d | %s(%s) = %s (oracle %s)\n", k + 1, fuzzOps, opName, sa.c_str(), got.c_str(), exp.c_str());
+		}
+		line.clear();
+		line.append(sa); line.push_back(' '); line.append(opName); line.push_back(' ');
+		line.append(sb); line.append(" = "); line.append(got); line.push_back('\n');
+		hash.update(line);
+	}
+}
+
+static std::string runAsymmetricSuite(long& ac, long& af)
+{
+	static_assert(std::is_same<UDecimal<2>, UDecimal<2, 2>>::value, "UDecimal<N> must alias UDecimal<N,N>");
+	Sha256 h;
+	testAsymmetricFormat<2, 4>(10000, ac, af, h);
+	testAsymmetricFormat<1, 4>(10000, ac, af, h);
+	testAsymmetricFormat<4, 1>(10000, ac, af, h);
+	testAsymmetricFormat<3, 2>(10000, ac, af, h);
+	return h.hex();
+}
+
+
+// ---------- Section [8]: UMatrix Algebraic & 600,000-Weight Battery ----------
+template <size_t L, size_t R>
+static void runUMatrixAlgebraChecks(long& mc, long& mf)
+{
+	using D = UDecimal<L, R>;
+	using M = UMatrix<L, R>;
+	auto chk = [&](bool ok, const std::string& msg) {
+		++mc;
+		if (!ok) { ++mf; if (mf <= 40) std::printf("  [FAIL] UMatrix<%zu,%zu> %s\n", L, R, msg.c_str()); }
+		else if (!quietHash) std::printf("  [PASS] UMatrix<%zu,%zu> %s\n", L, R, msg.c_str());
+	};
+
+	// 2x2 identity, transpose involution, add/sub inverse, hadamard, scale
+	M a(2, 2), id(2, 2), b(2, 2), tmp(2, 2), tmp2(2, 2);
+	a(0, 0) = D("1.25"); a(0, 1) = D("-2.50");
+	a(1, 0) = D("3.00"); a(1, 1) = D("0.50");
+	id(0, 0) = D("1"); id(1, 1) = D("1");
+	b(0, 0) = D("2.00"); b(0, 1) = D("4.00");
+	b(1, 0) = D("-1.00"); b(1, 1) = D("3.00");
+
+	a.matMulInto(id, tmp);
+	chk(tmp(0, 0) == a(0, 0) && tmp(0, 1) == a(0, 1) && tmp(1, 0) == a(1, 0) && tmp(1, 1) == a(1, 1),
+		"A * I == A");
+
+	M at(2, 2), att(2, 2);
+	a.transposeInto(at);
+	at.transposeInto(att);
+	chk(att(0, 1) == a(0, 1) && att(1, 0) == a(1, 0), "(A^T)^T == A");
+
+	a.addInto(b, tmp);
+	tmp.subInto(b, tmp2);
+	chk(tmp2(0, 0) == a(0, 0) && tmp2(1, 1) == a(1, 1), "(A + B) - B == A");
+
+	a.hadamardInto(b, tmp);
+	chk(tmp(0, 0) == D("2.50") && tmp(0, 1) == D("-10.00") && tmp(1, 0) == D("-3.00") && tmp(1, 1) == D("1.50"),
+		"Hadamard(A, B) exact");
+
+	a.scaleInto(D("2"), tmp);
+	chk(tmp(0, 0) == D("2.50") && tmp(0, 1) == D("-5.00"), "scale(A, 2) exact");
+
+	// matVec: [1.25 -2.50; 3.00 0.50] * [2; 4] = [-7.50; 8.00]
+	std::vector<D> x{D("2"), D("4")}, y(2);
+	a.matVecInto(x, y);
+	chk(y[0] == D("-7.50") && y[1] == D("8.00"), "matVec exact: [-7.50, 8.00]");
+
+	// matMul: A * B = [5.00 -2.50; 5.50 13.50]
+	a.matMulInto(b, tmp);
+	chk(tmp(0, 0) == D("5.00") && tmp(0, 1) == D("-2.50") && tmp(1, 0) == D("5.50") && tmp(1, 1) == D("13.50"),
+		"matMul exact: [5.00 -2.50; 5.50 13.50]");
+
+	// Residual-conserving matrix delta update: 3 steps of 1/3 -> 1.0 exactly
+	M w(2, 2);
+	UDecimalExact third = UDecimalExact::fromDecimal("1") / UDecimalExact::fromDecimal("3");
+	std::vector<UDecimalExact> deltas(4, third), residuals(4);
+	for (int step = 0; step < 3; ++step) w.applyDeltaInto(deltas, residuals);
+	bool resOk = true;
+	for (size_t i = 0; i < 4; ++i)
+		if (w.data()[i] != D("1") || !residuals[i].isZero()) resOk = false;
+	chk(resOk, "applyDeltaInto 3 x (1/3) == 1.0 (residual=0)");
+}
+
+template <size_t L, size_t R>
+static void runUMatrix600kExperiment(long& mc, long& mf, Sha256& hash)
+{
+	using D = UDecimal<L, R>;
+	using M = UMatrix<L, R>;
+	constexpr size_t ROWS = 600;
+	constexpr size_t COLS = 1000;
+	constexpr size_t RHS_COLS = 4;
+	constexpr size_t WEIGHTS = ROWS * COLS;
+
+	M w(ROWS, COLS), delta(ROWS, COLS), out(ROWS, COLS), wT(COLS, ROWS);
+	M rhs(COLS, RHS_COLS), prod(ROWS, RHS_COLS);
+	std::vector<D> x(COLS), y(ROWS);
+
+	// Deterministic small-range PRNG weights (zero loop allocations)
+	uint64_t s = 0x517CC1B727220A95ULL ^ (static_cast<uint64_t>(L) * 131u + static_cast<uint64_t>(R));
+	auto nextVal = [&]() noexcept -> D {
+		s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+		int32_t tk = static_cast<int32_t>(s % 1999ULL) - 999; // [-9.99, +9.99] in ticks of 0.01
+		D v;
+		bool neg = (tk < 0);
+		uint32_t mag = static_cast<uint32_t>(neg ? -tk : tk);
+		v.setLeftPair(L - 1, static_cast<uint8_t>(mag / 100u));
+		v.setRightPair(0, static_cast<uint8_t>(mag % 100u));
+		v.setSignRaw(neg);
+		return v;
+	};
+	for (size_t i = 0; i < WEIGHTS; ++i)
+	{
+		w.data()[i] = nextVal();
+		delta.data()[i] = nextVal();
+	}
+	for (size_t c = 0; c < COLS; ++c) x[c] = nextVal();
+	for (size_t i = 0; i < rhs.size(); ++i) rhs.data()[i] = nextVal();
+
+	auto t0 = std::chrono::steady_clock::now();
+	w.addInto(delta, out);
+	out.subInto(delta, out);
+	out.scaleInto(D("0.50"), out);
+	out.hadamardInto(w, out);
+	auto tElem = std::chrono::steady_clock::now();
+
+	w.transposeInto(wT);
+	auto tTrans = std::chrono::steady_clock::now();
+
+	w.matVecInto(x, y);
+	auto tMv = std::chrono::steady_clock::now();
+
+	w.matMulInto(rhs, prod);
+	auto tMm = std::chrono::steady_clock::now();
+
+	// Sanity check: transpose corner + verify HW-ZMM vs Scalar bit-exact for UMatrix<2,2>
+	++mc;
+	if (wT(0, ROWS - 1) != w(ROWS - 1, 0) || wT(COLS - 1, 0) != w(0, COLS - 1)) ++mf;
+#if defined(UDEC_ENABLE_AVX512)
+	if constexpr (L == 2 && R == 2)
+	{
+		if (udec_effective_backend() == UDecBackend::Avx512)
+		{
+			M ref(ROWS, COLS);
+			const UDecBackend prev = udec_get_backend();
+			udec_set_backend(UDecBackend::Scalar);
+			w.addInto(delta, ref);
+			ref.subInto(delta, ref);
+			ref.scaleInto(D("0.50"), ref);
+			ref.hadamardInto(w, ref);
+			udec_set_backend(prev);
+			for (size_t i = 0; i < WEIGHTS; ++i)
+			{
+				++mc;
+				if (std::memcmp(&out.data()[i], &ref.data()[i], sizeof(D)) != 0) ++mf;
+			}
+		}
+	}
+#endif
+	++mc;
+	hash.update(out.data(), out.byteSize());
+	hash.update(y.data(), y.size() * sizeof(D));
+	hash.update(prod.data(), prod.byteSize());
+
+	if (!quietHash)
+	{
+		const double msElem = std::chrono::duration<double, std::milli>(tElem - t0).count();
+		const double msTrans = std::chrono::duration<double, std::milli>(tTrans - tElem).count();
+		const double msMv = std::chrono::duration<double, std::milli>(tMv - tTrans).count();
+		const double msMm = std::chrono::duration<double, std::milli>(tMm - tMv).count();
+		const double mib = static_cast<double>(w.byteSize()) / (1024.0 * 1024.0);
+		const double mvMacs = static_cast<double>(WEIGHTS);
+		const double mmMacs = static_cast<double>(ROWS) * static_cast<double>(COLS) * static_cast<double>(RHS_COLS);
+		std::printf("  -- UMatrix<%zu,%zu> 600,000-Weight Battery (%zu x %zu, sizeof=%zu, %.2f MiB) --\n",
+			L, R, ROWS, COLS, sizeof(D), mib);
+		std::printf("     add/sub/scale/hadamard : %6.1f ms  (4 x 600k ops)\n", msElem);
+		std::printf("     transpose (600x1000)   : %6.1f ms\n", msTrans);
+		std::printf("     matVec (600k MACs)     : %6.1f ms  (%.2f MMAC/s)  y[0]=%s\n",
+			msMv, (msMv > 0.0 ? (mvMacs / (msMv * 1000.0)) : 0.0), y[0].toString().c_str());
+		std::printf("     matMul (2.4M MACs)     : %6.1f ms  (%.2f MMAC/s)  prod[0,0]=%s\n",
+			msMm, (msMm > 0.0 ? (mmMacs / (msMm * 1000.0)) : 0.0), prod(0, 0).toString().c_str());
+	}
+}
+
+static std::string runUMatrixSuite(long& mc, long& mf)
+{
+	Sha256 h;
+	runUMatrixAlgebraChecks<2, 2>(mc, mf);
+	runUMatrixAlgebraChecks<2, 4>(mc, mf);
+	runUMatrix600kExperiment<2, 2>(mc, mf, h);
+	runUMatrix600kExperiment<2, 4>(mc, mf, h);
+	return h.hex();
+}
+
 static bool runLargeNProbe()
 {
 	const size_t BIG = 20000;
@@ -1182,12 +1618,27 @@ static bool runLargeNProbe()
 		if (prod.leftPair(i) != 0 || quot.leftPair(i) != 0) ok = false;
 	for (size_t i = 1; i < BIG; ++i)
 		if (prod.rightPair(i) != 0 || quot.rightPair(i) != 0) ok = false;
+	const size_t AL = 1000, AR = 5000;
+	UDecimal<AL, AR> aa("12.5"), ab("2.5");
+	UDecimal<AL, AR> ap = aa * ab;
+	UDecimal<AL, AR> aq = aa / ab;
+	bool aok = (ap.leftPair(AL - 1) == 31 && ap.rightPair(0) == 25 && !ap.getSign())
+		&& (aq.leftPair(AL - 1) == 5 && aq.rightPair(0) == 0 && !aq.getSign());
+	for (size_t i = 0; i + 1 < AL; ++i)
+		if (ap.leftPair(i) != 0 || aq.leftPair(i) != 0) aok = false;
+	for (size_t i = 1; i < AR; ++i)
+		if (ap.rightPair(i) != 0 || aq.rightPair(i) != 0) aok = false;
+	ok = ok && aok;
 	if (!quietHash)
 	{
 		std::printf("  [%s] UDecimal<20000>(\"12.5\") * UDecimal<20000>(\"2.5\") = %u.%02u...00 (heap scratch)\n",
 			ok ? "PASS" : "FAIL", static_cast<unsigned>(prod.leftPair(BIG - 1)), static_cast<unsigned>(prod.rightPair(0)));
 		std::printf("  [%s] UDecimal<20000>(\"12.5\") / UDecimal<20000>(\"2.5\") = %u.%02u...00 (heap scratch)\n",
 			ok ? "PASS" : "FAIL", static_cast<unsigned>(quot.leftPair(BIG - 1)), static_cast<unsigned>(quot.rightPair(0)));
+		std::printf("  [%s] UDecimal<1000,5000>(\"12.5\") * / UDecimal<1000,5000>(\"2.5\") = %u.%02u / %u.%02u (heap scratch)\n",
+			aok ? "PASS" : "FAIL",
+			static_cast<unsigned>(ap.leftPair(AL - 1)), static_cast<unsigned>(ap.rightPair(0)),
+			static_cast<unsigned>(aq.leftPair(AL - 1)), static_cast<unsigned>(aq.rightPair(0)));
 	}
 	return ok;
 }
@@ -1314,10 +1765,32 @@ int main(int argc, char** argv)
 			usedHwAvx512 ? "HW-ZMM" : "SCALAR",
 			avxChecks, avxFails, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
 
+	secStart = secEnd;
+	beginLiveSection("[7] Asymmetric Formats UDecimal<2,4>, <1,4>, <4,1>, <3,2>");
+	long asymChecks = 0, asymFails = 0;
+	std::string asymHash = runAsymmetricSuite(asymChecks, asymFails);
+	checks += asymChecks;
+	fails += asymFails;
+	secEnd = std::chrono::steady_clock::now();
+	if (!quietHash)
+		std::printf("[7] Asymmetric UDecimal<L,R> Suite           : %7ld checks, %ld fails (%.1f ms)\n",
+			asymChecks, asymFails, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
+
+	secStart = secEnd;
+	beginLiveSection("[8] UMatrix Algebraic & 600,000-Weight Experimental Battery");
+	long matChecks = 0, matFails = 0;
+	std::string umatrixHash = runUMatrixSuite(matChecks, matFails);
+	checks += matChecks;
+	fails += matFails;
+	secEnd = std::chrono::steady_clock::now();
+	if (!quietHash)
+		std::printf("[8] UMatrix 600k-Weight Battery              : %7ld checks, %ld fails (%.1f ms)\n",
+			matChecks, matFails, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
+
 	if (doLargeN)
 	{
 		secStart = secEnd;
-		beginLiveSection("[+] Large-N Stack Safety Probe (UDecimal<20000> mul/div)");
+		beginLiveSection("[+] Large-N Stack Safety Probe (UDecimal<20000> & <1000,5000> mul/div)");
 		bool largeNOk = runLargeNProbe();
 		++checks;
 		if (!largeNOk) ++fails;
@@ -1342,11 +1815,13 @@ int main(int argc, char** argv)
 	if (!quietHash)
 	{
 		std::printf("-----------------------------------------------------------------\n");
-		std::printf("[7] Summary\n");
+		std::printf("Summary\n");
 		std::printf("  checks=%ld fuzzops=%ld fails=%ld elapsed_ms=%.1f\n", checks, fuzzops, fails, totalMs);
 		std::printf("  BACKEND_EFFECTIVE=%s\n", udec_backend_name(eff));
 		std::printf("  TRANSCRIPT_SHA256=%s\n", transcriptSha.c_str());
 		std::printf("  BATCH_SHA256=%s\n", batchHash.c_str());
+		std::printf("  ASYM_SHA256=%s\n", asymHash.c_str());
+		std::printf("  UMATRIX_SHA256=%s\n", umatrixHash.c_str());
 		std::printf("=================================================================\n");
 	}
 	else
@@ -1355,6 +1830,8 @@ int main(int argc, char** argv)
 			checks, fuzzops, fails, udec_backend_name(eff), usedHwAvx512 ? 1 : 0, totalMs);
 		std::printf("TRANSCRIPT_SHA256=%s\n", transcriptSha.c_str());
 		std::printf("BATCH_SHA256=%s\n", batchHash.c_str());
+		std::printf("ASYM_SHA256=%s\n", asymHash.c_str());
+		std::printf("UMATRIX_SHA256=%s\n", umatrixHash.c_str());
 	}
 	return fails ? 1 : 0;
 }

@@ -12,8 +12,10 @@
 
 #include "UDecimal.h"
 #include "UDecimal_cuda.cuh"
+#include "UMatrix.h"
 
 #include <cuda_runtime.h>
+#include <chrono>
 
 #include <cstdint>
 #include <cstdio>
@@ -116,6 +118,162 @@ static UDecimal<2> fromTickHost(int32_t t)
 	v.setRightPair(0, r0); v.setRightPair(1, r1);
 	v.setSignRaw(neg);
 	return v;
+}
+
+
+template <size_t L, size_t R>
+static const char* fmtHostLRBuf(const UDecimal<L, R>& v, char (&buf)[64]) noexcept
+{
+	size_t pos = 0;
+	if (v.getSign() && !v.isZero()) buf[pos++] = '-';
+	bool started = false;
+	for (size_t i = 0; i < L; ++i)
+	{
+		uint8_t p = v.leftPair(i);
+		if (!started)
+		{
+			if (p == 0 && i + 1 < L) continue;
+			if (p >= 10u) buf[pos++] = static_cast<char>('0' + p / 10u);
+			buf[pos++] = static_cast<char>('0' + p % 10u);
+			started = true;
+		}
+		else
+		{
+			buf[pos++] = static_cast<char>('0' + p / 10u);
+			buf[pos++] = static_cast<char>('0' + p % 10u);
+		}
+	}
+	buf[pos++] = '.';
+	for (size_t i = 0; i < R; ++i)
+	{
+		uint8_t p = v.rightPair(i);
+		buf[pos++] = static_cast<char>('0' + p / 10u);
+		buf[pos++] = static_cast<char>('0' + p % 10u);
+	}
+	buf[pos] = '\0';
+	return buf;
+}
+
+template <size_t L, size_t R>
+static int runUMatrixCudaParity(long& outChecks, long& outFails)
+{
+	using D = UDecimal<L, R>;
+	using M = UMatrix<L, R>;
+	constexpr size_t ROWS = 600;
+	constexpr size_t COLS = 1000;
+	constexpr size_t RHS_COLS = 4;
+	constexpr size_t WEIGHTS = ROWS * COLS;
+
+	// Hoist all host allocations once at function declaration level.
+	M w(ROWS, COLS), d(ROWS, COLS), outCpu(ROWS, COLS), outGpu(ROWS, COLS);
+	M rhs(COLS, RHS_COLS), prodCpu(ROWS, RHS_COLS), prodGpu(ROWS, RHS_COLS);
+	std::vector<D> x(COLS), yCpu(ROWS), yGpu(ROWS);
+
+	uint64_t s = 0x517CC1B727220A95ULL ^ (static_cast<uint64_t>(L) * 131u + static_cast<uint64_t>(R));
+	auto nextVal = [&]() noexcept -> D {
+		s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+		int32_t tk = static_cast<int32_t>(s % 1999ULL) - 999;
+		D v;
+		bool neg = (tk < 0);
+		uint32_t mag = static_cast<uint32_t>(neg ? -tk : tk);
+		v.setLeftPair(L - 1, static_cast<uint8_t>(mag / 100u));
+		v.setRightPair(0, static_cast<uint8_t>(mag % 100u));
+		v.setSignRaw(neg);
+		return v;
+	};
+	for (size_t i = 0; i < WEIGHTS; ++i) { w.data()[i] = nextVal(); d.data()[i] = nextVal(); }
+	for (size_t c = 0; c < COLS; ++c) x[c] = nextVal();
+	for (size_t i = 0; i < rhs.size(); ++i) rhs.data()[i] = nextVal();
+
+	D scaleVal{};
+	scaleVal.setRightPair(0, 50); // 0.50
+
+	// CPU reference (exact sequential order)
+	auto c0 = std::chrono::steady_clock::now();
+	w.addInto(d, outCpu);
+	outCpu.subInto(d, outCpu);
+	outCpu.scaleInto(scaleVal, outCpu);
+	outCpu.hadamardInto(w, outCpu);
+	auto cElem = std::chrono::steady_clock::now();
+	w.matVecInto(x, yCpu);
+	auto cMv = std::chrono::steady_clock::now();
+	w.matMulInto(rhs, prodCpu);
+	auto cMm = std::chrono::steady_clock::now();
+
+	// Hoist all GPU device allocations once at function declaration level.
+	D *d_w = nullptr, *d_d = nullptr, *d_out = nullptr, *d_x = nullptr, *d_y = nullptr, *d_rhs = nullptr, *d_prod = nullptr;
+	CUDA_CHECK(cudaMalloc(&d_w, WEIGHTS * sizeof(D)));
+	CUDA_CHECK(cudaMalloc(&d_d, WEIGHTS * sizeof(D)));
+	CUDA_CHECK(cudaMalloc(&d_out, WEIGHTS * sizeof(D)));
+	CUDA_CHECK(cudaMalloc(&d_x, COLS * sizeof(D)));
+	CUDA_CHECK(cudaMalloc(&d_y, ROWS * sizeof(D)));
+	CUDA_CHECK(cudaMalloc(&d_rhs, rhs.size() * sizeof(D)));
+	CUDA_CHECK(cudaMalloc(&d_prod, prodGpu.size() * sizeof(D)));
+
+	CUDA_CHECK(cudaMemcpy(d_w, w.data(), WEIGHTS * sizeof(D), cudaMemcpyHostToDevice));
+	CUDA_CHECK(cudaMemcpy(d_d, d.data(), WEIGHTS * sizeof(D), cudaMemcpyHostToDevice));
+	CUDA_CHECK(cudaMemcpy(d_x, x.data(), COLS * sizeof(D), cudaMemcpyHostToDevice));
+	CUDA_CHECK(cudaMemcpy(d_rhs, rhs.data(), rhs.size() * sizeof(D), cudaMemcpyHostToDevice));
+
+	cudaEvent_t ev0, ev1, ev2, ev3;
+	CUDA_CHECK(cudaEventCreate(&ev0));
+	CUDA_CHECK(cudaEventCreate(&ev1));
+	CUDA_CHECK(cudaEventCreate(&ev2));
+	CUDA_CHECK(cudaEventCreate(&ev3));
+
+	const int th = 256;
+	const int blkW = static_cast<int>((WEIGHTS + th - 1) / th);
+	const int blkR = static_cast<int>((ROWS + th - 1) / th);
+	const int blkP = static_cast<int>((prodGpu.size() + th - 1) / th);
+
+	CUDA_CHECK(cudaEventRecord(ev0));
+	umatrix_add_kernel<L, R><<<blkW, th>>>(d_w, d_d, d_out, WEIGHTS);
+	umatrix_sub_kernel<L, R><<<blkW, th>>>(d_out, d_d, d_out, WEIGHTS);
+	umatrix_scale_kernel<L, R><<<blkW, th>>>(d_out, scaleVal, d_out, WEIGHTS);
+	umatrix_hadamard_kernel<L, R><<<blkW, th>>>(d_out, d_w, d_out, WEIGHTS);
+	CUDA_CHECK(cudaEventRecord(ev1));
+	umatrix_matvec_kernel<L, R><<<blkR, th>>>(d_w, d_x, d_y, ROWS, COLS);
+	CUDA_CHECK(cudaEventRecord(ev2));
+	umatrix_matmul_kernel<L, R><<<blkP, th>>>(d_w, d_rhs, d_prod, ROWS, COLS, RHS_COLS);
+	CUDA_CHECK(cudaEventRecord(ev3));
+	CUDA_CHECK(cudaGetLastError());
+	CUDA_CHECK(cudaDeviceSynchronize());
+
+	float gElemMs = 0.0f, gMvMs = 0.0f, gMmMs = 0.0f;
+	CUDA_CHECK(cudaEventElapsedTime(&gElemMs, ev0, ev1));
+	CUDA_CHECK(cudaEventElapsedTime(&gMvMs, ev1, ev2));
+	CUDA_CHECK(cudaEventElapsedTime(&gMmMs, ev2, ev3));
+
+	CUDA_CHECK(cudaMemcpy(outGpu.data(), d_out, WEIGHTS * sizeof(D), cudaMemcpyDeviceToHost));
+	CUDA_CHECK(cudaMemcpy(yGpu.data(), d_y, ROWS * sizeof(D), cudaMemcpyDeviceToHost));
+	CUDA_CHECK(cudaMemcpy(prodGpu.data(), d_prod, prodGpu.size() * sizeof(D), cudaMemcpyDeviceToHost));
+
+	long mc = 0, mf = 0;
+	for (size_t i = 0; i < WEIGHTS; ++i) { ++mc; if (std::memcmp(&outGpu.data()[i], &outCpu.data()[i], sizeof(D)) != 0) ++mf; }
+	for (size_t r = 0; r < ROWS; ++r) { ++mc; if (std::memcmp(&yGpu[r], &yCpu[r], sizeof(D)) != 0) ++mf; }
+	for (size_t i = 0; i < prodGpu.size(); ++i) { ++mc; if (std::memcmp(&prodGpu.data()[i], &prodCpu.data()[i], sizeof(D)) != 0) ++mf; }
+	outChecks += mc;
+	outFails += mf;
+
+	char b1[64], b2[64], b3[64], b4[64];
+	const double mib = static_cast<double>(w.byteSize()) / (1024.0 * 1024.0);
+	const double cpuElemMs = std::chrono::duration<double, std::milli>(cElem - c0).count();
+	const double cpuMvMs = std::chrono::duration<double, std::milli>(cMv - cElem).count();
+	const double cpuMmMs = std::chrono::duration<double, std::milli>(cMm - cMv).count();
+	std::printf("  UMatrix<%zu,%zu> 600,000-Weight GPU vs CPU (%.2f MiB, sizeof=%zu):\n", L, R, mib, sizeof(D));
+	std::printf("    4x elem (600k) : GPU %6.2f ms vs CPU %6.2f ms\n", gElemMs, cpuElemMs);
+	std::printf("    matVec (600k)  : GPU %6.2f ms vs CPU %6.2f ms  [%s] y[0]=%s (cpu %s)\n",
+		gMvMs, cpuMvMs, (yGpu[0] == yCpu[0] ? "MATCH" : "FAIL "),
+		fmtHostLRBuf(yGpu[0], b1), fmtHostLRBuf(yCpu[0], b2));
+	std::printf("    matMul (2.4M)  : GPU %6.2f ms vs CPU %6.2f ms  [%s] prod[0,0]=%s (cpu %s)\n",
+		gMmMs, cpuMmMs, (prodGpu(0, 0) == prodCpu(0, 0) ? "MATCH" : "FAIL "),
+		fmtHostLRBuf(prodGpu(0, 0), b3), fmtHostLRBuf(prodCpu(0, 0), b4));
+	std::printf("    checks=%ld fails=%ld\n", mc, mf);
+
+	cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2); cudaEventDestroy(ev3);
+	cudaFree(d_w); cudaFree(d_d); cudaFree(d_out);
+	cudaFree(d_x); cudaFree(d_y); cudaFree(d_rhs); cudaFree(d_prod);
+	return 0;
 }
 
 int main()
@@ -243,5 +401,12 @@ int main()
 	cudaFree(d_ta); cudaFree(d_tb); cudaFree(d_rt);
 	cudaFree(d_a); cudaFree(d_b);
 	cudaFree(d_add); cudaFree(d_sub); cudaFree(d_mul); cudaFree(d_div);
-	return fails ? 1 : 0;
+
+	long matChecks = 0, matFails = 0;
+	std::printf("  Live UMatrix 600,000-Weight GPU vs CPU Parity & Timing:\n");
+	if (runUMatrixCudaParity<2, 2>(matChecks, matFails) != 0) return 2;
+	if (runUMatrixCudaParity<2, 4>(matChecks, matFails) != 0) return 2;
+	std::printf("  UMATRIX_CUDA checks=%ld fails=%ld\n", matChecks, matFails);
+	std::printf("=================================================================\n");
+	return (fails + matFails) ? 1 : 0;
 }

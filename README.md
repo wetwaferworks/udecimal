@@ -1,4 +1,4 @@
-# UDecimal
+﻿# UDecimal
 
 Compact base-100 rolling fixed-point decimal library in C++17 (`UDecimal<N>`) with an exact rational companion (`UDecimalExact`), strict decimal parsing, residual-conserving updates, and opt-in **AVX-512** and **CUDA** acceleration backends.
 
@@ -92,6 +92,28 @@ As documented in Helium's senior C/C++ review:
 - `.clang-format` - Google C++17 style baseline (`BasedOnStyle: Google`, `ColumnLimit: 100`, `PointerAlignment: Left`, sorted includes), with `// clang-format off/on` around raw x86-64 AT&T `__asm__` kernels.
 - `.clang-tidy` - Enables `google-*`, `bugprone-*`, `performance-*`, `modernize-*`, and `clang-analyzer-*` (excluding noisy/breaking rules for public API names, fixed-size arrays, and inline-asm/CUDA idioms).
 - Header guards follow Google style (`UDECIMAL_INCLUDE_UDECIMAL_H_`, `UDECIMAL_INCLUDE_UDECIMAL_CUDA_CUH_`), includes are ordered per Google style, and all code compiles cleanly with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wimplicit-fallthrough -Wcast-qual -Wold-style-cast` (GCC/Clang) and `/W4` (MSVC).
+
+
+## Asymmetric Widths (`UDecimal<L, R>`) & `UMatrix<L, R>`
+
+`UDecimal<L, R = L>` supports independent base-100 integer (`L`) and fractional (`R`) limb counts while remaining 100% backwards-compatible with `UDecimal<N>` (`sizeof(UDecimal<L, R>) == L + R + 1`):
+
+```cpp
+UDecimal<2> a("12.3456");        // UDecimal<2, 2>: 5 bytes, +-9999.9999
+UDecimal<2, 4> b("12.34567890"); // 7 bytes, +-9999.99999999
+UDecimal<1, 4> c("9.87654321");  // 6 bytes, +-99.99999999
+UDecimal<4, 1> d("12345678.90"); // 6 bytes, +-99999999.99
+
+UMatrix<2, 4> W(600, 1000);      // 600,000 contiguous weights (4.01 MiB)
+UMatrix<2, 2> A(600, 1000);      // 600,000 contiguous weights (2.86 MiB, AVX-512 & CUDA accelerated)
+```
+
+- `include/UMatrix.h` - Flat row-major matrix container with zero-allocation `*Into()` overloads (`addInto`, `subInto`, `hadamardInto`, `scaleInto`, `transposeInto`, `matVecInto`, cache-friendly `i-k-j` `matMulInto`, and residual-conserving `applyDeltaInto`).
+- For `L == 2 && R == 2` with `UDEC_ENABLE_AVX512`, elementwise ops (`addInto`, `subInto`, `hadamardInto`, `scaleInto`) dispatch through the runtime-gated inline-assembly ZMM batch kernels in `UDecimal.h`.
+- `include/UDecimal_cuda.cuh` includes generic templated `static __global__` CUDA kernels (`umatrix_add_kernel`, `sub`, `hadamard`, `scale`, `matvec`, `matmul`) executing bit-exact against CPU across both `UMatrix<2, 2>` and `UMatrix<2, 4>`.
+- Canonical digests (all bit-exact across compilers):
+  - `ASYM_SHA256=f2d700b80241a7de2c34292ad17a2728033c83d242bbe9bcf4b48cc6314bf649`
+  - `UMATRIX_SHA256=8338e472f26e67f0839a43990ada87ccaff61f8e558a730e5ff0cfb6ddd152a8`
 
 ## Credits
 
