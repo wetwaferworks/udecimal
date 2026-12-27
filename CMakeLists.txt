@@ -95,6 +95,10 @@ if(UDEC_BUILD_TESTS)
     udec_add_cpp_exe(udecimal_test_adversarial_formats tests/test_adversarial_formats.cpp)
     udec_add_cpp_exe(udecimal_test_eval_suite tests/test_eval_suite.cpp)
     target_compile_definitions(udecimal_test_eval_suite PRIVATE UDEC_GIT_COMMIT="${UDEC_GIT_COMMIT}")
+    # The eval suite prints its build type from these injected values, never
+    # inferred from NDEBUG (a plain build is not a sanitizer build).
+    target_compile_definitions(udecimal_test_eval_suite PRIVATE
+        UDEC_BUILD_TYPE="$<CONFIG>" UDEC_SANITIZERS_MODE="${UDEC_SANITIZERS}")
     udec_add_cpp_exe(udecimal_test_tsan tests/test_tsan_concurrency.cpp)
     udec_add_cpp_exe(udecimal_test_tick32 tests/test_tick32.cpp)
     udec_add_cpp_exe(udecimal_test_uheaders tests/test_uheaders.cpp)
@@ -138,6 +142,15 @@ if(PROJECT_IS_TOP_LEVEL)
     if(UDEC_BUILD_TESTS)
         add_test(NAME udecimal_battery COMMAND udecimal_battery --quiet-hash)
         add_test(NAME udecimal_large_n_stack COMMAND udecimal_battery --test-large-n --quiet-hash)
+        # Force the AVX (1.0) and SSE4.2 core batch kernels through the full
+        # battery so those rungs have executed in-tree coverage (they resolve
+        # down gracefully on hardware that lacks them).
+        if(UDEC_AVX)
+            add_test(NAME udecimal_battery_avx COMMAND udecimal_battery --backend avx --quiet-hash)
+        endif()
+        if(UDEC_SSE42)
+            add_test(NAME udecimal_battery_sse42 COMMAND udecimal_battery --backend sse42 --quiet-hash)
+        endif()
         add_test(NAME udecimal_test_odr COMMAND udecimal_test_odr)
         add_test(NAME udecimal_test_parser_fuzz COMMAND udecimal_test_parser_fuzz)
         add_test(NAME udecimal_conv_suite COMMAND udecimal_conv_suite)

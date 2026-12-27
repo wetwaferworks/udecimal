@@ -3,7 +3,7 @@
 // Compiles cleanly under MSVC (/W4), GCC (-Wall -Wextra -Wpedantic), and Clang.
 //
 // Flags:
-//   --backend auto|scalar|avx512|avx2|neon  Force runtime backend
+//   --backend auto|scalar|avx512|avx2|avx|sse42|neon  Force runtime backend
 //   --quiet-hash                  Print compact summary + SHA-256 only
 //   --dump <path>                 Write full canonical transcript to <path>
 //   --cases <path>                Export arithmetic cases for external verification
@@ -1996,7 +1996,7 @@ int main(int argc, char** argv)
 		std::string arg = argv[i];
 		if (arg == "--help" || arg == "-h")
 		{
-			std::printf("Usage: udecimal_battery [--quiet-hash] [--test-large-n] [--backend auto|scalar|avx512|avx2|neon] [--avx512-count N] [--dump FILE] [--cases FILE]\n");
+			std::printf("Usage: udecimal_battery [--quiet-hash] [--test-large-n] [--backend auto|scalar|avx512|avx2|avx|sse42|neon] [--avx512-count N] [--dump FILE] [--cases FILE]\n");
 			return 0;
 		}
 		else if (arg == "--quiet-hash") quietHash = true;
@@ -2015,6 +2015,8 @@ int main(int argc, char** argv)
 	if (reqBackend == "scalar") udec_set_backend(UDecBackend::Scalar);
 	else if (reqBackend == "avx512") udec_set_backend(UDecBackend::Avx512);
 	else if (reqBackend == "avx2") udec_set_backend(UDecBackend::Avx2);
+	else if (reqBackend == "avx") udec_set_backend(UDecBackend::Avx);
+	else if (reqBackend == "sse42") udec_set_backend(UDecBackend::Sse42);
 	else if (reqBackend == "neon") udec_set_backend(UDecBackend::Neon);
 	else udec_set_backend(UDecBackend::Auto);
 

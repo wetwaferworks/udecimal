@@ -1861,12 +1861,23 @@ int main(int argc, char** argv)
     using namespace eval;
 
 #if defined(NDEBUG)
-    const char* buildType = "Release (-O3)";
     const size_t benchIters = fullBench ? 10000u : 100u;
 #else
-    const char* buildType = "Debug (ASan+UBSan)";
     (void)fullBench;
     const size_t benchIters = 100u;
+#endif
+    // The build-type label comes from CMake (UDEC_BUILD_TYPE is $<CONFIG>,
+    // UDEC_SANITIZERS_MODE is the UDEC_SANITIZERS option); it is never
+    // inferred from NDEBUG, whose absence does not imply a sanitizer build.
+    std::string buildType =
+#if defined(UDEC_BUILD_TYPE)
+        (UDEC_BUILD_TYPE[0] != '\0') ? UDEC_BUILD_TYPE : "unspecified";
+#else
+        "unknown";
+#endif
+#if defined(UDEC_SANITIZERS_MODE)
+    if (std::strcmp(UDEC_SANITIZERS_MODE, "ASAN_UBSAN") == 0) buildType += " (ASan+UBSan)";
+    else if (std::strcmp(UDEC_SANITIZERS_MODE, "TSAN") == 0) buildType += " (TSan)";
 #endif
 
     std::cout << "=== UDecimal Evaluation Suite ===\n";
