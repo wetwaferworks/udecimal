@@ -229,9 +229,13 @@ static void runExtremeCancel(UDecBackend backend)
 int main(int argc, char** argv)
 {
     const char* tag = (argc > 1) ? argv[1] : "run";
-    const std::array<UDecBackend, 3> backends = { UDecBackend::Avx512, UDecBackend::Avx2, UDecBackend::Scalar };
+    const std::array<UDecBackend, 5> backends = {
+        UDecBackend::Avx512, UDecBackend::Avx2, UDecBackend::Avx, UDecBackend::Sse42, UDecBackend::Scalar
+    };
     for (UDecBackend b : backends)
     {
+        udec_set_backend(b);
+        if (b != UDecBackend::Scalar && udec_effective_backend() != b) continue;
         runCase(tag, 1, 1, 1, b, 3);
         runCase(tag, 3, 17, 19, b, 3);
         runCase(tag, 13, 513, 37, b, 3);

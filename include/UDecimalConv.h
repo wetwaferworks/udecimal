@@ -779,10 +779,12 @@ inline UDecimal<2, 2> tick_to_udec2(int32_t t) noexcept {
 //      bit-for-bit identical to the pure-integer rational_to_ieee_bits!
 // ============================================================================
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
-    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2) || defined(UDEC_ENABLE_AVX) || defined(UDEC_ENABLE_SSE42))
 
 #define UDEC_CONV_AVX512_TARGET __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq")))
 #define UDEC_CONV_AVX2_TARGET   __attribute__((target("avx2")))
+#define UDEC_CONV_AVX_TARGET    __attribute__((target("avx")))
+#define UDEC_CONV_SSE42_TARGET  __attribute__((target("sse4.2")))
 
 namespace asm_kernels {
 
@@ -1460,8 +1462,418 @@ inline void ticks8_to_int4_8_avx2_unguarded(const int32_t in[8], int8_t out[8]) 
 }
 
 #endif // UDEC_ENABLE_AVX2
+
+#if defined(UDEC_ENABLE_AVX)
+// ----------------------------------------------------------------------------
+//  AVX (1.0) Inline Assembly (256-bit YMM FP64 + 128-bit VEX XMM Integer)
+// ----------------------------------------------------------------------------
+
+UDEC_CONV_AVX_TARGET
+inline void ticks4_to_fp64_bits_avx_unguarded(const int32_t in[4], uint64_t out[4]) noexcept {
+	const double d10k = 10000.0;
+	__asm__ volatile(
+		"vbroadcastsd %[d10k], %%ymm4\n\t"
+		"vcvtdq2pd    (%[in]), %%ymm0\n\t"
+		"vdivpd       %%ymm4, %%ymm0, %%ymm0\n\t"
+		"vmovupd      %%ymm0, (%[out])\n\t"
+		"vzeroupper\n\t"
+		:
+		: [in]"r"(in), [out]"r"(out), [d10k]"m"(d10k)
+		: "ymm0", "ymm4", "memory"
+	);
+}
+
+UDEC_CONV_AVX_TARGET
+inline void ticks4_to_fp32_bits_avx_unguarded(const int32_t in[4], uint32_t out[4]) noexcept {
+	const double d10k = 10000.0;
+	__asm__ volatile(
+		"vbroadcastsd %[d10k], %%ymm4\n\t"
+		"vcvtdq2pd    (%[in]), %%ymm0\n\t"
+		"vdivpd       %%ymm4, %%ymm0, %%ymm0\n\t"
+		"vcvtpd2ps    %%ymm0, %%xmm0\n\t"
+		"vmovups      %%xmm0, (%[out])\n\t"
+		"vzeroupper\n\t"
+		:
+		: [in]"r"(in), [out]"r"(out), [d10k]"m"(d10k)
+		: "ymm0", "ymm4", "memory"
+	);
+}
+
+UDEC_CONV_AVX_TARGET
+inline void fp32_bits4_to_ticks4_avx_unguarded(const uint32_t in[4], int32_t out[4]) noexcept {
+	const double d10k = 10000.0;
+	const double dmax = static_cast<double>(UDEC2_MAX_TICK);
+	const double dmin = static_cast<double>(UDEC2_MIN_TICK);
+	__asm__ volatile(
+		"vbroadcastsd %[d10k], %%ymm4\n\t"
+		"vbroadcastsd %[dmax], %%ymm5\n\t"
+		"vbroadcastsd %[dmin], %%ymm6\n\t"
+		"vcvtps2pd    (%[in]), %%ymm0\n\t"
+		"vcmppd       $0, %%ymm0, %%ymm0, %%ymm7\n\t"
+		"vmulpd       %%ymm4, %%ymm0, %%ymm0\n\t"
+		"vminpd       %%ymm5, %%ymm0, %%ymm0\n\t"
+		"vmaxpd       %%ymm6, %%ymm0, %%ymm0\n\t"
+		"vandpd       %%ymm7, %%ymm0, %%ymm0\n\t"
+		"vcvtpd2dq    %%ymm0, %%xmm2\n\t"
+		"vmovdqu      %%xmm2, (%[out])\n\t"
+		"vzeroupper\n\t"
+		:
+		: [in]"r"(in), [out]"r"(out), [d10k]"m"(d10k), [dmax]"m"(dmax), [dmin]"m"(dmin)
+		: "ymm0", "ymm2", "ymm4", "ymm5", "ymm6", "ymm7", "memory"
+	);
+}
+
+UDEC_CONV_AVX_TARGET
+inline void ticks4_to_bf16_bits_avx_unguarded(const int32_t in[4], uint16_t out[4]) noexcept {
+	const double d10k = 10000.0;
+	alignas(16) static constexpr uint64_t c_abs[2]  = { 0x7FFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL };
+	alignas(16) static constexpr uint64_t c_sgn[2]  = { 0x8000000000000000ULL, 0x8000000000000000ULL };
+	alignas(16) static constexpr uint64_t c_rb[2]   = { 896ULL << 52, 896ULL << 52 };
+	alignas(16) static constexpr uint64_t c_half[2] = { 0x00000FFFFFFFFFFFULL, 0x00000FFFFFFFFFFFULL };
+	alignas(16) static constexpr uint64_t c_one[2]  = { 1ULL, 1ULL };
+	alignas(16) uint64_t tmp[4];
+	__asm__ volatile(
+		"vbroadcastsd %[d10k], %%ymm4\n\t"
+		"vcvtdq2pd    (%[in]), %%ymm0\n\t"
+		"vdivpd       %%ymm4, %%ymm0, %%ymm0\n\t"
+		"vextractf128 $1, %%ymm0, %%xmm3\n\t"
+		"vzeroupper\n\t"
+		"vmovdqa (%[cabs]), %%xmm5\n\t"
+		"vmovdqa (%[csgn]), %%xmm6\n\t"
+		"vmovdqa (%[crb]),  %%xmm7\n\t"
+		"vmovdqa (%[chf]),  %%xmm8\n\t"
+		"vmovdqa (%[cone]), %%xmm9\n\t"
+		"vpxor   %%xmm10, %%xmm10, %%xmm10\n\t"
+		// Low 2 lanes in xmm0
+		"vpand    %%xmm5, %%xmm0, %%xmm1\n\t"
+		"vpcmpeqq %%xmm10, %%xmm1, %%xmm11\n\t"
+		"vpsubq   %%xmm7, %%xmm1, %%xmm1\n\t"
+		"vpsrlq   $45, %%xmm1, %%xmm2\n\t"
+		"vpand    %%xmm9, %%xmm2, %%xmm2\n\t"
+		"vpaddq   %%xmm8, %%xmm2, %%xmm2\n\t"
+		"vpaddq   %%xmm2, %%xmm1, %%xmm1\n\t"
+		"vpsrlq   $45, %%xmm1, %%xmm1\n\t"
+		"vpand    %%xmm6, %%xmm0, %%xmm0\n\t"
+		"vpsrlq   $48, %%xmm0, %%xmm0\n\t"
+		"vpor     %%xmm0, %%xmm1, %%xmm1\n\t"
+		"vpandn   %%xmm1, %%xmm11, %%xmm1\n\t"
+		"vmovdqa  %%xmm1, 0(%[tmp])\n\t"
+		// High 2 lanes in xmm3
+		"vpand    %%xmm5, %%xmm3, %%xmm1\n\t"
+		"vpcmpeqq %%xmm10, %%xmm1, %%xmm11\n\t"
+		"vpsubq   %%xmm7, %%xmm1, %%xmm1\n\t"
+		"vpsrlq   $45, %%xmm1, %%xmm2\n\t"
+		"vpand    %%xmm9, %%xmm2, %%xmm2\n\t"
+		"vpaddq   %%xmm8, %%xmm2, %%xmm2\n\t"
+		"vpaddq   %%xmm2, %%xmm1, %%xmm1\n\t"
+		"vpsrlq   $45, %%xmm1, %%xmm1\n\t"
+		"vpand    %%xmm6, %%xmm3, %%xmm3\n\t"
+		"vpsrlq   $48, %%xmm3, %%xmm3\n\t"
+		"vpor     %%xmm3, %%xmm1, %%xmm1\n\t"
+		"vpandn   %%xmm1, %%xmm11, %%xmm1\n\t"
+		"vmovdqa  %%xmm1, 16(%[tmp])\n\t"
+		:
+		: [in]"r"(in), [tmp]"r"(tmp), [d10k]"m"(d10k),
+		  [cabs]"r"(c_abs), [csgn]"r"(c_sgn), [crb]"r"(c_rb),
+		  [chf]"r"(c_half), [cone]"r"(c_one)
+		: "ymm0", "ymm3", "ymm4", "xmm1", "xmm2", "xmm5", "xmm6", "xmm7",
+		  "xmm8", "xmm9", "xmm10", "xmm11", "memory"
+	);
+	for (int k = 0; k < 4; ++k) out[k] = static_cast<uint16_t>(tmp[k]);
+}
+
+UDEC_CONV_AVX_TARGET
+inline void ticks4_to_ternary4_avx(const int32_t in[4], int32_t thresh, int8_t out[4]) noexcept {
+	if (thresh < 1) thresh = 1;
+	if (thresh > UDEC2_MAX_TICK) thresh = UDEC2_MAX_TICK;
+	const int32_t thM1 = thresh - 1;
+	const int32_t nthP1 = -thresh + 1;
+	alignas(16) const int32_t vthm1[4] = { thM1, thM1, thM1, thM1 };
+	alignas(16) const int32_t vnthp1[4] = { nthP1, nthP1, nthP1, nthP1 };
+	alignas(16) static constexpr int32_t vp1[4] = { 1, 1, 1, 1 };
+	alignas(16) static constexpr int32_t vn1[4] = { -1, -1, -1, -1 };
+	__asm__ volatile(
+		"vmovdqu  (%[in]), %%xmm0\n\t"
+		"vmovdqa  (%[thm1]), %%xmm1\n\t"
+		"vmovdqa  (%[nthp1]), %%xmm2\n\t"
+		"vpcmpgtd %%xmm1, %%xmm0, %%xmm3\n\t"
+		"vpcmpgtd %%xmm0, %%xmm2, %%xmm4\n\t"
+		"vpand    (%[p1]), %%xmm3, %%xmm3\n\t"
+		"vpand    (%[n1]), %%xmm4, %%xmm4\n\t"
+		"vpaddd   %%xmm4, %%xmm3, %%xmm3\n\t"
+		"vpackssdw %%xmm3, %%xmm3, %%xmm3\n\t"
+		"vpacksswb %%xmm3, %%xmm3, %%xmm3\n\t"
+		"vmovd    %%xmm3, (%[out])\n\t"
+		:
+		: [in]"r"(in), [out]"r"(out), [thm1]"r"(vthm1), [nthp1]"r"(vnthp1), [p1]"r"(vp1), [n1]"r"(vn1)
+		: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "memory"
+	);
+}
+
+UDEC_CONV_AVX_TARGET
+inline void ticks4_to_int8_4_avx_unguarded(const int32_t in[4], int8_t out[4]) noexcept {
+	const double d10k = 10000.0;
+	alignas(16) static constexpr int32_t cmax[4] = { 127, 127, 127, 127 };
+	alignas(16) static constexpr int32_t cmin[4] = { -127, -127, -127, -127 };
+	__asm__ volatile(
+		"vbroadcastsd %[d10k], %%ymm4\n\t"
+		"vcvtdq2pd    (%[in]), %%ymm0\n\t"
+		"vdivpd       %%ymm4, %%ymm0, %%ymm0\n\t"
+		"vcvtpd2dq    %%ymm0, %%xmm2\n\t"
+		"vzeroupper\n\t"
+		"vpminsd      (%[cmax]), %%xmm2, %%xmm2\n\t"
+		"vpmaxsd      (%[cmin]), %%xmm2, %%xmm2\n\t"
+		"vpackssdw    %%xmm2, %%xmm2, %%xmm2\n\t"
+		"vpacksswb    %%xmm2, %%xmm2, %%xmm2\n\t"
+		"vmovd        %%xmm2, (%[out])\n\t"
+		:
+		: [in]"r"(in), [out]"r"(out), [d10k]"m"(d10k), [cmax]"r"(cmax), [cmin]"r"(cmin)
+		: "ymm0", "ymm4", "xmm2", "memory"
+	);
+}
+
+UDEC_CONV_AVX_TARGET
+inline void ticks4_to_int4_4_avx_unguarded(const int32_t in[4], int8_t out[4]) noexcept {
+	const double d10k = 10000.0;
+	alignas(16) static constexpr int32_t cmax[4] = { 7, 7, 7, 7 };
+	alignas(16) static constexpr int32_t cmin[4] = { -7, -7, -7, -7 };
+	__asm__ volatile(
+		"vbroadcastsd %[d10k], %%ymm4\n\t"
+		"vcvtdq2pd    (%[in]), %%ymm0\n\t"
+		"vdivpd       %%ymm4, %%ymm0, %%ymm0\n\t"
+		"vcvtpd2dq    %%ymm0, %%xmm2\n\t"
+		"vzeroupper\n\t"
+		"vpminsd      (%[cmax]), %%xmm2, %%xmm2\n\t"
+		"vpmaxsd      (%[cmin]), %%xmm2, %%xmm2\n\t"
+		"vpackssdw    %%xmm2, %%xmm2, %%xmm2\n\t"
+		"vpacksswb    %%xmm2, %%xmm2, %%xmm2\n\t"
+		"vmovd        %%xmm2, (%[out])\n\t"
+		:
+		: [in]"r"(in), [out]"r"(out), [d10k]"m"(d10k), [cmax]"r"(cmax), [cmin]"r"(cmin)
+		: "ymm0", "ymm4", "xmm2", "memory"
+	);
+}
+#endif // UDEC_ENABLE_AVX
+
+#if defined(UDEC_ENABLE_SSE42)
+// ----------------------------------------------------------------------------
+//  SSE4.1 / SSE4.2 Inline Assembly (128-bit XMM)
+// ----------------------------------------------------------------------------
+
+UDEC_CONV_SSE42_TARGET
+inline void ticks4_to_fp64_bits_sse42_unguarded(const int32_t in[4], uint64_t out[4]) noexcept {
+	alignas(16) static constexpr double d10k[2] = { 10000.0, 10000.0 };
+	__asm__ volatile(
+		"movapd   (%[d10k]), %%xmm4\n\t"
+		"cvtdq2pd 0(%[in]),  %%xmm0\n\t"
+		"cvtdq2pd 8(%[in]),  %%xmm1\n\t"
+		"divpd    %%xmm4, %%xmm0\n\t"
+		"divpd    %%xmm4, %%xmm1\n\t"
+		"movupd   %%xmm0, 0(%[out])\n\t"
+		"movupd   %%xmm1, 16(%[out])\n\t"
+		:
+		: [in]"r"(in), [out]"r"(out), [d10k]"r"(d10k)
+		: "xmm0", "xmm1", "xmm4", "memory"
+	);
+}
+
+UDEC_CONV_SSE42_TARGET
+inline void ticks4_to_fp32_bits_sse42_unguarded(const int32_t in[4], uint32_t out[4]) noexcept {
+	alignas(16) static constexpr double d10k[2] = { 10000.0, 10000.0 };
+	__asm__ volatile(
+		"movapd   (%[d10k]), %%xmm4\n\t"
+		"cvtdq2pd 0(%[in]),  %%xmm0\n\t"
+		"cvtdq2pd 8(%[in]),  %%xmm1\n\t"
+		"divpd    %%xmm4, %%xmm0\n\t"
+		"divpd    %%xmm4, %%xmm1\n\t"
+		"cvtpd2ps %%xmm0, %%xmm0\n\t"
+		"cvtpd2ps %%xmm1, %%xmm1\n\t"
+		"movlhps  %%xmm1, %%xmm0\n\t"
+		"movups   %%xmm0, (%[out])\n\t"
+		:
+		: [in]"r"(in), [out]"r"(out), [d10k]"r"(d10k)
+		: "xmm0", "xmm1", "xmm4", "memory"
+	);
+}
+
+UDEC_CONV_SSE42_TARGET
+inline void fp32_bits4_to_ticks4_sse42_unguarded(const uint32_t in[4], int32_t out[4]) noexcept {
+	alignas(16) static constexpr double d10k[2] = { 10000.0, 10000.0 };
+	alignas(16) static constexpr double dmax[2] = { static_cast<double>(UDEC2_MAX_TICK), static_cast<double>(UDEC2_MAX_TICK) };
+	alignas(16) static constexpr double dmin[2] = { static_cast<double>(UDEC2_MIN_TICK), static_cast<double>(UDEC2_MIN_TICK) };
+	__asm__ volatile(
+		"movapd   (%[d10k]), %%xmm4\n\t"
+		"movapd   (%[dmax]), %%xmm5\n\t"
+		"movapd   (%[dmin]), %%xmm6\n\t"
+		"cvtps2pd 0(%[in]),  %%xmm0\n\t"
+		"movapd   %%xmm0,    %%xmm7\n\t"
+		"cmppd    $0, %%xmm0, %%xmm7\n\t"
+		"mulpd    %%xmm4, %%xmm0\n\t"
+		"minpd    %%xmm5, %%xmm0\n\t"
+		"maxpd    %%xmm6, %%xmm0\n\t"
+		"andpd    %%xmm7, %%xmm0\n\t"
+		"cvtpd2dq %%xmm0, %%xmm2\n\t"
+		"cvtps2pd 8(%[in]),  %%xmm1\n\t"
+		"movapd   %%xmm1,    %%xmm7\n\t"
+		"cmppd    $0, %%xmm1, %%xmm7\n\t"
+		"mulpd    %%xmm4, %%xmm1\n\t"
+		"minpd    %%xmm5, %%xmm1\n\t"
+		"maxpd    %%xmm6, %%xmm1\n\t"
+		"andpd    %%xmm7, %%xmm1\n\t"
+		"cvtpd2dq %%xmm1, %%xmm3\n\t"
+		"punpcklqdq %%xmm3, %%xmm2\n\t"
+		"movdqu   %%xmm2, (%[out])\n\t"
+		:
+		: [in]"r"(in), [out]"r"(out), [d10k]"r"(d10k), [dmax]"r"(dmax), [dmin]"r"(dmin)
+		: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "memory"
+	);
+}
+
+UDEC_CONV_SSE42_TARGET
+inline void ticks4_to_bf16_bits_sse42_unguarded(const int32_t in[4], uint16_t out[4]) noexcept {
+	alignas(16) static constexpr double   d10k[2]   = { 10000.0, 10000.0 };
+	alignas(16) static constexpr uint64_t c_abs[2]  = { 0x7FFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL };
+	alignas(16) static constexpr uint64_t c_sgn[2]  = { 0x8000000000000000ULL, 0x8000000000000000ULL };
+	alignas(16) static constexpr uint64_t c_rb[2]   = { 896ULL << 52, 896ULL << 52 };
+	alignas(16) static constexpr uint64_t c_half[2] = { 0x00000FFFFFFFFFFFULL, 0x00000FFFFFFFFFFFULL };
+	alignas(16) static constexpr uint64_t c_one[2]  = { 1ULL, 1ULL };
+	alignas(16) uint64_t tmp[4];
+	__asm__ volatile(
+		"movapd  (%[d10k]), %%xmm4\n\t"
+		"movdqa  (%[cabs]), %%xmm5\n\t"
+		"movdqa  (%[csgn]), %%xmm6\n\t"
+		"movdqa  (%[crb]),  %%xmm7\n\t"
+		"movdqa  (%[chf]),  %%xmm8\n\t"
+		"movdqa  (%[cone]), %%xmm9\n\t"
+		"pxor    %%xmm10, %%xmm10\n\t"
+		// Low 2 lanes
+		"cvtdq2pd 0(%[in]), %%xmm0\n\t"
+		"divpd    %%xmm4, %%xmm0\n\t"
+		"movdqa   %%xmm0, %%xmm1\n\t"
+		"pand     %%xmm5, %%xmm1\n\t"
+		"movdqa   %%xmm1, %%xmm11\n\t"
+		"pcmpeqq  %%xmm10, %%xmm11\n\t"
+		"psubq    %%xmm7, %%xmm1\n\t"
+		"movdqa   %%xmm1, %%xmm2\n\t"
+		"psrlq    $45, %%xmm2\n\t"
+		"pand     %%xmm9, %%xmm2\n\t"
+		"paddq    %%xmm8, %%xmm2\n\t"
+		"paddq    %%xmm2, %%xmm1\n\t"
+		"psrlq    $45, %%xmm1\n\t"
+		"pand     %%xmm6, %%xmm0\n\t"
+		"psrlq    $48, %%xmm0\n\t"
+		"por      %%xmm0, %%xmm1\n\t"
+		"pandn    %%xmm1, %%xmm11\n\t"
+		"movdqa   %%xmm11, 0(%[tmp])\n\t"
+		// High 2 lanes
+		"cvtdq2pd 8(%[in]), %%xmm0\n\t"
+		"divpd    %%xmm4, %%xmm0\n\t"
+		"movdqa   %%xmm0, %%xmm1\n\t"
+		"pand     %%xmm5, %%xmm1\n\t"
+		"movdqa   %%xmm1, %%xmm11\n\t"
+		"pcmpeqq  %%xmm10, %%xmm11\n\t"
+		"psubq    %%xmm7, %%xmm1\n\t"
+		"movdqa   %%xmm1, %%xmm2\n\t"
+		"psrlq    $45, %%xmm2\n\t"
+		"pand     %%xmm9, %%xmm2\n\t"
+		"paddq    %%xmm8, %%xmm2\n\t"
+		"paddq    %%xmm2, %%xmm1\n\t"
+		"psrlq    $45, %%xmm1\n\t"
+		"pand     %%xmm6, %%xmm0\n\t"
+		"psrlq    $48, %%xmm0\n\t"
+		"por      %%xmm0, %%xmm1\n\t"
+		"pandn    %%xmm1, %%xmm11\n\t"
+		"movdqa   %%xmm11, 16(%[tmp])\n\t"
+		:
+		: [in]"r"(in), [tmp]"r"(tmp), [d10k]"r"(d10k),
+		  [cabs]"r"(c_abs), [csgn]"r"(c_sgn), [crb]"r"(c_rb),
+		  [chf]"r"(c_half), [cone]"r"(c_one)
+		: "xmm0", "xmm1", "xmm2", "xmm4", "xmm5", "xmm6", "xmm7",
+		  "xmm8", "xmm9", "xmm10", "xmm11", "memory"
+	);
+	for (int k = 0; k < 4; ++k) out[k] = static_cast<uint16_t>(tmp[k]);
+}
+
+UDEC_CONV_SSE42_TARGET
+inline void ticks4_to_ternary4_sse42(const int32_t in[4], int32_t thresh, int8_t out[4]) noexcept {
+	if (thresh < 1) thresh = 1;
+	if (thresh > UDEC2_MAX_TICK) thresh = UDEC2_MAX_TICK;
+	const int32_t thM1 = thresh - 1;
+	const int32_t nthP1 = -thresh + 1;
+	alignas(16) const int32_t vthm1[4] = { thM1, thM1, thM1, thM1 };
+	alignas(16) const int32_t vnthp1[4] = { nthP1, nthP1, nthP1, nthP1 };
+	alignas(16) static constexpr int32_t vp1[4] = { 1, 1, 1, 1 };
+	alignas(16) static constexpr int32_t vn1[4] = { -1, -1, -1, -1 };
+	__asm__ volatile(
+		"movdqu   (%[in]), %%xmm0\n\t"
+		"movdqa   %%xmm0, %%xmm3\n\t"
+		"pcmpgtd  (%[thm1]), %%xmm3\n\t"
+		"movdqa   (%[nthp1]), %%xmm4\n\t"
+		"pcmpgtd  %%xmm0, %%xmm4\n\t"
+		"pand     (%[p1]), %%xmm3\n\t"
+		"pand     (%[n1]), %%xmm4\n\t"
+		"paddd    %%xmm4, %%xmm3\n\t"
+		"packssdw %%xmm3, %%xmm3\n\t"
+		"packsswb %%xmm3, %%xmm3\n\t"
+		"movd     %%xmm3, (%[out])\n\t"
+		:
+		: [in]"r"(in), [out]"r"(out), [thm1]"r"(vthm1), [nthp1]"r"(vnthp1), [p1]"r"(vp1), [n1]"r"(vn1)
+		: "xmm0", "xmm3", "xmm4", "memory"
+	);
+}
+
+UDEC_CONV_SSE42_TARGET
+inline void ticks4_to_int8_4_sse42_unguarded(const int32_t in[4], int8_t out[4]) noexcept {
+	alignas(16) static constexpr double d10k[2] = { 10000.0, 10000.0 };
+	alignas(16) static constexpr int32_t cmax[4] = { 127, 127, 127, 127 };
+	alignas(16) static constexpr int32_t cmin[4] = { -127, -127, -127, -127 };
+	__asm__ volatile(
+		"movapd     (%[d10k]), %%xmm4\n\t"
+		"cvtdq2pd   0(%[in]), %%xmm0\n\t"
+		"cvtdq2pd   8(%[in]), %%xmm1\n\t"
+		"divpd      %%xmm4, %%xmm0\n\t"
+		"divpd      %%xmm4, %%xmm1\n\t"
+		"cvtpd2dq   %%xmm0, %%xmm2\n\t"
+		"cvtpd2dq   %%xmm1, %%xmm3\n\t"
+		"punpcklqdq %%xmm3, %%xmm2\n\t"
+		"pminsd     (%[cmax]), %%xmm2\n\t"
+		"pmaxsd     (%[cmin]), %%xmm2\n\t"
+		"packssdw   %%xmm2, %%xmm2\n\t"
+		"packsswb   %%xmm2, %%xmm2\n\t"
+		"movd       %%xmm2, (%[out])\n\t"
+		:
+		: [in]"r"(in), [out]"r"(out), [d10k]"r"(d10k), [cmax]"r"(cmax), [cmin]"r"(cmin)
+		: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "memory"
+	);
+}
+
+UDEC_CONV_SSE42_TARGET
+inline void ticks4_to_int4_4_sse42_unguarded(const int32_t in[4], int8_t out[4]) noexcept {
+	alignas(16) static constexpr double d10k[2] = { 10000.0, 10000.0 };
+	alignas(16) static constexpr int32_t cmax[4] = { 7, 7, 7, 7 };
+	alignas(16) static constexpr int32_t cmin[4] = { -7, -7, -7, -7 };
+	__asm__ volatile(
+		"movapd     (%[d10k]), %%xmm4\n\t"
+		"cvtdq2pd   0(%[in]), %%xmm0\n\t"
+		"cvtdq2pd   8(%[in]), %%xmm1\n\t"
+		"divpd      %%xmm4, %%xmm0\n\t"
+		"divpd      %%xmm4, %%xmm1\n\t"
+		"cvtpd2dq   %%xmm0, %%xmm2\n\t"
+		"cvtpd2dq   %%xmm1, %%xmm3\n\t"
+		"punpcklqdq %%xmm3, %%xmm2\n\t"
+		"pminsd     (%[cmax]), %%xmm2\n\t"
+		"pmaxsd     (%[cmin]), %%xmm2\n\t"
+		"packssdw   %%xmm2, %%xmm2\n\t"
+		"packsswb   %%xmm2, %%xmm2\n\t"
+		"movd       %%xmm2, (%[out])\n\t"
+		:
+		: [in]"r"(in), [out]"r"(out), [d10k]"r"(d10k), [cmax]"r"(cmax), [cmin]"r"(cmin)
+		: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "memory"
+	);
+}
+#endif // UDEC_ENABLE_SSE42
 } // namespace asm_kernels
-#endif // __x86_64__ && (GNUC || clang) && (UDEC_ENABLE_AVX512 || UDEC_ENABLE_AVX2)
+#endif // __x86_64__ && (GNUC || clang) && (UDEC_ENABLE_AVX512 || UDEC_ENABLE_AVX2 || UDEC_ENABLE_AVX || UDEC_ENABLE_SSE42)
 
 // ============================================================================
 //  4. Dispatched Batch APIs (Auto-selects AVX-512 / AVX2 / Scalar)
@@ -1480,7 +1892,7 @@ inline void udec2_to_fp64_bits_batch(const UDecimal<2, 2>* in, uint64_t* out, si
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
-    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2) || defined(UDEC_ENABLE_AVX) || defined(UDEC_ENABLE_SSE42))
 	const UDecBackend eff = udec_effective_backend();
 #if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
@@ -1498,6 +1910,26 @@ inline void udec2_to_fp64_bits_batch(const UDecimal<2, 2>* in, uint64_t* out, si
 		for (; i + 8 <= n; i += 8) {
 			for (size_t k = 0; k < 8; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
 			asm_kernels::ticks8_to_fp64_bits_avx2_unguarded(tbuf, out + i);
+		}
+	}
+#endif
+#if defined(UDEC_ENABLE_AVX)
+	if (eff == UDecBackend::Avx) {
+		const asm_kernels::MxcsrRneGuard mxcsrGuard;
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			for (size_t k = 0; k < 4; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
+			asm_kernels::ticks4_to_fp64_bits_avx_unguarded(tbuf, out + i);
+		}
+	}
+#endif
+#if defined(UDEC_ENABLE_SSE42)
+	if (eff == UDecBackend::Sse42) {
+		const asm_kernels::MxcsrRneGuard mxcsrGuard;
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			for (size_t k = 0; k < 4; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
+			asm_kernels::ticks4_to_fp64_bits_sse42_unguarded(tbuf, out + i);
 		}
 	}
 #endif
@@ -1519,7 +1951,7 @@ inline void udec2_to_fp32_bits_batch(const UDecimal<2, 2>* in, uint32_t* out, si
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
-    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2) || defined(UDEC_ENABLE_AVX) || defined(UDEC_ENABLE_SSE42))
 	const UDecBackend eff = udec_effective_backend();
 #if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
@@ -1540,6 +1972,26 @@ inline void udec2_to_fp32_bits_batch(const UDecimal<2, 2>* in, uint32_t* out, si
 		}
 	}
 #endif
+#if defined(UDEC_ENABLE_AVX)
+	if (eff == UDecBackend::Avx) {
+		const asm_kernels::MxcsrRneGuard mxcsrGuard;
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			for (size_t k = 0; k < 4; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
+			asm_kernels::ticks4_to_fp32_bits_avx_unguarded(tbuf, out + i);
+		}
+	}
+#endif
+#if defined(UDEC_ENABLE_SSE42)
+	if (eff == UDecBackend::Sse42) {
+		const asm_kernels::MxcsrRneGuard mxcsrGuard;
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			for (size_t k = 0; k < 4; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
+			asm_kernels::ticks4_to_fp32_bits_sse42_unguarded(tbuf, out + i);
+		}
+	}
+#endif
 #endif
 	for (; i < n; ++i) out[i] = udec2_to_fp32_bits_scalar(in[i]);
 }
@@ -1548,8 +2000,10 @@ inline void udec2_to_fp32_bits_batch(const UDecimal<2, 2>* in, uint32_t* out, si
 inline void fp32_bits_to_udec2_batch(const uint32_t* in, UDecimal<2, 2>* out, size_t n) noexcept {
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && defined(UDEC_ENABLE_AVX512)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX) || defined(UDEC_ENABLE_SSE42))
 	const UDecBackend eff = udec_effective_backend();
+#if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
 		alignas(64) int32_t tbuf[16];
 		for (; i + 16 <= n; i += 16) {
@@ -1557,6 +2011,27 @@ inline void fp32_bits_to_udec2_batch(const uint32_t* in, UDecimal<2, 2>* out, si
 			batch_detail::pack_udec2_16(tbuf, out + i);
 		}
 	}
+#endif
+#if defined(UDEC_ENABLE_AVX)
+	if (eff == UDecBackend::Avx) {
+		const asm_kernels::MxcsrRneGuard mxcsrGuard;
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			asm_kernels::fp32_bits4_to_ticks4_avx_unguarded(in + i, tbuf);
+			for (size_t k = 0; k < 4; ++k) out[i + k] = detail::tick_to_udec2(tbuf[k]);
+		}
+	}
+#endif
+#if defined(UDEC_ENABLE_SSE42)
+	if (eff == UDecBackend::Sse42) {
+		const asm_kernels::MxcsrRneGuard mxcsrGuard;
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			asm_kernels::fp32_bits4_to_ticks4_sse42_unguarded(in + i, tbuf);
+			for (size_t k = 0; k < 4; ++k) out[i + k] = detail::tick_to_udec2(tbuf[k]);
+		}
+	}
+#endif
 #endif
 	for (; i < n; ++i) out[i] = fp32_bits_to_udec2_scalar(in[i]);
 }
@@ -1566,7 +2041,7 @@ inline void udec2_to_bf16_bits_batch(const UDecimal<2, 2>* in, uint16_t* out, si
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
-    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2) || defined(UDEC_ENABLE_AVX) || defined(UDEC_ENABLE_SSE42))
 	const UDecBackend eff = udec_effective_backend();
 #if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
@@ -1598,7 +2073,7 @@ inline void udec2_to_int8_batch(const UDecimal<2, 2>* in, int8_t* out, size_t n)
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
-    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2) || defined(UDEC_ENABLE_AVX) || defined(UDEC_ENABLE_SSE42))
 	const UDecBackend eff = udec_effective_backend();
 #if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
@@ -1619,6 +2094,26 @@ inline void udec2_to_int8_batch(const UDecimal<2, 2>* in, int8_t* out, size_t n)
 		}
 	}
 #endif
+#if defined(UDEC_ENABLE_AVX)
+	if (eff == UDecBackend::Avx) {
+		const asm_kernels::MxcsrRneGuard mxcsrGuard;
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			for (size_t k = 0; k < 4; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
+			asm_kernels::ticks4_to_int8_4_avx_unguarded(tbuf, out + i);
+		}
+	}
+#endif
+#if defined(UDEC_ENABLE_SSE42)
+	if (eff == UDecBackend::Sse42) {
+		const asm_kernels::MxcsrRneGuard mxcsrGuard;
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			for (size_t k = 0; k < 4; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
+			asm_kernels::ticks4_to_int8_4_sse42_unguarded(tbuf, out + i);
+		}
+	}
+#endif
 #endif
 	for (; i < n; ++i) out[i] = udec2_to_int8_scalar(in[i]);
 }
@@ -1628,7 +2123,7 @@ inline void udec2_to_int4_batch(const UDecimal<2, 2>* in, int8_t* out, size_t n)
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
-    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2) || defined(UDEC_ENABLE_AVX) || defined(UDEC_ENABLE_SSE42))
 	const UDecBackend eff = udec_effective_backend();
 #if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
@@ -1649,6 +2144,26 @@ inline void udec2_to_int4_batch(const UDecimal<2, 2>* in, int8_t* out, size_t n)
 		}
 	}
 #endif
+#if defined(UDEC_ENABLE_AVX)
+	if (eff == UDecBackend::Avx) {
+		const asm_kernels::MxcsrRneGuard mxcsrGuard;
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			for (size_t k = 0; k < 4; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
+			asm_kernels::ticks4_to_int4_4_avx_unguarded(tbuf, out + i);
+		}
+	}
+#endif
+#if defined(UDEC_ENABLE_SSE42)
+	if (eff == UDecBackend::Sse42) {
+		const asm_kernels::MxcsrRneGuard mxcsrGuard;
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			for (size_t k = 0; k < 4; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
+			asm_kernels::ticks4_to_int4_4_sse42_unguarded(tbuf, out + i);
+		}
+	}
+#endif
 #endif
 	for (; i < n; ++i) out[i] = udec2_to_int4_scalar(in[i]);
 }
@@ -1662,7 +2177,7 @@ inline void udec2_to_ternary_batch(
 	if (threshTicks > UDEC2_MAX_TICK) threshTicks = UDEC2_MAX_TICK;
 	size_t i = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
-    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2) || defined(UDEC_ENABLE_AVX) || defined(UDEC_ENABLE_SSE42))
 	const UDecBackend eff = (threshTicks == 0) ? UDecBackend::Scalar : udec_effective_backend();
 #if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
@@ -1679,6 +2194,24 @@ inline void udec2_to_ternary_batch(
 		for (; i + 8 <= n; i += 8) {
 			for (size_t k = 0; k < 8; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
 			asm_kernels::ticks8_to_ternary8_avx2(tbuf, threshTicks, out + i);
+		}
+	}
+#endif
+#if defined(UDEC_ENABLE_AVX)
+	if (eff == UDecBackend::Avx) {
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			for (size_t k = 0; k < 4; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
+			asm_kernels::ticks4_to_ternary4_avx(tbuf, threshTicks, out + i);
+		}
+	}
+#endif
+#if defined(UDEC_ENABLE_SSE42)
+	if (eff == UDecBackend::Sse42) {
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			for (size_t k = 0; k < 4; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
+			asm_kernels::ticks4_to_ternary4_sse42(tbuf, threshTicks, out + i);
 		}
 	}
 #endif
@@ -2150,6 +2683,12 @@ template <size_t L, size_t R>
 #endif
 #ifdef UDEC_CONV_AVX2_TARGET
 #  undef UDEC_CONV_AVX2_TARGET
+#endif
+#ifdef UDEC_CONV_AVX_TARGET
+#  undef UDEC_CONV_AVX_TARGET
+#endif
+#ifdef UDEC_CONV_SSE42_TARGET
+#  undef UDEC_CONV_SSE42_TARGET
 #endif
 #ifdef UDEC_CONV_HD
 #  undef UDEC_CONV_HD

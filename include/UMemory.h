@@ -32,7 +32,7 @@
 
 #if defined(_MSC_VER) && !defined(__CUDA_ARCH__)
 #  include <intrin.h>
-#  if defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2) || defined(__AVX2__) || defined(__AVX512F__)
+#  if defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2) || defined(UDEC_ENABLE_AVX) || defined(UDEC_ENABLE_SSE42) || defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__) || defined(__SSE4_2__)
 #    include <immintrin.h>
 #  endif
 #endif
@@ -63,47 +63,79 @@
 #  define U_MEM_HAS_AVX2 0
 #endif
 
+#if U_MEM_X86_64 && (defined(UDEC_ENABLE_AVX) || defined(__AVX__)) && (defined(__GNUC__) || defined(__clang__))
+#  define U_MEM_HAS_AVX 1
+#  define U_MEM_AVX_ATTR __attribute__((target("avx")))
+#else
+#  define U_MEM_HAS_AVX 0
+#endif
+
+#if U_MEM_X86_64 && (defined(UDEC_ENABLE_SSE42) || defined(__SSE4_2__) || defined(__SSE4_1__)) && (defined(__GNUC__) || defined(__clang__))
+#  define U_MEM_HAS_SSE42 1
+#  define U_MEM_SSE42_ATTR __attribute__((target("sse4.2")))
+#else
+#  define U_MEM_HAS_SSE42 0
+#endif
+
 namespace u_mem_detail
 {
 #if U_MEM_X86_64
 inline uint32_t detect_simd_mask() noexcept
 {
 	uint32_t mask = 0u;
-	uint32_t ebx = 0u, ecx = 0u;
-#if !defined(_MSC_VER)
-	uint32_t eax = 0u, edx = 0u;
-#endif
+	uint32_t maxLeaf = 0u;
+	uint32_t ebx7 = 0u, ecx1 = 0u;
+	uint64_t xcr0 = 0ULL;
 #if defined(_MSC_VER)
 	int regs[4] = { 0, 0, 0, 0 };
 	__cpuid(regs, 0);
-	const uint32_t maxLeaf = static_cast<uint32_t>(regs[0]);
-	if (maxLeaf < 7u) return 0u;
-	__cpuid(regs, 1);
-	ecx = static_cast<uint32_t>(regs[2]);
-	const bool osxsave = ((ecx & (1u << 27)) != 0u);
-	const bool fma = ((ecx & (1u << 12)) != 0u);
-	if (!osxsave) return 0u;
-	const uint64_t xcr0 = _xgetbv(0);
-	__cpuidex(regs, 7, 0);
-	ebx = static_cast<uint32_t>(regs[1]);
+	maxLeaf = static_cast<uint32_t>(regs[0]);
+	if (maxLeaf >= 1u)
+	{
+		__cpuid(regs, 1);
+		ecx1 = static_cast<uint32_t>(regs[2]);
+	}
+	const bool osxsave = ((ecx1 & (1u << 27)) != 0u);
+	if (osxsave) xcr0 = _xgetbv(0);
+	if (maxLeaf >= 7u)
+	{
+		__cpuidex(regs, 7, 0);
+		ebx7 = static_cast<uint32_t>(regs[1]);
+	}
 #else
+	uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
 	__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
-	if (eax < 7u) return 0u;
-	__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
-	const bool osxsave = ((ecx & (1u << 27)) != 0u);
-	const bool fma = ((ecx & (1u << 12)) != 0u);
-	if (!osxsave) return 0u;
-	uint32_t xlo = 0u, xhi = 0u;
-	__asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0u));
-	const uint64_t xcr0 = (static_cast<uint64_t>(xhi) << 32) | static_cast<uint64_t>(xlo);
-	__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
+	maxLeaf = eax;
+	if (maxLeaf >= 1u)
+	{
+		__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+		ecx1 = ecx;
+	}
+	const bool osxsave = ((ecx1 & (1u << 27)) != 0u);
+	if (osxsave)
+	{
+		uint32_t xlo = 0u, xhi = 0u;
+		__asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0u));
+		xcr0 = (static_cast<uint64_t>(xhi) << 32) | static_cast<uint64_t>(xlo);
+	}
+	if (maxLeaf >= 7u)
+	{
+		__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
+		ebx7 = ebx;
+	}
 #endif
-	const bool ymmOk = ((xcr0 & 0x06ULL) == 0x06ULL);
-	const bool zmmOk = ((xcr0 & 0xE6ULL) == 0xE6ULL);
-	if (ymmOk && ((ebx & (1u << 5)) != 0u)) mask |= 1u; // AVX2
-	if (ymmOk && ((ebx & (1u << 5)) != 0u) && fma) mask |= 4u; // AVX2+FMA
+	const bool sse41 = ((ecx1 & (1u << 19)) != 0u);
+	const bool sse42 = ((ecx1 & (1u << 20)) != 0u);
+	const bool avx1  = ((ecx1 & (1u << 28)) != 0u);
+	const bool fma   = ((ecx1 & (1u << 12)) != 0u);
+	const bool ymmOk = osxsave && ((xcr0 & 0x06ULL) == 0x06ULL);
+	const bool zmmOk = osxsave && ((xcr0 & 0xE6ULL) == 0xE6ULL);
+	if (sse41 && sse42) mask |= 8u; // SSE4.1 + SSE4.2
+	if (ymmOk && avx1)  mask |= 16u; // AVX (1.0)
+	if (ymmOk && ((ebx7 & (1u << 5)) != 0u)) mask |= 1u; // AVX2
+	if (ymmOk && ((ebx7 & (1u << 5)) != 0u) && fma) mask |= 4u; // AVX2+FMA
 	const uint32_t kAvx512Bits = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31); // F, DQ, BW, VL
-	if (zmmOk && ((ebx & kAvx512Bits) == kAvx512Bits)) mask |= 2u; // AVX-512
+	if (zmmOk && ((ebx7 & kAvx512Bits) == kAvx512Bits)) mask |= 2u; // AVX-512
 	return mask;
 }
 
@@ -113,10 +145,14 @@ inline uint32_t simd_mask() noexcept
 	return kMask;
 }
 
+inline bool has_sse42() noexcept { return (simd_mask() & 8u) != 0u; }
+inline bool has_avx() noexcept { return (simd_mask() & 16u) != 0u; }
 inline bool has_avx2() noexcept { return (simd_mask() & 1u) != 0u; }
 inline bool has_avx2_fma() noexcept { return (simd_mask() & 4u) != 0u; }
 inline bool has_avx512() noexcept { return (simd_mask() & 2u) != 0u; }
 #else
+inline bool has_sse42() noexcept { return false; }
+inline bool has_avx() noexcept { return false; }
 inline bool has_avx2() noexcept { return false; }
 inline bool has_avx2_fma() noexcept { return false; }
 inline bool has_avx512() noexcept { return false; }
@@ -262,6 +298,161 @@ inline bool equal_bytes_avx2(const uint8_t* a, const uint8_t* b, size_t n) noexc
 	return true;
 }
 #endif
+#if U_MEM_HAS_AVX
+U_MEM_AVX_ATTR
+inline void copy_bytes_avx(uint8_t* dst, const uint8_t* src, size_t n) noexcept
+{
+	size_t blocks = n >> 5;
+	const uint8_t* s = src;
+	uint8_t* d = dst;
+	if (blocks > 0u)
+	{
+		__asm__ volatile(
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vmovdqu (%[s]), %%ymm0\n\t"
+			"vmovdqu %%ymm0, (%[d])\n\t"
+			"add $32, %[s]\n\t"
+			"add $32, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"vzeroupper\n\t"
+			: [s] "+r"(s), [d] "+r"(d), [cnt] "+r"(blocks)
+			:
+			: "ymm0", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 31u; rem > 0u; --rem) *d++ = *s++;
+}
+
+U_MEM_AVX_ATTR
+inline void fill_bytes_avx(uint8_t* dst, uint8_t val, size_t n) noexcept
+{
+	size_t blocks = n >> 5;
+	uint8_t* d = dst;
+	if (blocks > 0u)
+	{
+		const uint64_t pat64 = static_cast<uint64_t>(val) * 0x0101010101010101ULL;
+		alignas(32) const uint64_t pat[4] = { pat64, pat64, pat64, pat64 };
+		__asm__ volatile(
+			"vmovdqa (%[p]), %%ymm0\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vmovdqu %%ymm0, (%[d])\n\t"
+			"add $32, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"vzeroupper\n\t"
+			: [d] "+r"(d), [cnt] "+r"(blocks)
+			: [p] "r"(pat)
+			: "ymm0", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 31u; rem > 0u; --rem) *d++ = val;
+}
+
+U_MEM_AVX_ATTR
+inline bool equal_bytes_avx(const uint8_t* a, const uint8_t* b, size_t n) noexcept
+{
+	size_t i = 0;
+	for (; i + 16u <= n; i += 16u)
+	{
+		uint32_t eqMask = 0u;
+		__asm__ volatile(
+			"vmovdqu   (%[pa]), %%xmm0\n\t"
+			"vmovdqu   (%[pb]), %%xmm1\n\t"
+			"vpcmpeqb  %%xmm1, %%xmm0, %%xmm0\n\t"
+			"vpmovmskb %%xmm0, %[m]\n\t"
+			: [m] "=r"(eqMask)
+			: [pa] "r"(a + i), [pb] "r"(b + i)
+			: "xmm0", "xmm1"
+		);
+		if (eqMask != 0xFFFFu) return false;
+	}
+	for (; i < n; ++i)
+	{
+		if (a[i] != b[i]) return false;
+	}
+	return true;
+}
+#endif
+
+#if U_MEM_HAS_SSE42
+U_MEM_SSE42_ATTR
+inline void copy_bytes_sse42(uint8_t* dst, const uint8_t* src, size_t n) noexcept
+{
+	size_t blocks = n >> 4;
+	const uint8_t* s = src;
+	uint8_t* d = dst;
+	if (blocks > 0u)
+	{
+		__asm__ volatile(
+			".p2align 4\n\t"
+			"1:\n\t"
+			"movdqu (%[s]), %%xmm0\n\t"
+			"movdqu %%xmm0, (%[d])\n\t"
+			"add $16, %[s]\n\t"
+			"add $16, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			: [s] "+r"(s), [d] "+r"(d), [cnt] "+r"(blocks)
+			:
+			: "xmm0", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 15u; rem > 0u; --rem) *d++ = *s++;
+}
+
+U_MEM_SSE42_ATTR
+inline void fill_bytes_sse42(uint8_t* dst, uint8_t val, size_t n) noexcept
+{
+	size_t blocks = n >> 4;
+	uint8_t* d = dst;
+	if (blocks > 0u)
+	{
+		const uint64_t pat64 = static_cast<uint64_t>(val) * 0x0101010101010101ULL;
+		alignas(16) const uint64_t pat[2] = { pat64, pat64 };
+		__asm__ volatile(
+			"movdqa (%[p]), %%xmm0\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"movdqu %%xmm0, (%[d])\n\t"
+			"add $16, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			: [d] "+r"(d), [cnt] "+r"(blocks)
+			: [p] "r"(pat)
+			: "xmm0", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 15u; rem > 0u; --rem) *d++ = val;
+}
+
+U_MEM_SSE42_ATTR
+inline bool equal_bytes_sse42(const uint8_t* a, const uint8_t* b, size_t n) noexcept
+{
+	size_t i = 0;
+	for (; i + 16u <= n; i += 16u)
+	{
+		uint32_t eqMask = 0u;
+		__asm__ volatile(
+			"movdqu   (%[pa]), %%xmm0\n\t"
+			"movdqu   (%[pb]), %%xmm1\n\t"
+			"pcmpeqb  %%xmm1, %%xmm0\n\t"
+			"pmovmskb %%xmm0, %[m]\n\t"
+			: [m] "=r"(eqMask)
+			: [pa] "r"(a + i), [pb] "r"(b + i)
+			: "xmm0", "xmm1"
+		);
+		if (eqMask != 0xFFFFu) return false;
+	}
+	for (; i < n; ++i)
+	{
+		if (a[i] != b[i]) return false;
+	}
+	return true;
+}
+#endif
 } // namespace u_mem_detail
 
 class UMemory
@@ -316,6 +507,20 @@ public:
 				return;
 			}
 #  endif
+#  if U_MEM_HAS_AVX
+			if (u_mem_detail::has_avx())
+			{
+				u_mem_detail::copy_bytes_avx(static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), n);
+				return;
+			}
+#  endif
+#  if U_MEM_HAS_SSE42
+			if (u_mem_detail::has_sse42())
+			{
+				u_mem_detail::copy_bytes_sse42(static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), n);
+				return;
+			}
+#  endif
 		}
 		memcpy(dst, src, n);
 #endif
@@ -365,6 +570,20 @@ public:
 				return;
 			}
 #  endif
+#  if U_MEM_HAS_AVX
+			if (u_mem_detail::has_avx())
+			{
+				u_mem_detail::fill_bytes_avx(static_cast<uint8_t*>(dst), val, n);
+				return;
+			}
+#  endif
+#  if U_MEM_HAS_SSE42
+			if (u_mem_detail::has_sse42())
+			{
+				u_mem_detail::fill_bytes_sse42(static_cast<uint8_t*>(dst), val, n);
+				return;
+			}
+#  endif
 		}
 		memset(dst, static_cast<int>(val), n);
 #endif
@@ -402,6 +621,18 @@ public:
 				return u_mem_detail::equal_bytes_avx2(static_cast<const uint8_t*>(a), static_cast<const uint8_t*>(b), n);
 			}
 #  endif
+#  if U_MEM_HAS_AVX
+			if (u_mem_detail::has_avx())
+			{
+				return u_mem_detail::equal_bytes_avx(static_cast<const uint8_t*>(a), static_cast<const uint8_t*>(b), n);
+			}
+#  endif
+#  if U_MEM_HAS_SSE42
+			if (u_mem_detail::has_sse42())
+			{
+				return u_mem_detail::equal_bytes_sse42(static_cast<const uint8_t*>(a), static_cast<const uint8_t*>(b), n);
+			}
+#  endif
 		}
 		return memcmp(a, b, n) == 0;
 #endif
@@ -413,6 +644,16 @@ public:
 #undef U_MEM_HAS_AVX512
 #undef U_MEM_AVX512_ATTR
 #undef U_MEM_HAS_AVX2
-#undef U_MEM_AVX2_ATTR
+#ifdef U_MEM_AVX2_ATTR
+#  undef U_MEM_AVX2_ATTR
+#endif
+#undef U_MEM_HAS_AVX
+#ifdef U_MEM_AVX_ATTR
+#  undef U_MEM_AVX_ATTR
+#endif
+#undef U_MEM_HAS_SSE42
+#ifdef U_MEM_SSE42_ATTR
+#  undef U_MEM_SSE42_ATTR
+#endif
 
 #endif // UDECIMAL_INCLUDE_UMEMORY_H_

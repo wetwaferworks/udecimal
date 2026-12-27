@@ -26,6 +26,8 @@
 #include "UMemory.h"
 #include "UTraits.h"
 #include "UVector.h"
+#include "UDecimal.h"
+#include "UDecimalConv.h"
 
 #include <cmath>
 #include <cstdio>
@@ -248,12 +250,70 @@ void test_uvector() {
 
 } // namespace
 
+void test_sse42_avx_runtime_parity() {
+	const size_t N = 257;
+	UVector<UDecimal<2, 2>> a(N), b(N), refAdd(N), refSub(N), refMul(N), refDiv(N);
+	UVector<UDecimal<2, 2>> gotAdd(N), gotSub(N), gotMul(N), gotDiv(N);
+	UVector<int32_t> refTicks(N), gotTicks(N);
+	UVector<uint32_t> fp32In(N);
+	UVector<UDecimal<2, 2>> refFp32(N), gotFp32(N);
+
+	for (size_t i = 0; i < N; ++i) {
+		const int32_t ta = static_cast<int32_t>((static_cast<int64_t>(i) * 777777 - 50000000) % 99999999);
+		const int32_t tb = (i % 19 == 0) ? 0 : static_cast<int32_t>((static_cast<int64_t>(i) * 333333 - 25000000) % 99999999);
+		a[i] = udec_conv::detail::tick_to_udec2(ta);
+		b[i] = udec_conv::detail::tick_to_udec2(tb);
+		const float fv = static_cast<float>(ta) / 10000.0f;
+		fp32In[i] = UMath::floatToBits(fv);
+	}
+	// Edge cases: max, min, div by zero, midpoint ties, NaN, +/-Inf, -0.0
+	a[0] = UDecimal<2, 2>("9999.9999"); b[0] = UDecimal<2, 2>("9999.9999");
+	a[1] = UDecimal<2, 2>("-9999.9999"); b[1] = UDecimal<2, 2>("9999.9999");
+	a[2] = UDecimal<2, 2>("1.0005"); b[2] = UDecimal<2, 2>("2.0000");
+	a[3] = UDecimal<2, 2>("0.0000"); b[3] = UDecimal<2, 2>("0.0000");
+	fp32In[0] = 0x7FC00000u; // qNaN
+	fp32In[1] = 0x7F800000u; // +Inf
+	fp32In[2] = 0xFF800000u; // -Inf
+	fp32In[3] = 0x80000000u; // -0.0
+
+	const UDecBackend prev = udec_get_backend();
+	udec_set_backend(UDecBackend::Scalar);
+	udec2_to_ticks_batch(a.data(), refTicks.data(), N);
+	udec2_add_batch(a.data(), b.data(), refAdd.data(), N);
+	udec2_sub_batch(a.data(), b.data(), refSub.data(), N);
+	udec2_mul_batch(a.data(), b.data(), refMul.data(), N);
+	udec2_div_batch(a.data(), b.data(), refDiv.data(), N);
+	udec_conv::fp32_bits_to_udec2_batch(fp32In.data(), refFp32.data(), N);
+
+	const UDecBackend candidates[4] = {
+		UDecBackend::Sse42, UDecBackend::Avx, UDecBackend::Avx2, UDecBackend::Avx512
+	};
+	for (UDecBackend bk : candidates) {
+		udec_set_backend(bk);
+		udec2_to_ticks_batch(a.data(), gotTicks.data(), N);
+		udec2_add_batch(a.data(), b.data(), gotAdd.data(), N);
+		udec2_sub_batch(a.data(), b.data(), gotSub.data(), N);
+		udec2_mul_batch(a.data(), b.data(), gotMul.data(), N);
+		udec2_div_batch(a.data(), b.data(), gotDiv.data(), N);
+		udec_conv::fp32_bits_to_udec2_batch(fp32In.data(), gotFp32.data(), N);
+
+		check(UMemory::equalBytes(refTicks.data(), gotTicks.data(), N * sizeof(int32_t)), "to_ticks parity");
+		check(UMemory::equalBytes(refAdd.data(), gotAdd.data(), N * sizeof(UDecimal<2, 2>)), "add_batch parity");
+		check(UMemory::equalBytes(refSub.data(), gotSub.data(), N * sizeof(UDecimal<2, 2>)), "sub_batch parity");
+		check(UMemory::equalBytes(refMul.data(), gotMul.data(), N * sizeof(UDecimal<2, 2>)), "mul_batch parity");
+		check(UMemory::equalBytes(refDiv.data(), gotDiv.data(), N * sizeof(UDecimal<2, 2>)), "div_batch parity");
+		check(UMemory::equalBytes(refFp32.data(), gotFp32.data(), N * sizeof(UDecimal<2, 2>)), "fp32_to_udec2 parity");
+	}
+	udec_set_backend(prev);
+}
+
 int main() {
 	test_utraits();
 	test_umemory();
 	test_umath();
 	test_ualgorithm();
 	test_uvector();
+	test_sse42_avx_runtime_parity();
 	std::printf("udecimal_test_uheaders: %s (checks=%d fails=%d)\n",
 	            (g_fails == 0) ? "PASS" : "FAIL", g_checks, g_fails);
 	return (g_fails == 0) ? 0 : 1;

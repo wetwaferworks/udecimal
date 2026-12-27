@@ -33,16 +33,16 @@
 
 #include <cstdio>
 
-#if defined(UDEC_HD) || defined(UDEC_HAS_AVX512_IMPL) || defined(UDEC_HAS_AVX2_IMPL) || defined(UDEC_HAS_NEON_IMPL)
+#if defined(UDEC_HD) || defined(UDEC_HAS_AVX512_IMPL) || defined(UDEC_HAS_AVX2_IMPL) || defined(UDEC_HAS_AVX_IMPL) || defined(UDEC_HAS_SSE42_IMPL) || defined(UDEC_HAS_NEON_IMPL)
 #  error "Internal UDecimal.h macro leaked into consumer TU!"
 #endif
-#if defined(UDEC_CONV_AVX512_TARGET) || defined(UDEC_CONV_AVX2_TARGET) || defined(UDEC_CONV_HD)
+#if defined(UDEC_CONV_AVX512_TARGET) || defined(UDEC_CONV_AVX2_TARGET) || defined(UDEC_CONV_AVX_TARGET) || defined(UDEC_CONV_SSE42_TARGET) || defined(UDEC_CONV_HD)
 #  error "Internal UDecimalConv.h macro leaked into consumer TU!"
 #endif
 #if defined(UDEC_CC_HD) || defined(UDEC_CUDA_HD)
 #  error "Internal CUDA header macro leaked into consumer TU!"
 #endif
-#if defined(U_TRAITS_HD) || defined(U_MEM_HD) || defined(U_MATH_HD) || defined(U_ALG_HD) || defined(U_VEC_HD)
+#if defined(U_TRAITS_HD) || defined(U_MEM_HD) || defined(U_MATH_HD) || defined(U_ALG_HD) || defined(U_VEC_HD) || defined(U_MEM_HAS_AVX) || defined(U_MEM_HAS_SSE42) || defined(U_MATH_HAS_AVX) || defined(U_MATH_HAS_SSE42) || defined(U_ALG_HAS_AVX) || defined(U_ALG_HAS_SSE42) || defined(UMAT_HAS_AVX) || defined(UMAT_HAS_SSE42)
 #  error "Internal U-header macro leaked into consumer TU!"
 #endif
 

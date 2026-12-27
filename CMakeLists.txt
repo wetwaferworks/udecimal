@@ -2,12 +2,14 @@ cmake_minimum_required(VERSION 3.20)
 
 project(UDecimal
     VERSION 1.1.0
-    DESCRIPTION "Compact base-100 rolling fixed-point C/C++ decimal library with exact rational, AVX-512, AVX2, NEON, and CUDA backends"
+    DESCRIPTION "Compact base-100 rolling fixed-point C/C++ decimal library with exact rational, AVX-512, AVX2, AVX, SSE4.2, NEON, and CUDA backends"
     LANGUAGES CXX
 )
 
 option(UDEC_AVX512 "Enable AVX-512 inline-asm / intrinsics backend for UDecimal<2, 2>" ON)
 option(UDEC_AVX2   "Enable AVX2 8-wide runtime-gated backend for UDecimal<2, 2>" ON)
+option(UDEC_AVX    "Enable AVX (1.0) 256-bit FP / 128-bit VEX runtime-gated backend for UDecimal<2, 2>" ON)
+option(UDEC_SSE42  "Enable SSE4.1/SSE4.2 4-wide runtime-gated backend for UDecimal<2, 2>" ON)
 option(UDEC_CUDA   "Enable CUDA kernels and GPU parity harness" ON)
 option(UDEC_BUILD_TESTS "Build pure C/C++ test batteries and demos" ON)
 set(UDEC_SANITIZERS "OFF" CACHE STRING "Optional sanitizer instrumentation for test targets: OFF, ASAN_UBSAN, or TSAN")
@@ -48,6 +50,14 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_SIZEOF_VOID
     if(UDEC_AVX2)
         target_compile_definitions(udecimal INTERFACE UDEC_ENABLE_AVX2=1)
         message(STATUS "UDecimal: AVX2 ENABLED (runtime CPUID+XGETBV gated, no global /arch:AVX2)")
+    endif()
+    if(UDEC_AVX)
+        target_compile_definitions(udecimal INTERFACE UDEC_ENABLE_AVX=1)
+        message(STATUS "UDecimal: AVX (1.0) ENABLED (runtime CPUID+XGETBV gated, no global /arch:AVX)")
+    endif()
+    if(UDEC_SSE42)
+        target_compile_definitions(udecimal INTERFACE UDEC_ENABLE_SSE42=1)
+        message(STATUS "UDecimal: SSE4.1/SSE4.2 ENABLED (runtime CPUID gated, no global -msse4.2)")
     endif()
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|ARM64|arm64)$")
     message(STATUS "UDecimal: ARM64 NEON ENABLED (4-wide <arm_neon.h>)")

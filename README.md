@@ -8,7 +8,7 @@
 
 Compact base-100 rolling fixed-point decimal library in C++17 (`UDecimal<L, R = L>`) with an exact rational companion (`UDecimalExact`), power-of-two 64-byte-aligned 4-byte tick matrix storage (`UMatrixTick32`), strict decimal parsing, residual-conserving updates, 100% pure C/C++ (+ CUDA C++, zero Python), and default-enabled runtime-gated **AVX-512**, **AVX2**, **ARM64 NEON**, and **CUDA** acceleration backends.
 
-CMake builds enable **AVX-512** (`UDEC_AVX512=ON`), **AVX2** (`UDEC_AVX2=ON`), and **CUDA** (`UDEC_CUDA=ON`) by default, with automatic runtime CPUID+XGETBV fallback to portable scalar C++ on CPUs without those extensions and graceful CPU fallback when no CUDA toolkit is installed. Pass `-DUDEC_AVX512=OFF -DUDEC_AVX2=OFF -DUDEC_CUDA=OFF` for a pure scalar build. Standalone single-header builds without CMake default to portable scalar unless `UDEC_ENABLE_AVX512` / `UDEC_ENABLE_AVX2` / `UDEC_ENABLE_CUDA` are defined.
+CMake builds enable **AVX-512** (`UDEC_AVX512=ON`), **AVX2** (`UDEC_AVX2=ON`), **AVX (1.0)** (`UDEC_AVX=ON`), **SSE4.1/SSE4.2** (`UDEC_SSE42=ON`), and **CUDA** (`UDEC_CUDA=ON`) by default, with automatic runtime CPUID+XGETBV selection (`Avx512` > `Avx2` > `Avx` > `Sse42` > `Neon` > `Scalar`) and explicit runtime override via `udec_set_backend(...)`. Pass `-DUDEC_AVX512=OFF -DUDEC_AVX2=OFF -DUDEC_AVX=OFF -DUDEC_SSE42=OFF -DUDEC_CUDA=OFF` for a pure scalar build. Standalone single-header builds without CMake default to portable scalar unless `UDEC_ENABLE_AVX512` / `UDEC_ENABLE_AVX2` / `UDEC_ENABLE_AVX` / `UDEC_ENABLE_SSE42` / `UDEC_ENABLE_CUDA` are defined.
 
 ## Layout
 
@@ -35,7 +35,7 @@ CMake builds enable **AVX-512** (`UDEC_AVX512=ON`), **AVX2** (`UDEC_AVX2=ON`), a
 - `tools/run_parity.ps1` - Cross-compiler parity runner (MinGW `g++`, MSVC `cl.exe`, Clang, WSL `g++`, CUDA `nvcc`).
 - `docs/assets/udecimal-header.png` / `docs/assets/udecimal-badge.png` - Repository header banner (Option B, 3D Silicon Photonic) and square badge.
 - `.github/workflows/ci.yml` - GitHub Actions CI matrix (Linux GCC/Clang/ASan+UBSan/TSan + Windows MSVC/MinGW).
-- `CMakeLists.txt` / `CMakePresets.json` - Multi-compiler CMake support with `UDEC_AVX512`, `UDEC_AVX2`, `UDEC_CUDA`, `UDEC_BUILD_TESTS`, and `cmake --install` package export.
+- `CMakeLists.txt` / `CMakePresets.json` - Multi-compiler CMake support with `UDEC_AVX512`, `UDEC_AVX2`, `UDEC_AVX`, `UDEC_SSE42`, `UDEC_CUDA`, `UDEC_BUILD_TESTS`, and `cmake --install` package export.
 
 ## House Rules
 
@@ -111,6 +111,8 @@ Note: `UDecimal.h` intentionally differs from the legacy pre-review test transcr
 | Windows i5-12450H, MSVC 19.52 | `/W4 /std:c++17 /O2` (no global `/arch:AVX512`) | 0 | Battery, regression, ODR, `test_tick32` PASS |
 | Windows WSL Ubuntu, GCC 13.3.0 | `-O2 -Wall -Wextra -Wpedantic` (1 MB stack `--test-large-n`) | 0 | Battery, regression, eval PASS |
 | Windows RTX 3050 Ti (`sm_86`), NVCC 13.5 | Parity (`1,346,436` checks), 2-TU `.cu` ODR, `K=20,002` wide cancellation, `launch_tick32_matmul_wide` | 0 | 0 fails (bit-exact match) |
+
+- **Ubuntu 26.04 x86-64 (Intel Core i3-2100 Sandy Bridge, SSE4.2 + AVX 1.0, no AVX2/AVX-512, GCC 15.2.0)**: Auto-detected `Avx` backend cleanly with 11/11 CTest PASS and all 6 canonical SHA-256 digests bit-exact. Measured speedups on i3-2100 vs Scalar: `UDec2->FP64` 17.8 → 127.8 M/s (AVX1, 7.2x) / 148.2 M/s (SSE4.2, 8.3x), `UDec2->FP32` 28.1 → 126.1 M/s (AVX1, 4.5x) / 143.9 M/s (SSE4.2, 5.1x), `UMatrixTick32` 600×1000×64 matmul 37.5 ms (Scalar) → 12.9 ms (SSE4.2, 2.90x) / 12.7 ms (AVX1, 2.95x).
 
 ## Architecture & Tradeoffs (Canonical Base-100 + Power-of-Two Aligned Compute)
 

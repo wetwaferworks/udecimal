@@ -11,7 +11,9 @@
         "CMAKE_CXX_COMPILER": "g++",
         "UDEC_AVX512": "OFF",
         "UDEC_AVX2": "OFF",
-        "UDEC_CUDA": "OFF"
+        "UDEC_CUDA": "OFF",
+        "UDEC_AVX": "OFF",
+        "UDEC_SSE42": "OFF"
       }
     },
     {
@@ -36,7 +38,9 @@
         "CMAKE_CXX_COMPILER": "clang++",
         "UDEC_AVX512": "OFF",
         "UDEC_AVX2": "OFF",
-        "UDEC_CUDA": "OFF"
+        "UDEC_CUDA": "OFF",
+        "UDEC_AVX": "OFF",
+        "UDEC_SSE42": "OFF"
       }
     },
     {
@@ -66,7 +70,9 @@
         "CMAKE_CXX_COMPILER": "cl",
         "UDEC_AVX512": "OFF",
         "UDEC_AVX2": "OFF",
-        "UDEC_CUDA": "OFF"
+        "UDEC_CUDA": "OFF",
+        "UDEC_AVX": "OFF",
+        "UDEC_SSE42": "OFF"
       }
     },
     {
@@ -102,6 +108,36 @@
         "UDEC_AVX512": "ON",
         "UDEC_CUDA": "ON"
       }
+    },
+    {
+      "name": "gcc-avx",
+      "displayName": "GCC Release (AVX 1.0 + SSE4.2, No AVX2/AVX-512)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/gcc-avx",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "g++",
+        "UDEC_AVX512": "OFF",
+        "UDEC_AVX2": "OFF",
+        "UDEC_AVX": "ON",
+        "UDEC_SSE42": "ON",
+        "UDEC_CUDA": "OFF"
+      }
+    },
+    {
+      "name": "gcc-sse42",
+      "displayName": "GCC Release (SSE4.1/SSE4.2 Only, No AVX)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/gcc-sse42",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "g++",
+        "UDEC_AVX512": "OFF",
+        "UDEC_AVX2": "OFF",
+        "UDEC_AVX": "OFF",
+        "UDEC_SSE42": "ON",
+        "UDEC_CUDA": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -132,6 +168,14 @@
     {
       "name": "msvc-cuda",
       "configurePreset": "msvc-cuda"
+    },
+    {
+      "name": "gcc-avx",
+      "configurePreset": "gcc-avx"
+    },
+    {
+      "name": "gcc-sse42",
+      "configurePreset": "gcc-sse42"
     }
   ],
   "testPresets": [
@@ -180,6 +224,20 @@
     {
       "name": "msvc-cuda",
       "configurePreset": "msvc-cuda",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "gcc-avx",
+      "configurePreset": "gcc-avx",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "gcc-sse42",
+      "configurePreset": "gcc-sse42",
       "output": {
         "outputOnFailure": true
       }

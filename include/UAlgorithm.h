@@ -57,6 +57,20 @@
 #  define U_ALG_HAS_AVX2 0
 #endif
 
+#if U_ALG_X86_64 && (defined(UDEC_ENABLE_AVX) || defined(__AVX__)) && (defined(__GNUC__) || defined(__clang__))
+#  define U_ALG_HAS_AVX 1
+#  define U_ALG_AVX_ATTR __attribute__((target("avx")))
+#else
+#  define U_ALG_HAS_AVX 0
+#endif
+
+#if U_ALG_X86_64 && (defined(UDEC_ENABLE_SSE42) || defined(__SSE4_2__) || defined(__SSE4_1__)) && (defined(__GNUC__) || defined(__clang__))
+#  define U_ALG_HAS_SSE42 1
+#  define U_ALG_SSE42_ATTR __attribute__((target("sse4.2")))
+#else
+#  define U_ALG_HAS_SSE42 0
+#endif
+
 namespace u_alg_detail
 {
 #if U_ALG_HAS_AVX512
@@ -243,6 +257,254 @@ inline int32_t max_i32_avx2(const int32_t* data, size_t n) noexcept
 }
 #endif // U_ALG_HAS_AVX2
 
+#if U_ALG_HAS_AVX
+U_ALG_AVX_ATTR
+inline void fill_i32_avx(int32_t* dst, size_t n, int32_t val) noexcept
+{
+	size_t blocks = n >> 2;
+	int32_t* d = dst;
+	if (blocks > 0u)
+	{
+		alignas(16) const int32_t v[4] = { val, val, val, val };
+		__asm__ volatile(
+			"vmovdqa (%[v]), %%xmm0\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vmovdqu %%xmm0, (%[d])\n\t"
+			"add $16, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			: [d] "+r"(d), [cnt] "+r"(blocks)
+			: [v] "r"(v)
+			: "xmm0", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem) *d++ = val;
+}
+
+U_ALG_AVX_ATTR
+inline int64_t sum_i32_avx(const int32_t* data, size_t n) noexcept
+{
+	int64_t total = 0;
+	size_t blocks = n >> 2;
+	const int32_t* p = data;
+	if (blocks > 0u)
+	{
+		alignas(16) int64_t lanes[2] = { 0, 0 };
+		__asm__ volatile(
+			"vpxor %%xmm0, %%xmm0, %%xmm0\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vpmovsxdq (%[p]),  %%xmm1\n\t"
+			"vpmovsxdq 8(%[p]), %%xmm2\n\t"
+			"vpaddq    %%xmm1, %%xmm0, %%xmm0\n\t"
+			"vpaddq    %%xmm2, %%xmm0, %%xmm0\n\t"
+			"add $16, %[p]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"vmovdqa %%xmm0, (%[out])\n\t"
+			: [p] "+r"(p), [cnt] "+r"(blocks)
+			: [out] "r"(lanes)
+			: "xmm0", "xmm1", "xmm2", "cc", "memory"
+		);
+		total = lanes[0] + lanes[1];
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem) total += static_cast<int64_t>(*p++);
+	return total;
+}
+
+U_ALG_AVX_ATTR
+inline int32_t min_i32_avx(const int32_t* data, size_t n) noexcept
+{
+	int32_t best = data[0];
+	size_t blocks = n >> 2;
+	const int32_t* p = data;
+	if (blocks > 0u)
+	{
+		alignas(16) int32_t lanes[4];
+		__asm__ volatile(
+			"vmovdqu (%[p]), %%xmm0\n\t"
+			"add $16, %[p]\n\t"
+			"dec %[cnt]\n\t"
+			"jz 2f\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vpminsd (%[p]), %%xmm0, %%xmm0\n\t"
+			"add $16, %[p]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"2:\n\t"
+			"vmovdqa %%xmm0, (%[out])\n\t"
+			: [p] "+r"(p), [cnt] "+r"(blocks)
+			: [out] "r"(lanes)
+			: "xmm0", "cc", "memory"
+		);
+		best = lanes[0];
+		for (int k = 1; k < 4; ++k) if (lanes[k] < best) best = lanes[k];
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem, ++p) if (*p < best) best = *p;
+	return best;
+}
+
+U_ALG_AVX_ATTR
+inline int32_t max_i32_avx(const int32_t* data, size_t n) noexcept
+{
+	int32_t best = data[0];
+	size_t blocks = n >> 2;
+	const int32_t* p = data;
+	if (blocks > 0u)
+	{
+		alignas(16) int32_t lanes[4];
+		__asm__ volatile(
+			"vmovdqu (%[p]), %%xmm0\n\t"
+			"add $16, %[p]\n\t"
+			"dec %[cnt]\n\t"
+			"jz 2f\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vpmaxsd (%[p]), %%xmm0, %%xmm0\n\t"
+			"add $16, %[p]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"2:\n\t"
+			"vmovdqa %%xmm0, (%[out])\n\t"
+			: [p] "+r"(p), [cnt] "+r"(blocks)
+			: [out] "r"(lanes)
+			: "xmm0", "cc", "memory"
+		);
+		best = lanes[0];
+		for (int k = 1; k < 4; ++k) if (lanes[k] > best) best = lanes[k];
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem, ++p) if (*p > best) best = *p;
+	return best;
+}
+#endif // U_ALG_HAS_AVX
+
+#if U_ALG_HAS_SSE42
+U_ALG_SSE42_ATTR
+inline void fill_i32_sse42(int32_t* dst, size_t n, int32_t val) noexcept
+{
+	size_t blocks = n >> 2;
+	int32_t* d = dst;
+	if (blocks > 0u)
+	{
+		alignas(16) const int32_t v[4] = { val, val, val, val };
+		__asm__ volatile(
+			"movdqa (%[v]), %%xmm0\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"movdqu %%xmm0, (%[d])\n\t"
+			"add $16, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			: [d] "+r"(d), [cnt] "+r"(blocks)
+			: [v] "r"(v)
+			: "xmm0", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem) *d++ = val;
+}
+
+U_ALG_SSE42_ATTR
+inline int64_t sum_i32_sse42(const int32_t* data, size_t n) noexcept
+{
+	int64_t total = 0;
+	size_t blocks = n >> 2;
+	const int32_t* p = data;
+	if (blocks > 0u)
+	{
+		alignas(16) int64_t lanes[2] = { 0, 0 };
+		__asm__ volatile(
+			"pxor %%xmm0, %%xmm0\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"pmovsxdq (%[p]),  %%xmm1\n\t"
+			"pmovsxdq 8(%[p]), %%xmm2\n\t"
+			"paddq    %%xmm1, %%xmm0\n\t"
+			"paddq    %%xmm2, %%xmm0\n\t"
+			"add $16, %[p]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"movdqa %%xmm0, (%[out])\n\t"
+			: [p] "+r"(p), [cnt] "+r"(blocks)
+			: [out] "r"(lanes)
+			: "xmm0", "xmm1", "xmm2", "cc", "memory"
+		);
+		total = lanes[0] + lanes[1];
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem) total += static_cast<int64_t>(*p++);
+	return total;
+}
+
+U_ALG_SSE42_ATTR
+inline int32_t min_i32_sse42(const int32_t* data, size_t n) noexcept
+{
+	int32_t best = data[0];
+	size_t blocks = n >> 2;
+	const int32_t* p = data;
+	if (blocks > 0u)
+	{
+		alignas(16) int32_t lanes[4];
+		__asm__ volatile(
+			"movdqu (%[p]), %%xmm0\n\t"
+			"add $16, %[p]\n\t"
+			"dec %[cnt]\n\t"
+			"jz 2f\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"movdqu (%[p]), %%xmm1\n\t"
+			"pminsd %%xmm1, %%xmm0\n\t"
+			"add $16, %[p]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"2:\n\t"
+			"movdqa %%xmm0, (%[out])\n\t"
+			: [p] "+r"(p), [cnt] "+r"(blocks)
+			: [out] "r"(lanes)
+			: "xmm0", "xmm1", "cc", "memory"
+		);
+		best = lanes[0];
+		for (int k = 1; k < 4; ++k) if (lanes[k] < best) best = lanes[k];
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem, ++p) if (*p < best) best = *p;
+	return best;
+}
+
+U_ALG_SSE42_ATTR
+inline int32_t max_i32_sse42(const int32_t* data, size_t n) noexcept
+{
+	int32_t best = data[0];
+	size_t blocks = n >> 2;
+	const int32_t* p = data;
+	if (blocks > 0u)
+	{
+		alignas(16) int32_t lanes[4];
+		__asm__ volatile(
+			"movdqu (%[p]), %%xmm0\n\t"
+			"add $16, %[p]\n\t"
+			"dec %[cnt]\n\t"
+			"jz 2f\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"movdqu (%[p]), %%xmm1\n\t"
+			"pmaxsd %%xmm1, %%xmm0\n\t"
+			"add $16, %[p]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"2:\n\t"
+			"movdqa %%xmm0, (%[out])\n\t"
+			: [p] "+r"(p), [cnt] "+r"(blocks)
+			: [out] "r"(lanes)
+			: "xmm0", "xmm1", "cc", "memory"
+		);
+		best = lanes[0];
+		for (int k = 1; k < 4; ++k) if (lanes[k] > best) best = lanes[k];
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem, ++p) if (*p > best) best = *p;
+	return best;
+}
+#endif // U_ALG_HAS_SSE42
+
 template <typename T, typename Compare>
 U_ALG_HD inline void insertion_sort(T* first, T* last, Compare comp)
 {
@@ -392,6 +654,20 @@ public:
 			if (n >= 8u && u_mem_detail::has_avx2())
 			{
 				u_alg_detail::fill_i32_avx2(dst, n, val);
+				return;
+			}
+#  endif
+#  if U_ALG_HAS_AVX
+			if (n >= 4u && u_mem_detail::has_avx())
+			{
+				u_alg_detail::fill_i32_avx(dst, n, val);
+				return;
+			}
+#  endif
+#  if U_ALG_HAS_SSE42
+			if (n >= 4u && u_mem_detail::has_sse42())
+			{
+				u_alg_detail::fill_i32_sse42(dst, n, val);
 				return;
 			}
 #  endif
@@ -554,6 +830,12 @@ public:
 #  if U_ALG_HAS_AVX2
 		if (n >= 8u && u_mem_detail::has_avx2()) return u_alg_detail::sum_i32_avx2(data, n);
 #  endif
+#  if U_ALG_HAS_AVX
+		if (n >= 4u && u_mem_detail::has_avx()) return u_alg_detail::sum_i32_avx(data, n);
+#  endif
+#  if U_ALG_HAS_SSE42
+		if (n >= 4u && u_mem_detail::has_sse42()) return u_alg_detail::sum_i32_sse42(data, n);
+#  endif
 #endif
 		int64_t total = 0;
 		for (size_t i = 0; i < n; ++i) total += static_cast<int64_t>(data[i]);
@@ -569,6 +851,12 @@ public:
 #  endif
 #  if U_ALG_HAS_AVX2
 		if (n >= 8u && u_mem_detail::has_avx2()) return u_alg_detail::min_i32_avx2(data, n);
+#  endif
+#  if U_ALG_HAS_AVX
+		if (n >= 4u && u_mem_detail::has_avx()) return u_alg_detail::min_i32_avx(data, n);
+#  endif
+#  if U_ALG_HAS_SSE42
+		if (n >= 4u && u_mem_detail::has_sse42()) return u_alg_detail::min_i32_sse42(data, n);
 #  endif
 #endif
 		int32_t best = data[0];
@@ -586,6 +874,12 @@ public:
 #  if U_ALG_HAS_AVX2
 		if (n >= 8u && u_mem_detail::has_avx2()) return u_alg_detail::max_i32_avx2(data, n);
 #  endif
+#  if U_ALG_HAS_AVX
+		if (n >= 4u && u_mem_detail::has_avx()) return u_alg_detail::max_i32_avx(data, n);
+#  endif
+#  if U_ALG_HAS_SSE42
+		if (n >= 4u && u_mem_detail::has_sse42()) return u_alg_detail::max_i32_sse42(data, n);
+#  endif
 #endif
 		int32_t best = data[0];
 		for (size_t i = 1; i < n; ++i) if (data[i] > best) best = data[i];
@@ -598,6 +892,16 @@ public:
 #undef U_ALG_HAS_AVX512
 #undef U_ALG_AVX512_ATTR
 #undef U_ALG_HAS_AVX2
-#undef U_ALG_AVX2_ATTR
+#ifdef U_ALG_AVX2_ATTR
+#  undef U_ALG_AVX2_ATTR
+#endif
+#undef U_ALG_HAS_AVX
+#ifdef U_ALG_AVX_ATTR
+#  undef U_ALG_AVX_ATTR
+#endif
+#undef U_ALG_HAS_SSE42
+#ifdef U_ALG_SSE42_ATTR
+#  undef U_ALG_SSE42_ATTR
+#endif
 
 #endif // UDECIMAL_INCLUDE_UALGORITHM_H_

@@ -2592,7 +2592,9 @@ enum class UDecBackend : int
 	Scalar = 1,
 	Avx512 = 2,
 	Avx2 = 3,
-	Neon = 4
+	Neon = 4,
+	Avx = 5,
+	Sse42 = 6
 };
 
 struct UDecCpuInfo
@@ -2602,6 +2604,9 @@ struct UDecCpuInfo
 	bool osxsave;
 	bool xcr0_ymm;
 	bool xcr0_zmm;
+	bool sse41;
+	bool sse42;
+	bool avx;
 	bool avx2;
 	bool avx512f;
 	bool avx512bw;
@@ -2609,6 +2614,8 @@ struct UDecCpuInfo
 	bool avx512dq;
 	bool usable;       // AVX-512F/BW/VL/DQ + OS ZMM state
 	bool usable_avx2;  // AVX2 + OS YMM state
+	bool usable_avx;   // AVX (1.0) + OS YMM state
+	bool usable_sse42; // SSE4.1 + SSE4.2
 	bool usable_neon;  // ARM64 NEON (compile-time guaranteed on AArch64)
 	uint64_t xcr0;
 };
@@ -2637,7 +2644,11 @@ inline UDecCpuInfo query_cpu_info() noexcept
 	if (max_leaf >= 1u)
 	{
 		__cpuidex(regs, 1, 0);
-		info.osxsave = ((static_cast<uint32_t>(regs[2]) & (1u << 27)) != 0u);
+		const uint32_t ecx1 = static_cast<uint32_t>(regs[2]);
+		info.sse41   = ((ecx1 & (1u << 19)) != 0u);
+		info.sse42   = ((ecx1 & (1u << 20)) != 0u);
+		info.osxsave = ((ecx1 & (1u << 27)) != 0u);
+		info.avx     = ((ecx1 & (1u << 28)) != 0u);
 	}
 	if (info.osxsave)
 	{
@@ -2671,7 +2682,10 @@ inline UDecCpuInfo query_cpu_info() noexcept
 			: "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
 			: "a"(1u), "c"(0u)
 		);
+		info.sse41   = ((ecx & (1u << 19)) != 0u);
+		info.sse42   = ((ecx & (1u << 20)) != 0u);
 		info.osxsave = ((ecx & (1u << 27)) != 0u);
+		info.avx     = ((ecx & (1u << 28)) != 0u);
 	}
 	if (info.osxsave)
 	{
@@ -2702,6 +2716,8 @@ inline UDecCpuInfo query_cpu_info() noexcept
 	info.usable = info.max_leaf_ok && info.osxsave && info.xcr0_zmm &&
 		info.avx512f && info.avx512bw && info.avx512vl && info.avx512dq;
 	info.usable_avx2 = info.max_leaf_ok && info.osxsave && info.xcr0_ymm && info.avx2;
+	info.usable_avx = info.osxsave && info.xcr0_ymm && info.avx;
+	info.usable_sse42 = info.sse41 && info.sse42;
 #elif defined(__aarch64__) || defined(_M_ARM64)
 	info.usable_neon = true;
 #endif
@@ -3761,6 +3777,450 @@ inline void udec2_div_8_avx2_hw(const int32_t a[8], const int32_t b[8], int32_t 
 #  define UDEC_HAS_AVX2_IMPL 0
 #endif
 
+// ---------- Runtime-Gated AVX (1.0) (256-bit FP / 128-bit VEX) Batch Kernels ----------
+#if (defined(UDEC_ENABLE_AVX) || defined(__AVX__)) && (defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)) && !defined(__CUDA_ARCH__)
+#  define UDEC_HAS_AVX_IMPL 1
+#  if defined(_MSC_VER)
+#    define UDEC_AVX_ATTR __declspec(noinline)
+#  elif defined(__GNUC__) || defined(__clang__)
+#    define UDEC_AVX_ATTR __attribute__((target("avx"), noinline))
+#  else
+#    define UDEC_AVX_ATTR
+#  endif
+
+UDEC_AVX_ATTR
+inline void udec2_to_ticks_4_avx_hw(
+	const uint8_t l0[4], const uint8_t l1[4],
+	const uint8_t r0[4], const uint8_t r1[4],
+	const uint8_t sg[4], int32_t out[4]) noexcept
+{
+#  if defined(__GNUC__) || defined(__clang__)
+	alignas(16) static constexpr int32_t c100[4] = { 100, 100, 100, 100 };
+	__asm__ volatile(
+		"vpmovzxbd (%[l0]), %%xmm0\n\t"
+		"vpmovzxbd (%[l1]), %%xmm1\n\t"
+		"vpmovzxbd (%[r0]), %%xmm2\n\t"
+		"vpmovzxbd (%[r1]), %%xmm3\n\t"
+		"vmovdqa   (%[c100]), %%xmm4\n\t"
+		"vpmulld   %%xmm4, %%xmm0, %%xmm0\n\t"
+		"vpaddd    %%xmm1, %%xmm0, %%xmm0\n\t"
+		"vpmulld   %%xmm4, %%xmm0, %%xmm0\n\t"
+		"vpaddd    %%xmm2, %%xmm0, %%xmm0\n\t"
+		"vpmulld   %%xmm4, %%xmm0, %%xmm0\n\t"
+		"vpaddd    %%xmm3, %%xmm0, %%xmm0\n\t"
+		"vpmovzxbd (%[sg]), %%xmm5\n\t"
+		"vpxor     %%xmm6, %%xmm6, %%xmm6\n\t"
+		"vpcmpgtd  %%xmm6, %%xmm5, %%xmm5\n\t"
+		"vpsubd    %%xmm0, %%xmm6, %%xmm7\n\t"
+		"vpblendvb %%xmm5, %%xmm7, %%xmm0, %%xmm0\n\t"
+		"vmovdqu   %%xmm0, (%[out])\n\t"
+		:
+		: [l0] "r"(l0), [l1] "r"(l1), [r0] "r"(r0), [r1] "r"(r1),
+		  [sg] "r"(sg), [c100] "r"(c100), [out] "r"(out)
+		: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "memory"
+	);
+#  else
+	const __m128i vc100 = _mm_set1_epi32(100);
+	__m128i m = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*reinterpret_cast<const int*>(l0)));
+	m = _mm_add_epi32(_mm_mullo_epi32(m, vc100), _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*reinterpret_cast<const int*>(l1))));
+	m = _mm_add_epi32(_mm_mullo_epi32(m, vc100), _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*reinterpret_cast<const int*>(r0))));
+	m = _mm_add_epi32(_mm_mullo_epi32(m, vc100), _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*reinterpret_cast<const int*>(r1))));
+	const __m128i vz = _mm_setzero_si128();
+	const __m128i sgn = _mm_cmpgt_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(*reinterpret_cast<const int*>(sg))), vz);
+	const __m128i neg = _mm_sub_epi32(vz, m);
+	_mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_blendv_epi8(m, neg, sgn));
+#  endif
+}
+
+// Precondition: |a[i]|, |b[i]| <= 99,999,999.
+UDEC_AVX_ATTR
+inline void udec2_add_4_avx_hw(const int32_t a[4], const int32_t b[4], int32_t out[4]) noexcept
+{
+#  if defined(__GNUC__) || defined(__clang__)
+	alignas(16) static constexpr int32_t vmax[4] = { UDEC2_MAX_TICK, UDEC2_MAX_TICK, UDEC2_MAX_TICK, UDEC2_MAX_TICK };
+	alignas(16) static constexpr int32_t vmin[4] = { UDEC2_MIN_TICK, UDEC2_MIN_TICK, UDEC2_MIN_TICK, UDEC2_MIN_TICK };
+	__asm__ volatile(
+		"vmovdqu (%[a]), %%xmm0\n\t"
+		"vpaddd  (%[b]), %%xmm0, %%xmm0\n\t"
+		"vpminsd (%[hi]), %%xmm0, %%xmm0\n\t"
+		"vpmaxsd (%[lo]), %%xmm0, %%xmm0\n\t"
+		"vmovdqu %%xmm0, (%[out])\n\t"
+		:
+		: [a] "r"(a), [b] "r"(b), [hi] "r"(vmax), [lo] "r"(vmin), [out] "r"(out)
+		: "xmm0", "memory"
+	);
+#  else
+	const __m128i vmax = _mm_set1_epi32(UDEC2_MAX_TICK);
+	const __m128i vmin = _mm_set1_epi32(UDEC2_MIN_TICK);
+	__m128i s = _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a)),
+	                          _mm_loadu_si128(reinterpret_cast<const __m128i*>(b)));
+	s = _mm_max_epi32(_mm_min_epi32(s, vmax), vmin);
+	_mm_storeu_si128(reinterpret_cast<__m128i*>(out), s);
+#  endif
+}
+
+// Precondition: |a[i]|, |b[i]| <= 99,999,999.
+UDEC_AVX_ATTR
+inline void udec2_sub_4_avx_hw(const int32_t a[4], const int32_t b[4], int32_t out[4]) noexcept
+{
+#  if defined(__GNUC__) || defined(__clang__)
+	alignas(16) static constexpr int32_t vmax[4] = { UDEC2_MAX_TICK, UDEC2_MAX_TICK, UDEC2_MAX_TICK, UDEC2_MAX_TICK };
+	alignas(16) static constexpr int32_t vmin[4] = { UDEC2_MIN_TICK, UDEC2_MIN_TICK, UDEC2_MIN_TICK, UDEC2_MIN_TICK };
+	__asm__ volatile(
+		"vmovdqu (%[a]), %%xmm0\n\t"
+		"vpsubd  (%[b]), %%xmm0, %%xmm0\n\t"
+		"vpminsd (%[hi]), %%xmm0, %%xmm0\n\t"
+		"vpmaxsd (%[lo]), %%xmm0, %%xmm0\n\t"
+		"vmovdqu %%xmm0, (%[out])\n\t"
+		:
+		: [a] "r"(a), [b] "r"(b), [hi] "r"(vmax), [lo] "r"(vmin), [out] "r"(out)
+		: "xmm0", "memory"
+	);
+#  else
+	const __m128i vmax = _mm_set1_epi32(UDEC2_MAX_TICK);
+	const __m128i vmin = _mm_set1_epi32(UDEC2_MIN_TICK);
+	__m128i s = _mm_sub_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a)),
+	                          _mm_loadu_si128(reinterpret_cast<const __m128i*>(b)));
+	s = _mm_max_epi32(_mm_min_epi32(s, vmax), vmin);
+	_mm_storeu_si128(reinterpret_cast<__m128i*>(out), s);
+#  endif
+}
+
+UDEC_AVX_ATTR
+inline void udec2_mul_ticks64_4_avx_hw(const int32_t a[4], const int32_t b[4], int64_t out[4]) noexcept
+{
+#  if defined(__GNUC__) || defined(__clang__)
+	__asm__ volatile(
+		"vpmovsxdq (%[a]),  %%xmm0\n\t"
+		"vpmovsxdq (%[b]),  %%xmm1\n\t"
+		"vpmuldq   %%xmm1, %%xmm0, %%xmm0\n\t"
+		"vmovdqu   %%xmm0, 0(%[out])\n\t"
+		"vpmovsxdq 8(%[a]), %%xmm2\n\t"
+		"vpmovsxdq 8(%[b]), %%xmm3\n\t"
+		"vpmuldq   %%xmm3, %%xmm2, %%xmm2\n\t"
+		"vmovdqu   %%xmm2, 16(%[out])\n\t"
+		:
+		: [a] "r"(a), [b] "r"(b), [out] "r"(out)
+		: "xmm0", "xmm1", "xmm2", "xmm3", "memory"
+	);
+#  else
+	const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a));
+	const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+	_mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_mul_epi32(_mm_cvtepi32_epi64(va), _mm_cvtepi32_epi64(vb)));
+	_mm_storeu_si128(reinterpret_cast<__m128i*>(out + 2),
+	                 _mm_mul_epi32(_mm_cvtepi32_epi64(_mm_srli_si128(va, 8)),
+	                               _mm_cvtepi32_epi64(_mm_srli_si128(vb, 8))));
+#  endif
+}
+
+UDEC_AVX_ATTR
+inline void udec2_mul_4_avx_hw(const int32_t a[4], const int32_t b[4], int32_t out[4]) noexcept
+{
+	alignas(16) int64_t p[4];
+	udec2_mul_ticks64_4_avx_hw(a, b, p);
+	for (int k = 0; k < 4; ++k)
+	{
+		const bool neg = (p[k] < 0);
+		const uint64_t mag = neg ? (0ULL - static_cast<uint64_t>(p[k])) : static_cast<uint64_t>(p[k]);
+		uint64_t q = mag / 10000ULL;
+		const uint64_t r = mag % 10000ULL;
+		if (r > 5000ULL || (r == 5000ULL && ((q & 1ULL) != 0ULL))) ++q;
+		if (q > static_cast<uint64_t>(UDEC2_MAX_TICK)) q = static_cast<uint64_t>(UDEC2_MAX_TICK);
+		const int32_t sq = static_cast<int32_t>(q);
+		out[k] = (neg && sq != 0) ? -sq : sq;
+	}
+}
+
+// 4-wide AVX 1.0 division using 256-bit YMM vcvtdq2pd/vmulpd/vdivpd + exact integer remainder check.
+UDEC_AVX_ATTR
+inline void udec2_div_4_avx_hw(const int32_t a[4], const int32_t b[4], int32_t out[4]) noexcept
+{
+	alignas(16) int32_t aa[4], bb[4];
+	for (int k = 0; k < 4; ++k)
+	{
+		aa[k] = (a[k] < 0) ? -a[k] : a[k];
+		bb[k] = (b[k] == 0) ? 1 : ((b[k] < 0) ? -b[k] : b[k]);
+	}
+	alignas(32) double qd[4];
+#  if defined(__GNUC__) || defined(__clang__)
+	alignas(32) static constexpr double kScale[4] = { 10000.0, 10000.0, 10000.0, 10000.0 };
+	__asm__ volatile(
+		"vcvtdq2pd (%[aa]), %%ymm0\n\t"
+		"vcvtdq2pd (%[bb]), %%ymm1\n\t"
+		"vmulpd    (%[sc]), %%ymm0, %%ymm0\n\t"
+		"vdivpd    %%ymm1, %%ymm0, %%ymm0\n\t"
+		"vroundpd  $3, %%ymm0, %%ymm0\n\t"
+		"vmovapd   %%ymm0, (%[qd])\n\t"
+		"vzeroupper\n\t"
+		:
+		: [aa] "r"(aa), [bb] "r"(bb), [sc] "r"(kScale), [qd] "r"(qd)
+		: "ymm0", "ymm1", "memory"
+	);
+#  else
+	const __m256d va = _mm256_mul_pd(_mm256_cvtepi32_pd(_mm_load_si128(reinterpret_cast<const __m128i*>(aa))), _mm256_set1_pd(10000.0));
+	const __m256d vb = _mm256_cvtepi32_pd(_mm_load_si128(reinterpret_cast<const __m128i*>(bb)));
+	_mm256_store_pd(qd, _mm256_round_pd(_mm256_div_pd(va, vb), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
+#  endif
+	for (int k = 0; k < 4; ++k)
+	{
+		if (b[k] == 0)
+		{
+			out[k] = (a[k] == 0) ? 0 : ((a[k] < 0) ? UDEC2_MIN_TICK : UDEC2_MAX_TICK);
+			continue;
+		}
+		if (a[k] == 0) { out[k] = 0; continue; }
+		const bool neg = (a[k] < 0) != (b[k] < 0);
+		const uint64_t ubb = static_cast<uint64_t>(bb[k]);
+		const uint64_t num = static_cast<uint64_t>(aa[k]) * 10000ULL;
+		if (qd[k] >= 100000000.0)
+		{
+			out[k] = neg ? UDEC2_MIN_TICK : UDEC2_MAX_TICK;
+			continue;
+		}
+		uint64_t q = static_cast<uint64_t>(qd[k]);
+		while (q * ubb > num) --q;
+		uint64_t rem = num - q * ubb;
+		while (rem >= ubb) { ++q; rem -= ubb; }
+		const uint64_t twice = rem * 2ULL;
+		if (twice > ubb || (twice == ubb && (q & 1ULL))) ++q;
+		if (q > static_cast<uint64_t>(UDEC2_MAX_TICK)) q = static_cast<uint64_t>(UDEC2_MAX_TICK);
+		const int32_t sq = static_cast<int32_t>(q);
+		out[k] = (neg && sq != 0) ? -sq : sq;
+	}
+}
+
+#  undef UDEC_AVX_ATTR
+#else
+#  define UDEC_HAS_AVX_IMPL 0
+#endif
+
+// ---------- Runtime-Gated SSE4.1 / SSE4.2 (4-wide XMM) Batch Kernels ----------
+#if (defined(UDEC_ENABLE_SSE42) || defined(__SSE4_2__) || defined(__SSE4_1__)) && (defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)) && !defined(__CUDA_ARCH__)
+#  define UDEC_HAS_SSE42_IMPL 1
+#  if defined(_MSC_VER)
+#    define UDEC_SSE42_ATTR __declspec(noinline)
+#  elif defined(__GNUC__) || defined(__clang__)
+#    define UDEC_SSE42_ATTR __attribute__((target("sse4.2"), noinline))
+#  else
+#    define UDEC_SSE42_ATTR
+#  endif
+
+UDEC_SSE42_ATTR
+inline void udec2_to_ticks_4_sse42_hw(
+	const uint8_t l0[4], const uint8_t l1[4],
+	const uint8_t r0[4], const uint8_t r1[4],
+	const uint8_t sg[4], int32_t out[4]) noexcept
+{
+#  if defined(__GNUC__) || defined(__clang__)
+	alignas(16) static constexpr int32_t c100[4] = { 100, 100, 100, 100 };
+	__asm__ volatile(
+		"pmovzxbd (%[l0]), %%xmm1\n\t"
+		"pmovzxbd (%[l1]), %%xmm2\n\t"
+		"pmovzxbd (%[r0]), %%xmm3\n\t"
+		"pmovzxbd (%[r1]), %%xmm4\n\t"
+		"movdqa   (%[c100]), %%xmm5\n\t"
+		"pmulld   %%xmm5, %%xmm1\n\t"
+		"paddd    %%xmm2, %%xmm1\n\t"
+		"pmulld   %%xmm5, %%xmm1\n\t"
+		"paddd    %%xmm3, %%xmm1\n\t"
+		"pmulld   %%xmm5, %%xmm1\n\t"
+		"paddd    %%xmm4, %%xmm1\n\t"
+		"pmovzxbd (%[sg]), %%xmm0\n\t"
+		"pxor     %%xmm6, %%xmm6\n\t"
+		"pcmpgtd  %%xmm6, %%xmm0\n\t"
+		"pxor     %%xmm7, %%xmm7\n\t"
+		"psubd    %%xmm1, %%xmm7\n\t"
+		"pblendvb %%xmm0, %%xmm7, %%xmm1\n\t"
+		"movdqu   %%xmm1, (%[out])\n\t"
+		:
+		: [l0] "r"(l0), [l1] "r"(l1), [r0] "r"(r0), [r1] "r"(r1),
+		  [sg] "r"(sg), [c100] "r"(c100), [out] "r"(out)
+		: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "memory"
+	);
+#  else
+	const __m128i vc100 = _mm_set1_epi32(100);
+	__m128i m = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*reinterpret_cast<const int*>(l0)));
+	m = _mm_add_epi32(_mm_mullo_epi32(m, vc100), _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*reinterpret_cast<const int*>(l1))));
+	m = _mm_add_epi32(_mm_mullo_epi32(m, vc100), _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*reinterpret_cast<const int*>(r0))));
+	m = _mm_add_epi32(_mm_mullo_epi32(m, vc100), _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*reinterpret_cast<const int*>(r1))));
+	const __m128i vz = _mm_setzero_si128();
+	const __m128i sgn = _mm_cmpgt_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(*reinterpret_cast<const int*>(sg))), vz);
+	const __m128i neg = _mm_sub_epi32(vz, m);
+	_mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_blendv_epi8(m, neg, sgn));
+#  endif
+}
+
+// Precondition: |a[i]|, |b[i]| <= 99,999,999.
+UDEC_SSE42_ATTR
+inline void udec2_add_4_sse42_hw(const int32_t a[4], const int32_t b[4], int32_t out[4]) noexcept
+{
+#  if defined(__GNUC__) || defined(__clang__)
+	alignas(16) static constexpr int32_t vmax[4] = { UDEC2_MAX_TICK, UDEC2_MAX_TICK, UDEC2_MAX_TICK, UDEC2_MAX_TICK };
+	alignas(16) static constexpr int32_t vmin[4] = { UDEC2_MIN_TICK, UDEC2_MIN_TICK, UDEC2_MIN_TICK, UDEC2_MIN_TICK };
+	__asm__ volatile(
+		"movdqu (%[a]), %%xmm0\n\t"
+		"movdqu (%[b]), %%xmm1\n\t"
+		"paddd  %%xmm1, %%xmm0\n\t"
+		"pminsd (%[hi]), %%xmm0\n\t"
+		"pmaxsd (%[lo]), %%xmm0\n\t"
+		"movdqu %%xmm0, (%[out])\n\t"
+		:
+		: [a] "r"(a), [b] "r"(b), [hi] "r"(vmax), [lo] "r"(vmin), [out] "r"(out)
+		: "xmm0", "xmm1", "memory"
+	);
+#  else
+	const __m128i vmax = _mm_set1_epi32(UDEC2_MAX_TICK);
+	const __m128i vmin = _mm_set1_epi32(UDEC2_MIN_TICK);
+	__m128i s = _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a)),
+	                          _mm_loadu_si128(reinterpret_cast<const __m128i*>(b)));
+	s = _mm_max_epi32(_mm_min_epi32(s, vmax), vmin);
+	_mm_storeu_si128(reinterpret_cast<__m128i*>(out), s);
+#  endif
+}
+
+// Precondition: |a[i]|, |b[i]| <= 99,999,999.
+UDEC_SSE42_ATTR
+inline void udec2_sub_4_sse42_hw(const int32_t a[4], const int32_t b[4], int32_t out[4]) noexcept
+{
+#  if defined(__GNUC__) || defined(__clang__)
+	alignas(16) static constexpr int32_t vmax[4] = { UDEC2_MAX_TICK, UDEC2_MAX_TICK, UDEC2_MAX_TICK, UDEC2_MAX_TICK };
+	alignas(16) static constexpr int32_t vmin[4] = { UDEC2_MIN_TICK, UDEC2_MIN_TICK, UDEC2_MIN_TICK, UDEC2_MIN_TICK };
+	__asm__ volatile(
+		"movdqu (%[a]), %%xmm0\n\t"
+		"movdqu (%[b]), %%xmm1\n\t"
+		"psubd  %%xmm1, %%xmm0\n\t"
+		"pminsd (%[hi]), %%xmm0\n\t"
+		"pmaxsd (%[lo]), %%xmm0\n\t"
+		"movdqu %%xmm0, (%[out])\n\t"
+		:
+		: [a] "r"(a), [b] "r"(b), [hi] "r"(vmax), [lo] "r"(vmin), [out] "r"(out)
+		: "xmm0", "xmm1", "memory"
+	);
+#  else
+	const __m128i vmax = _mm_set1_epi32(UDEC2_MAX_TICK);
+	const __m128i vmin = _mm_set1_epi32(UDEC2_MIN_TICK);
+	__m128i s = _mm_sub_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a)),
+	                          _mm_loadu_si128(reinterpret_cast<const __m128i*>(b)));
+	s = _mm_max_epi32(_mm_min_epi32(s, vmax), vmin);
+	_mm_storeu_si128(reinterpret_cast<__m128i*>(out), s);
+#  endif
+}
+
+UDEC_SSE42_ATTR
+inline void udec2_mul_ticks64_4_sse42_hw(const int32_t a[4], const int32_t b[4], int64_t out[4]) noexcept
+{
+#  if defined(__GNUC__) || defined(__clang__)
+	__asm__ volatile(
+		"pmovsxdq (%[a]),  %%xmm0\n\t"
+		"pmovsxdq (%[b]),  %%xmm1\n\t"
+		"pmuldq   %%xmm1, %%xmm0\n\t"
+		"movdqu   %%xmm0, 0(%[out])\n\t"
+		"pmovsxdq 8(%[a]), %%xmm2\n\t"
+		"pmovsxdq 8(%[b]), %%xmm3\n\t"
+		"pmuldq   %%xmm3, %%xmm2\n\t"
+		"movdqu   %%xmm2, 16(%[out])\n\t"
+		:
+		: [a] "r"(a), [b] "r"(b), [out] "r"(out)
+		: "xmm0", "xmm1", "xmm2", "xmm3", "memory"
+	);
+#  else
+	const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a));
+	const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+	_mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_mul_epi32(_mm_cvtepi32_epi64(va), _mm_cvtepi32_epi64(vb)));
+	_mm_storeu_si128(reinterpret_cast<__m128i*>(out + 2),
+	                 _mm_mul_epi32(_mm_cvtepi32_epi64(_mm_srli_si128(va, 8)),
+	                               _mm_cvtepi32_epi64(_mm_srli_si128(vb, 8))));
+#  endif
+}
+
+UDEC_SSE42_ATTR
+inline void udec2_mul_4_sse42_hw(const int32_t a[4], const int32_t b[4], int32_t out[4]) noexcept
+{
+	alignas(16) int64_t p[4];
+	udec2_mul_ticks64_4_sse42_hw(a, b, p);
+	for (int k = 0; k < 4; ++k)
+	{
+		const bool neg = (p[k] < 0);
+		const uint64_t mag = neg ? (0ULL - static_cast<uint64_t>(p[k])) : static_cast<uint64_t>(p[k]);
+		uint64_t q = mag / 10000ULL;
+		const uint64_t r = mag % 10000ULL;
+		if (r > 5000ULL || (r == 5000ULL && ((q & 1ULL) != 0ULL))) ++q;
+		if (q > static_cast<uint64_t>(UDEC2_MAX_TICK)) q = static_cast<uint64_t>(UDEC2_MAX_TICK);
+		const int32_t sq = static_cast<int32_t>(q);
+		out[k] = (neg && sq != 0) ? -sq : sq;
+	}
+}
+
+UDEC_SSE42_ATTR
+inline void udec2_div_4_sse42_hw(const int32_t a[4], const int32_t b[4], int32_t out[4]) noexcept
+{
+	alignas(16) int32_t aa[4], bb[4];
+	for (int k = 0; k < 4; ++k)
+	{
+		aa[k] = (a[k] < 0) ? -a[k] : a[k];
+		bb[k] = (b[k] == 0) ? 1 : ((b[k] < 0) ? -b[k] : b[k]);
+	}
+	alignas(16) double qd[4];
+#  if defined(__GNUC__) || defined(__clang__)
+	alignas(16) static constexpr double kScale[2] = { 10000.0, 10000.0 };
+	__asm__ volatile(
+		"movapd   (%[sc]), %%xmm4\n\t"
+		"cvtdq2pd 0(%[aa]), %%xmm0\n\t"
+		"cvtdq2pd 0(%[bb]), %%xmm1\n\t"
+		"mulpd    %%xmm4, %%xmm0\n\t"
+		"divpd    %%xmm1, %%xmm0\n\t"
+		"roundpd  $3, %%xmm0, %%xmm0\n\t"
+		"movapd   %%xmm0, 0(%[qd])\n\t"
+		"cvtdq2pd 8(%[aa]), %%xmm2\n\t"
+		"cvtdq2pd 8(%[bb]), %%xmm3\n\t"
+		"mulpd    %%xmm4, %%xmm2\n\t"
+		"divpd    %%xmm3, %%xmm2\n\t"
+		"roundpd  $3, %%xmm2, %%xmm2\n\t"
+		"movapd   %%xmm2, 16(%[qd])\n\t"
+		:
+		: [aa] "r"(aa), [bb] "r"(bb), [sc] "r"(kScale), [qd] "r"(qd)
+		: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "memory"
+	);
+#  else
+	const __m128d vsc = _mm_set1_pd(10000.0);
+	const __m128i va = _mm_load_si128(reinterpret_cast<const __m128i*>(aa));
+	const __m128i vb = _mm_load_si128(reinterpret_cast<const __m128i*>(bb));
+	_mm_store_pd(qd, _mm_round_pd(_mm_div_pd(_mm_mul_pd(_mm_cvtepi32_pd(va), vsc), _mm_cvtepi32_pd(vb)), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
+	_mm_store_pd(qd + 2, _mm_round_pd(_mm_div_pd(_mm_mul_pd(_mm_cvtepi32_pd(_mm_srli_si128(va, 8)), vsc), _mm_cvtepi32_pd(_mm_srli_si128(vb, 8))), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
+#  endif
+	for (int k = 0; k < 4; ++k)
+	{
+		if (b[k] == 0)
+		{
+			out[k] = (a[k] == 0) ? 0 : ((a[k] < 0) ? UDEC2_MIN_TICK : UDEC2_MAX_TICK);
+			continue;
+		}
+		if (a[k] == 0) { out[k] = 0; continue; }
+		const bool neg = (a[k] < 0) != (b[k] < 0);
+		const uint64_t ubb = static_cast<uint64_t>(bb[k]);
+		const uint64_t num = static_cast<uint64_t>(aa[k]) * 10000ULL;
+		if (qd[k] >= 100000000.0)
+		{
+			out[k] = neg ? UDEC2_MIN_TICK : UDEC2_MAX_TICK;
+			continue;
+		}
+		uint64_t q = static_cast<uint64_t>(qd[k]);
+		while (q * ubb > num) --q;
+		uint64_t rem = num - q * ubb;
+		while (rem >= ubb) { ++q; rem -= ubb; }
+		const uint64_t twice = rem * 2ULL;
+		if (twice > ubb || (twice == ubb && (q & 1ULL))) ++q;
+		if (q > static_cast<uint64_t>(UDEC2_MAX_TICK)) q = static_cast<uint64_t>(UDEC2_MAX_TICK);
+		const int32_t sq = static_cast<int32_t>(q);
+		out[k] = (neg && sq != 0) ? -sq : sq;
+	}
+}
+
+#  undef UDEC_SSE42_ATTR
+#else
+#  define UDEC_HAS_SSE42_IMPL 0
+#endif
+
 #if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDA_ARCH__)
 #  define UDEC_HAS_NEON_IMPL 1
 
@@ -3805,9 +4265,13 @@ inline void udec2_mul_ticks64_4_neon_hw(const int32_t a[4], const int32_t b[4], 
 inline const UDecCpuInfo& udec_cpu_info() noexcept { return udec_detail::cached_cpu_info(); }
 inline bool udec_cpu_has_avx512() noexcept { return udec_detail::cached_cpu_info().usable; }
 inline bool udec_cpu_has_avx2() noexcept { return udec_detail::cached_cpu_info().usable_avx2; }
+inline bool udec_cpu_has_avx() noexcept { return udec_detail::cached_cpu_info().usable_avx; }
+inline bool udec_cpu_has_sse42() noexcept { return udec_detail::cached_cpu_info().usable_sse42; }
 inline bool udec_cpu_has_neon() noexcept { return udec_detail::cached_cpu_info().usable_neon; }
 inline constexpr bool udec_avx512_compiled_in() noexcept { return (UDEC_HAS_AVX512_IMPL != 0); }
 inline constexpr bool udec_avx2_compiled_in() noexcept { return (UDEC_HAS_AVX2_IMPL != 0); }
+inline constexpr bool udec_avx_compiled_in() noexcept { return (UDEC_HAS_AVX_IMPL != 0); }
+inline constexpr bool udec_sse42_compiled_in() noexcept { return (UDEC_HAS_SSE42_IMPL != 0); }
 inline constexpr bool udec_neon_compiled_in() noexcept { return (UDEC_HAS_NEON_IMPL != 0); }
 inline const char* udec_avx512_impl_name() noexcept { return UDEC_AVX512_IMPL_NAME; }
 
@@ -3822,6 +4286,14 @@ inline UDecBackend resolve_backend(UDecBackend req) noexcept
 #if UDEC_HAS_AVX2_IMPL
 	if ((req == UDecBackend::Auto || req == UDecBackend::Avx2) && udec_cpu_has_avx2())
 		return UDecBackend::Avx2;
+#endif
+#if UDEC_HAS_AVX_IMPL
+	if ((req == UDecBackend::Auto || req == UDecBackend::Avx) && udec_cpu_has_avx())
+		return UDecBackend::Avx;
+#endif
+#if UDEC_HAS_SSE42_IMPL
+	if ((req == UDecBackend::Auto || req == UDecBackend::Sse42) && udec_cpu_has_sse42())
+		return UDecBackend::Sse42;
 #endif
 #if UDEC_HAS_NEON_IMPL
 	if ((req == UDecBackend::Auto || req == UDecBackend::Neon) && udec_cpu_has_neon())
@@ -3866,6 +4338,8 @@ inline const char* udec_backend_name(UDecBackend b) noexcept
 		case UDecBackend::Scalar: return "Scalar";
 		case UDecBackend::Avx512: return "Avx512";
 		case UDecBackend::Avx2:   return "Avx2";
+		case UDecBackend::Avx:    return "Avx";
+		case UDecBackend::Sse42:  return "Sse42";
 		case UDecBackend::Neon:   return "Neon";
 	}
 	return "Unknown";
@@ -3951,6 +4425,76 @@ inline void udec2_to_ticks_batch(const UDecimal<2>* in, int32_t* out, size_t n) 
 				else { l0[k] = l1[k] = r0[k] = r1[k] = sg[k] = 0; }
 			}
 			udec_detail::udec2_to_ticks_16_hw(l0, l1, r0, r1, sg, tmp);
+			for (size_t k = 0; k < rem; ++k) out[i + k] = tmp[k];
+		}
+		return;
+	}
+#endif
+#if UDEC_HAS_AVX_IMPL
+	if (udec_effective_backend() == UDecBackend::Avx)
+	{
+		alignas(16) uint8_t l0[4], l1[4], r0[4], r1[4], sg[4];
+		alignas(16) int32_t tmp[4];
+		size_t i = 0;
+		for (; i + 4 <= n; i += 4)
+		{
+			for (size_t k = 0; k < 4; ++k)
+			{
+				l0[k] = in[i + k].leftPair(0); l1[k] = in[i + k].leftPair(1);
+				r0[k] = in[i + k].rightPair(0); r1[k] = in[i + k].rightPair(1);
+				sg[k] = in[i + k].getSign() ? 1u : 0u;
+			}
+			udec_detail::udec2_to_ticks_4_avx_hw(l0, l1, r0, r1, sg, out + i);
+		}
+		if (i < n)
+		{
+			const size_t rem = n - i;
+			for (size_t k = 0; k < 4; ++k)
+			{
+				if (k < rem)
+				{
+					l0[k] = in[i + k].leftPair(0); l1[k] = in[i + k].leftPair(1);
+					r0[k] = in[i + k].rightPair(0); r1[k] = in[i + k].rightPair(1);
+					sg[k] = in[i + k].getSign() ? 1u : 0u;
+				}
+				else { l0[k] = l1[k] = r0[k] = r1[k] = sg[k] = 0; }
+			}
+			udec_detail::udec2_to_ticks_4_avx_hw(l0, l1, r0, r1, sg, tmp);
+			for (size_t k = 0; k < rem; ++k) out[i + k] = tmp[k];
+		}
+		return;
+	}
+#endif
+#if UDEC_HAS_SSE42_IMPL
+	if (udec_effective_backend() == UDecBackend::Sse42)
+	{
+		alignas(16) uint8_t l0[4], l1[4], r0[4], r1[4], sg[4];
+		alignas(16) int32_t tmp[4];
+		size_t i = 0;
+		for (; i + 4 <= n; i += 4)
+		{
+			for (size_t k = 0; k < 4; ++k)
+			{
+				l0[k] = in[i + k].leftPair(0); l1[k] = in[i + k].leftPair(1);
+				r0[k] = in[i + k].rightPair(0); r1[k] = in[i + k].rightPair(1);
+				sg[k] = in[i + k].getSign() ? 1u : 0u;
+			}
+			udec_detail::udec2_to_ticks_4_sse42_hw(l0, l1, r0, r1, sg, out + i);
+		}
+		if (i < n)
+		{
+			const size_t rem = n - i;
+			for (size_t k = 0; k < 4; ++k)
+			{
+				if (k < rem)
+				{
+					l0[k] = in[i + k].leftPair(0); l1[k] = in[i + k].leftPair(1);
+					r0[k] = in[i + k].rightPair(0); r1[k] = in[i + k].rightPair(1);
+					sg[k] = in[i + k].getSign() ? 1u : 0u;
+				}
+				else { l0[k] = l1[k] = r0[k] = r1[k] = sg[k] = 0; }
+			}
+			udec_detail::udec2_to_ticks_4_sse42_hw(l0, l1, r0, r1, sg, tmp);
 			for (size_t k = 0; k < rem; ++k) out[i + k] = tmp[k];
 		}
 		return;
@@ -4151,6 +4695,108 @@ inline void udec2_op_batch_with_backend(
 				out[i + k].setLeftPair(0, l0); out[i + k].setLeftPair(1, l1);
 				out[i + k].setRightPair(0, r0); out[i + k].setRightPair(1, r1);
 				out[i + k].setSignRaw(sg != 0);
+			}
+			i += chunk;
+		}
+		return;
+	}
+#endif
+#if UDEC_HAS_AVX_IMPL
+	if (eff == UDecBackend::Avx)
+	{
+		alignas(16) uint8_t l0[4], l1[4], r0[4], r1[4], sg[4];
+		alignas(16) int32_t ta[4], tb[4], tr[4];
+		size_t i = 0;
+		while (i < n)
+		{
+			const size_t chunk = (n - i >= 4) ? 4 : (n - i);
+			for (size_t k = 0; k < 4; ++k)
+			{
+				if (k < chunk)
+				{
+					l0[k] = a[i + k].leftPair(0); l1[k] = a[i + k].leftPair(1);
+					r0[k] = a[i + k].rightPair(0); r1[k] = a[i + k].rightPair(1);
+					sg[k] = a[i + k].getSign() ? 1u : 0u;
+				}
+				else { l0[k] = l1[k] = r0[k] = r1[k] = sg[k] = 0; }
+			}
+			udec_detail::udec2_to_ticks_4_avx_hw(l0, l1, r0, r1, sg, ta);
+			for (size_t k = 0; k < 4; ++k)
+			{
+				if (k < chunk)
+				{
+					l0[k] = b[i + k].leftPair(0); l1[k] = b[i + k].leftPair(1);
+					r0[k] = b[i + k].rightPair(0); r1[k] = b[i + k].rightPair(1);
+					sg[k] = b[i + k].getSign() ? 1u : 0u;
+				}
+				else { l0[k] = l1[k] = r0[k] = sg[k] = 0; r1[k] = 1; }
+			}
+			udec_detail::udec2_to_ticks_4_avx_hw(l0, l1, r0, r1, sg, tb);
+			switch (op)
+			{
+				case UDecOpKind::Add: udec_detail::udec2_add_4_avx_hw(ta, tb, tr); break;
+				case UDecOpKind::Sub: udec_detail::udec2_sub_4_avx_hw(ta, tb, tr); break;
+				case UDecOpKind::Mul: udec_detail::udec2_mul_4_avx_hw(ta, tb, tr); break;
+				case UDecOpKind::Div: udec_detail::udec2_div_4_avx_hw(ta, tb, tr); break;
+			}
+			for (size_t k = 0; k < chunk; ++k)
+			{
+				uint8_t ol0, ol1, or0, or1, osg;
+				udec_detail::tick_to_udec2_bytes_scalar(tr[k], ol0, ol1, or0, or1, osg);
+				out[i + k].setLeftPair(0, ol0); out[i + k].setLeftPair(1, ol1);
+				out[i + k].setRightPair(0, or0); out[i + k].setRightPair(1, or1);
+				out[i + k].setSignRaw(osg != 0);
+			}
+			i += chunk;
+		}
+		return;
+	}
+#endif
+#if UDEC_HAS_SSE42_IMPL
+	if (eff == UDecBackend::Sse42)
+	{
+		alignas(16) uint8_t l0[4], l1[4], r0[4], r1[4], sg[4];
+		alignas(16) int32_t ta[4], tb[4], tr[4];
+		size_t i = 0;
+		while (i < n)
+		{
+			const size_t chunk = (n - i >= 4) ? 4 : (n - i);
+			for (size_t k = 0; k < 4; ++k)
+			{
+				if (k < chunk)
+				{
+					l0[k] = a[i + k].leftPair(0); l1[k] = a[i + k].leftPair(1);
+					r0[k] = a[i + k].rightPair(0); r1[k] = a[i + k].rightPair(1);
+					sg[k] = a[i + k].getSign() ? 1u : 0u;
+				}
+				else { l0[k] = l1[k] = r0[k] = r1[k] = sg[k] = 0; }
+			}
+			udec_detail::udec2_to_ticks_4_sse42_hw(l0, l1, r0, r1, sg, ta);
+			for (size_t k = 0; k < 4; ++k)
+			{
+				if (k < chunk)
+				{
+					l0[k] = b[i + k].leftPair(0); l1[k] = b[i + k].leftPair(1);
+					r0[k] = b[i + k].rightPair(0); r1[k] = b[i + k].rightPair(1);
+					sg[k] = b[i + k].getSign() ? 1u : 0u;
+				}
+				else { l0[k] = l1[k] = r0[k] = sg[k] = 0; r1[k] = 1; }
+			}
+			udec_detail::udec2_to_ticks_4_sse42_hw(l0, l1, r0, r1, sg, tb);
+			switch (op)
+			{
+				case UDecOpKind::Add: udec_detail::udec2_add_4_sse42_hw(ta, tb, tr); break;
+				case UDecOpKind::Sub: udec_detail::udec2_sub_4_sse42_hw(ta, tb, tr); break;
+				case UDecOpKind::Mul: udec_detail::udec2_mul_4_sse42_hw(ta, tb, tr); break;
+				case UDecOpKind::Div: udec_detail::udec2_div_4_sse42_hw(ta, tb, tr); break;
+			}
+			for (size_t k = 0; k < chunk; ++k)
+			{
+				uint8_t ol0, ol1, or0, or1, osg;
+				udec_detail::tick_to_udec2_bytes_scalar(tr[k], ol0, ol1, or0, or1, osg);
+				out[i + k].setLeftPair(0, ol0); out[i + k].setLeftPair(1, ol1);
+				out[i + k].setRightPair(0, or0); out[i + k].setRightPair(1, or1);
+				out[i + k].setSignRaw(osg != 0);
 			}
 			i += chunk;
 		}
@@ -4521,6 +5167,38 @@ inline void udec2_mul_ticks64_chunk16_with_backend(
 		return;
 	}
 #endif
+#if UDEC_HAS_AVX_IMPL
+	if (eff == UDecBackend::Avx)
+	{
+		alignas(16) int32_t ta[16]{}, tb[16]{};
+		for (size_t k = 0; k < count; ++k)
+		{
+			ta[k] = udec_detail::udec2_bytes_to_tick_scalar(
+				a[k].leftPair(0), a[k].leftPair(1), a[k].rightPair(0), a[k].rightPair(1), a[k].getSign() ? 1u : 0u);
+			tb[k] = udec_detail::udec2_bytes_to_tick_scalar(
+				b[k].leftPair(0), b[k].leftPair(1), b[k].rightPair(0), b[k].rightPair(1), b[k].getSign() ? 1u : 0u);
+		}
+		for (size_t base = 0; base < count; base += 4)
+			udec_detail::udec2_mul_ticks64_4_avx_hw(ta + base, tb + base, out + base);
+		return;
+	}
+#endif
+#if UDEC_HAS_SSE42_IMPL
+	if (eff == UDecBackend::Sse42)
+	{
+		alignas(16) int32_t ta[16]{}, tb[16]{};
+		for (size_t k = 0; k < count; ++k)
+		{
+			ta[k] = udec_detail::udec2_bytes_to_tick_scalar(
+				a[k].leftPair(0), a[k].leftPair(1), a[k].rightPair(0), a[k].rightPair(1), a[k].getSign() ? 1u : 0u);
+			tb[k] = udec_detail::udec2_bytes_to_tick_scalar(
+				b[k].leftPair(0), b[k].leftPair(1), b[k].rightPair(0), b[k].rightPair(1), b[k].getSign() ? 1u : 0u);
+		}
+		for (size_t base = 0; base < count; base += 4)
+			udec_detail::udec2_mul_ticks64_4_sse42_hw(ta + base, tb + base, out + base);
+		return;
+	}
+#endif
 #if UDEC_HAS_NEON_IMPL
 	if (eff == UDecBackend::Neon)
 	{
@@ -4619,6 +5297,12 @@ inline bool avx512_try_div5(const uint8_t a[5], const uint8_t b[5], uint8_t out[
 
 #ifdef UDEC_HAS_AVX2_IMPL
 #  undef UDEC_HAS_AVX2_IMPL
+#endif
+#ifdef UDEC_HAS_AVX_IMPL
+#  undef UDEC_HAS_AVX_IMPL
+#endif
+#ifdef UDEC_HAS_SSE42_IMPL
+#  undef UDEC_HAS_SSE42_IMPL
 #endif
 #ifdef UDEC_HAS_NEON_IMPL
 #  undef UDEC_HAS_NEON_IMPL

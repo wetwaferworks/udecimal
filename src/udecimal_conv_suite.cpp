@@ -211,12 +211,12 @@ int main() {
 		vals[idx] = from_tick(t);
 	}
 
-	std::vector<uint64_t> fp64_sc(N), fp64_a2(N), fp64_a5(N);
-	std::vector<uint32_t> fp32_sc(N), fp32_a2(N), fp32_a5(N);
-	std::vector<uint16_t> bf16_sc(N), bf16_a2(N), bf16_a5(N);
-	std::vector<int8_t>   i8_sc(N),   i8_a2(N),   i8_a5(N);
-	std::vector<int8_t>   i4_sc(N),   i4_a2(N),   i4_a5(N);
-	std::vector<int8_t>   tr_sc(N),   tr_a2(N),   tr_a5(N);
+	std::vector<uint64_t> fp64_sc(N), fp64_s4(N), fp64_a1(N), fp64_a2(N), fp64_a5(N);
+	std::vector<uint32_t> fp32_sc(N), fp32_s4(N), fp32_a1(N), fp32_a2(N), fp32_a5(N);
+	std::vector<uint16_t> bf16_sc(N), bf16_s4(N), bf16_a1(N), bf16_a2(N), bf16_a5(N);
+	std::vector<int8_t>   i8_sc(N),   i8_s4(N),   i8_a1(N),   i8_a2(N),   i8_a5(N);
+	std::vector<int8_t>   i4_sc(N),   i4_s4(N),   i4_a1(N),   i4_a2(N),   i4_a5(N);
+	std::vector<int8_t>   tr_sc(N),   tr_s4(N),   tr_a1(N),   tr_a2(N),   tr_a5(N);
 
 	udec_set_backend(UDecBackend::Scalar);
 	udec2_to_fp64_bits_batch(vals.data(), fp64_sc.data(), N);
@@ -225,6 +225,22 @@ int main() {
 	udec2_to_int8_batch(vals.data(), i8_sc.data(), N);
 	udec2_to_int4_batch(vals.data(), i4_sc.data(), N);
 	udec2_to_ternary_batch(vals.data(), tr_sc.data(), N);
+
+	udec_set_backend(UDecBackend::Sse42);
+	udec2_to_fp64_bits_batch(vals.data(), fp64_s4.data(), N);
+	udec2_to_fp32_bits_batch(vals.data(), fp32_s4.data(), N);
+	udec2_to_bf16_bits_batch(vals.data(), bf16_s4.data(), N);
+	udec2_to_int8_batch(vals.data(), i8_s4.data(), N);
+	udec2_to_int4_batch(vals.data(), i4_s4.data(), N);
+	udec2_to_ternary_batch(vals.data(), tr_s4.data(), N);
+
+	udec_set_backend(UDecBackend::Avx);
+	udec2_to_fp64_bits_batch(vals.data(), fp64_a1.data(), N);
+	udec2_to_fp32_bits_batch(vals.data(), fp32_a1.data(), N);
+	udec2_to_bf16_bits_batch(vals.data(), bf16_a1.data(), N);
+	udec2_to_int8_batch(vals.data(), i8_a1.data(), N);
+	udec2_to_int4_batch(vals.data(), i4_a1.data(), N);
+	udec2_to_ternary_batch(vals.data(), tr_a1.data(), N);
 
 	udec_set_backend(UDecBackend::Avx2);
 	udec2_to_fp64_bits_batch(vals.data(), fp64_a2.data(), N);
@@ -242,40 +258,52 @@ int main() {
 	udec2_to_int4_batch(vals.data(), i4_a5.data(), N);
 	udec2_to_ternary_batch(vals.data(), tr_a5.data(), N);
 
-	size_t mm_fp64_a2 = 0, mm_fp64_a5 = 0;
-	size_t mm_fp32_a2 = 0, mm_fp32_a5 = 0;
-	size_t mm_bf16_a2 = 0, mm_bf16_a5 = 0;
-	size_t mm_i8_a2   = 0, mm_i8_a5   = 0;
-	size_t mm_i4_a2   = 0, mm_i4_a5   = 0;
-	size_t mm_tr_a2   = 0, mm_tr_a5   = 0;
+	size_t mm_fp64_s4 = 0, mm_fp64_a1 = 0, mm_fp64_a2 = 0, mm_fp64_a5 = 0;
+	size_t mm_fp32_s4 = 0, mm_fp32_a1 = 0, mm_fp32_a2 = 0, mm_fp32_a5 = 0;
+	size_t mm_bf16_s4 = 0, mm_bf16_a1 = 0, mm_bf16_a2 = 0, mm_bf16_a5 = 0;
+	size_t mm_i8_s4   = 0, mm_i8_a1   = 0, mm_i8_a2   = 0, mm_i8_a5   = 0;
+	size_t mm_i4_s4   = 0, mm_i4_a1   = 0, mm_i4_a2   = 0, mm_i4_a5   = 0;
+	size_t mm_tr_s4   = 0, mm_tr_a1   = 0, mm_tr_a2   = 0, mm_tr_a5   = 0;
 	for (size_t i = 0; i < N; ++i) {
+		if (fp64_sc[i] != fp64_s4[i]) ++mm_fp64_s4;
+		if (fp64_sc[i] != fp64_a1[i]) ++mm_fp64_a1;
 		if (fp64_sc[i] != fp64_a2[i]) ++mm_fp64_a2;
 		if (fp64_sc[i] != fp64_a5[i]) ++mm_fp64_a5;
+		if (fp32_sc[i] != fp32_s4[i]) ++mm_fp32_s4;
+		if (fp32_sc[i] != fp32_a1[i]) ++mm_fp32_a1;
 		if (fp32_sc[i] != fp32_a2[i]) ++mm_fp32_a2;
 		if (fp32_sc[i] != fp32_a5[i]) ++mm_fp32_a5;
+		if (bf16_sc[i] != bf16_s4[i]) ++mm_bf16_s4;
+		if (bf16_sc[i] != bf16_a1[i]) ++mm_bf16_a1;
 		if (bf16_sc[i] != bf16_a2[i]) ++mm_bf16_a2;
 		if (bf16_sc[i] != bf16_a5[i]) ++mm_bf16_a5;
+		if (i8_sc[i]   != i8_s4[i])   ++mm_i8_s4;
+		if (i8_sc[i]   != i8_a1[i])   ++mm_i8_a1;
 		if (i8_sc[i]   != i8_a2[i])   ++mm_i8_a2;
 		if (i8_sc[i]   != i8_a5[i])   ++mm_i8_a5;
+		if (i4_sc[i]   != i4_s4[i])   ++mm_i4_s4;
+		if (i4_sc[i]   != i4_a1[i])   ++mm_i4_a1;
 		if (i4_sc[i]   != i4_a2[i])   ++mm_i4_a2;
 		if (i4_sc[i]   != i4_a5[i])   ++mm_i4_a5;
+		if (tr_sc[i]   != tr_s4[i])   ++mm_tr_s4;
+		if (tr_sc[i]   != tr_a1[i])   ++mm_tr_a1;
 		if (tr_sc[i]   != tr_a2[i])   ++mm_tr_a2;
 		if (tr_sc[i]   != tr_a5[i])   ++mm_tr_a5;
 	}
 	std::printf("  Parity (N=%zu) vs Pure-Int Scalar:\n", N);
-	std::printf("    FP64:    AVX2=%zu  AVX512=%zu\n", mm_fp64_a2, mm_fp64_a5);
-	std::printf("    FP32:    AVX2=%zu  AVX512=%zu\n", mm_fp32_a2, mm_fp32_a5);
-	std::printf("    BF16:    AVX2=%zu  AVX512=%zu\n", mm_bf16_a2, mm_bf16_a5);
-	std::printf("    INT8:    AVX2=%zu  AVX512=%zu\n", mm_i8_a2,   mm_i8_a5);
-	std::printf("    INT4:    AVX2=%zu  AVX512=%zu\n", mm_i4_a2,   mm_i4_a5);
-	std::printf("    Ternary: AVX2=%zu  AVX512=%zu\n", mm_tr_a2,   mm_tr_a5);
+	std::printf("    FP64:    SSE42=%zu  AVX=%zu  AVX2=%zu  AVX512=%zu\n", mm_fp64_s4, mm_fp64_a1, mm_fp64_a2, mm_fp64_a5);
+	std::printf("    FP32:    SSE42=%zu  AVX=%zu  AVX2=%zu  AVX512=%zu\n", mm_fp32_s4, mm_fp32_a1, mm_fp32_a2, mm_fp32_a5);
+	std::printf("    BF16:    SSE42=%zu  AVX=%zu  AVX2=%zu  AVX512=%zu\n", mm_bf16_s4, mm_bf16_a1, mm_bf16_a2, mm_bf16_a5);
+	std::printf("    INT8:    SSE42=%zu  AVX=%zu  AVX2=%zu  AVX512=%zu\n", mm_i8_s4,   mm_i8_a1,   mm_i8_a2,   mm_i8_a5);
+	std::printf("    INT4:    SSE42=%zu  AVX=%zu  AVX2=%zu  AVX512=%zu\n", mm_i4_s4,   mm_i4_a1,   mm_i4_a2,   mm_i4_a5);
+	std::printf("    Ternary: SSE42=%zu  AVX=%zu  AVX2=%zu  AVX512=%zu\n", mm_tr_s4,   mm_tr_a1,   mm_tr_a2,   mm_tr_a5);
 
-	check(mm_fp64_a2 == 0 && mm_fp64_a5 == 0, "FP64 parity");
-	check(mm_fp32_a2 == 0 && mm_fp32_a5 == 0, "FP32 parity");
-	check(mm_bf16_a2 == 0 && mm_bf16_a5 == 0, "BF16 parity");
-	check(mm_i8_a2   == 0 && mm_i8_a5   == 0, "INT8 parity");
-	check(mm_i4_a2   == 0 && mm_i4_a5   == 0, "INT4 parity");
-	check(mm_tr_a2   == 0 && mm_tr_a5   == 0, "Ternary parity");
+	check(mm_fp64_s4 == 0 && mm_fp64_a1 == 0 && mm_fp64_a2 == 0 && mm_fp64_a5 == 0, "FP64 parity");
+	check(mm_fp32_s4 == 0 && mm_fp32_a1 == 0 && mm_fp32_a2 == 0 && mm_fp32_a5 == 0, "FP32 parity");
+	check(mm_bf16_s4 == 0 && mm_bf16_a1 == 0 && mm_bf16_a2 == 0 && mm_bf16_a5 == 0, "BF16 parity");
+	check(mm_i8_s4   == 0 && mm_i8_a1   == 0 && mm_i8_a2   == 0 && mm_i8_a5   == 0, "INT8 parity");
+	check(mm_i4_s4   == 0 && mm_i4_a1   == 0 && mm_i4_a2   == 0 && mm_i4_a5   == 0, "INT4 parity");
+	check(mm_tr_s4   == 0 && mm_tr_a1   == 0 && mm_tr_a2   == 0 && mm_tr_a5   == 0, "Ternary parity");
 
 	// Reverse parity: FP64 -> UDecimal<2,2> (including NaN, +/-Inf, +/-0, subnormals, overflow)
 	std::vector<uint64_t> fp64_in = fp64_sc;
@@ -310,12 +338,16 @@ int main() {
 	auto run_bench = [&](const char* name, auto fn) {
 		udec_set_backend(UDecBackend::Scalar);
 		const double sc = bench_m_elem_per_s(N, iters, fn);
+		udec_set_backend(UDecBackend::Sse42);
+		const double s4 = bench_m_elem_per_s(N, iters, fn);
+		udec_set_backend(UDecBackend::Avx);
+		const double a1 = bench_m_elem_per_s(N, iters, fn);
 		udec_set_backend(UDecBackend::Avx2);
 		const double a2 = bench_m_elem_per_s(N, iters, fn);
 		udec_set_backend(UDecBackend::Avx512);
 		const double a5 = bench_m_elem_per_s(N, iters, fn);
-		std::printf("    %-14s | Scalar: %7.1f | AVX2: %7.1f | AVX512: %7.1f M elem/s\n",
-			name, sc, a2, a5);
+		std::printf("    %-14s | Scalar: %7.1f | SSE4.2: %7.1f | AVX: %7.1f | AVX2: %7.1f | AVX512: %7.1f M elem/s\n",
+			name, sc, s4, a1, a2, a5);
 	};
 
 	run_bench("UDec2->FP64",    [&]() { udec2_to_fp64_bits_batch(vals.data(), fp64_a5.data(), N); });

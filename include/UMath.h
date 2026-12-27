@@ -57,6 +57,20 @@
 #  define U_MATH_HAS_AVX2 0
 #endif
 
+#if U_MATH_X86_64 && (defined(UDEC_ENABLE_AVX) || defined(__AVX__)) && (defined(__GNUC__) || defined(__clang__))
+#  define U_MATH_HAS_AVX 1
+#  define U_MATH_AVX_ATTR __attribute__((target("avx")))
+#else
+#  define U_MATH_HAS_AVX 0
+#endif
+
+#if U_MATH_X86_64 && (defined(UDEC_ENABLE_SSE42) || defined(__SSE4_2__) || defined(__SSE4_1__)) && (defined(__GNUC__) || defined(__clang__))
+#  define U_MATH_HAS_SSE42 1
+#  define U_MATH_SSE42_ATTR __attribute__((target("sse4.2")))
+#else
+#  define U_MATH_HAS_SSE42 0
+#endif
+
 namespace u_math_detail
 {
 #if U_MATH_HAS_AVX512
@@ -433,6 +447,409 @@ inline void round_rne_batch_f64_avx2(const double* in, double* out, size_t n) no
 	}
 }
 #endif // U_MATH_HAS_AVX2
+#if U_MATH_HAS_AVX
+U_MATH_AVX_ATTR
+inline void abs_batch_i32_avx(const int32_t* in, int32_t* out, size_t n) noexcept
+{
+	size_t blocks = n >> 2;
+	const int32_t* s = in;
+	int32_t* d = out;
+	if (blocks > 0u)
+	{
+		__asm__ volatile(
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vmovdqu (%[s]), %%xmm0\n\t"
+			"vpabsd  %%xmm0, %%xmm0\n\t"
+			"vmovdqu %%xmm0, (%[d])\n\t"
+			"add $16, %[s]\n\t"
+			"add $16, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			: [s] "+r"(s), [d] "+r"(d), [cnt] "+r"(blocks)
+			:
+			: "xmm0", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem, ++s, ++d)
+	{
+		const int32_t v = *s;
+		*d = (v < 0 && v != INT32_MIN) ? -v : v;
+	}
+}
+
+U_MATH_AVX_ATTR
+inline void clamp_batch_i32_avx(const int32_t* in, int32_t* out, size_t n, int32_t lo, int32_t hi) noexcept
+{
+	size_t blocks = n >> 2;
+	const int32_t* s = in;
+	int32_t* d = out;
+	if (blocks > 0u)
+	{
+		alignas(16) const int32_t vlo[4] = { lo, lo, lo, lo };
+		alignas(16) const int32_t vhi[4] = { hi, hi, hi, hi };
+		__asm__ volatile(
+			"vmovdqa (%[lo]), %%xmm1\n\t"
+			"vmovdqa (%[hi]), %%xmm2\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vmovdqu (%[s]), %%xmm0\n\t"
+			"vpmaxsd %%xmm1, %%xmm0, %%xmm0\n\t"
+			"vpminsd %%xmm2, %%xmm0, %%xmm0\n\t"
+			"vmovdqu %%xmm0, (%[d])\n\t"
+			"add $16, %[s]\n\t"
+			"add $16, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			: [s] "+r"(s), [d] "+r"(d), [cnt] "+r"(blocks)
+			: [lo] "r"(vlo), [hi] "r"(vhi)
+			: "xmm0", "xmm1", "xmm2", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem, ++s, ++d)
+	{
+		const int32_t v = *s;
+		*d = (v < lo) ? lo : ((v > hi) ? hi : v);
+	}
+}
+
+U_MATH_AVX_ATTR
+inline void abs_batch_f64_avx(const double* in, double* out, size_t n) noexcept
+{
+	size_t blocks = n >> 2;
+	const double* s = in;
+	double* d = out;
+	if (blocks > 0u)
+	{
+		alignas(32) static constexpr uint64_t kAbsMask[4] = {
+			0x7FFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL,
+			0x7FFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL
+		};
+		__asm__ volatile(
+			"vmovapd (%[m]), %%ymm1\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vmovupd (%[s]), %%ymm0\n\t"
+			"vandpd  %%ymm1, %%ymm0, %%ymm0\n\t"
+			"vmovupd %%ymm0, (%[d])\n\t"
+			"add $32, %[s]\n\t"
+			"add $32, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"vzeroupper\n\t"
+			: [s] "+r"(s), [d] "+r"(d), [cnt] "+r"(blocks)
+			: [m] "r"(kAbsMask)
+			: "ymm0", "ymm1", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem, ++s, ++d)
+	{
+		uint64_t bits = 0u;
+		UMemory::copyBytes(&bits, s, sizeof(bits));
+		bits &= 0x7FFFFFFFFFFFFFFFULL;
+		UMemory::copyBytes(d, &bits, sizeof(bits));
+	}
+}
+
+U_MATH_AVX_ATTR
+inline void fma_batch_f64_avx(const double* a, const double* b, const double* c, double* out, size_t n) noexcept
+{
+	size_t blocks = n >> 2;
+	const double* pa = a;
+	const double* pb = b;
+	const double* pc = c;
+	double* pd = out;
+	if (blocks > 0u)
+	{
+		__asm__ volatile(
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vmovupd (%[pa]), %%ymm0\n\t"
+			"vmovupd (%[pb]), %%ymm1\n\t"
+			"vmovupd (%[pc]), %%ymm2\n\t"
+			"vmulpd  %%ymm1, %%ymm0, %%ymm0\n\t"
+			"vaddpd  %%ymm2, %%ymm0, %%ymm0\n\t"
+			"vmovupd %%ymm0, (%[pd])\n\t"
+			"add $32, %[pa]\n\t"
+			"add $32, %[pb]\n\t"
+			"add $32, %[pc]\n\t"
+			"add $32, %[pd]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"vzeroupper\n\t"
+			: [pa] "+r"(pa), [pb] "+r"(pb), [pc] "+r"(pc), [pd] "+r"(pd), [cnt] "+r"(blocks)
+			:
+			: "ymm0", "ymm1", "ymm2", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem, ++pa, ++pb, ++pc, ++pd)
+	{
+		*pd = (*pa) * (*pb) + (*pc);
+	}
+}
+
+U_MATH_AVX_ATTR
+inline void sqrt_batch_f64_avx(const double* in, double* out, size_t n) noexcept
+{
+	size_t blocks = n >> 2;
+	const double* s = in;
+	double* d = out;
+	if (blocks > 0u)
+	{
+		__asm__ volatile(
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vmovupd (%[s]), %%ymm0\n\t"
+			"vsqrtpd %%ymm0, %%ymm0\n\t"
+			"vmovupd %%ymm0, (%[d])\n\t"
+			"add $32, %[s]\n\t"
+			"add $32, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"vzeroupper\n\t"
+			: [s] "+r"(s), [d] "+r"(d), [cnt] "+r"(blocks)
+			:
+			: "ymm0", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem, ++s, ++d)
+	{
+		double r = 0.0;
+		__asm__ volatile("vsqrtsd %[x], %[x], %[r]" : [r] "=x"(r) : [x] "x"(*s));
+		*d = r;
+	}
+}
+
+U_MATH_AVX_ATTR
+inline void round_rne_batch_f64_avx(const double* in, double* out, size_t n) noexcept
+{
+	size_t blocks = n >> 2;
+	const double* s = in;
+	double* d = out;
+	if (blocks > 0u)
+	{
+		__asm__ volatile(
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vmovupd  (%[s]), %%ymm0\n\t"
+			"vroundpd $0, %%ymm0, %%ymm0\n\t"
+			"vmovupd  %%ymm0, (%[d])\n\t"
+			"add $32, %[s]\n\t"
+			"add $32, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"vzeroupper\n\t"
+			: [s] "+r"(s), [d] "+r"(d), [cnt] "+r"(blocks)
+			:
+			: "ymm0", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem, ++s, ++d)
+	{
+		double r = 0.0;
+		__asm__ volatile("vroundsd $0, %[x], %[x], %[r]" : [r] "=x"(r) : [x] "x"(*s));
+		*d = r;
+	}
+}
+#endif // U_MATH_HAS_AVX
+
+#if U_MATH_HAS_SSE42
+U_MATH_SSE42_ATTR
+inline void abs_batch_i32_sse42(const int32_t* in, int32_t* out, size_t n) noexcept
+{
+	size_t blocks = n >> 2;
+	const int32_t* s = in;
+	int32_t* d = out;
+	if (blocks > 0u)
+	{
+		__asm__ volatile(
+			".p2align 4\n\t"
+			"1:\n\t"
+			"movdqu (%[s]), %%xmm0\n\t"
+			"pabsd  %%xmm0, %%xmm0\n\t"
+			"movdqu %%xmm0, (%[d])\n\t"
+			"add $16, %[s]\n\t"
+			"add $16, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			: [s] "+r"(s), [d] "+r"(d), [cnt] "+r"(blocks)
+			:
+			: "xmm0", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem, ++s, ++d)
+	{
+		const int32_t v = *s;
+		*d = (v < 0 && v != INT32_MIN) ? -v : v;
+	}
+}
+
+U_MATH_SSE42_ATTR
+inline void clamp_batch_i32_sse42(const int32_t* in, int32_t* out, size_t n, int32_t lo, int32_t hi) noexcept
+{
+	size_t blocks = n >> 2;
+	const int32_t* s = in;
+	int32_t* d = out;
+	if (blocks > 0u)
+	{
+		alignas(16) const int32_t vlo[4] = { lo, lo, lo, lo };
+		alignas(16) const int32_t vhi[4] = { hi, hi, hi, hi };
+		__asm__ volatile(
+			"movdqa (%[lo]), %%xmm1\n\t"
+			"movdqa (%[hi]), %%xmm2\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"movdqu (%[s]), %%xmm0\n\t"
+			"pmaxsd %%xmm1, %%xmm0\n\t"
+			"pminsd %%xmm2, %%xmm0\n\t"
+			"movdqu %%xmm0, (%[d])\n\t"
+			"add $16, %[s]\n\t"
+			"add $16, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			: [s] "+r"(s), [d] "+r"(d), [cnt] "+r"(blocks)
+			: [lo] "r"(vlo), [hi] "r"(vhi)
+			: "xmm0", "xmm1", "xmm2", "cc", "memory"
+		);
+	}
+	for (size_t rem = n & 3u; rem > 0u; --rem, ++s, ++d)
+	{
+		const int32_t v = *s;
+		*d = (v < lo) ? lo : ((v > hi) ? hi : v);
+	}
+}
+
+U_MATH_SSE42_ATTR
+inline void abs_batch_f64_sse42(const double* in, double* out, size_t n) noexcept
+{
+	size_t blocks = n >> 1;
+	const double* s = in;
+	double* d = out;
+	if (blocks > 0u)
+	{
+		alignas(16) static constexpr uint64_t kAbsMask[2] = {
+			0x7FFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL
+		};
+		__asm__ volatile(
+			"movapd (%[m]), %%xmm1\n\t"
+			".p2align 4\n\t"
+			"1:\n\t"
+			"movupd (%[s]), %%xmm0\n\t"
+			"andpd  %%xmm1, %%xmm0\n\t"
+			"movupd %%xmm0, (%[d])\n\t"
+			"add $16, %[s]\n\t"
+			"add $16, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			: [s] "+r"(s), [d] "+r"(d), [cnt] "+r"(blocks)
+			: [m] "r"(kAbsMask)
+			: "xmm0", "xmm1", "cc", "memory"
+		);
+	}
+	if ((n & 1u) != 0u)
+	{
+		uint64_t bits = 0u;
+		UMemory::copyBytes(&bits, s, sizeof(bits));
+		bits &= 0x7FFFFFFFFFFFFFFFULL;
+		UMemory::copyBytes(d, &bits, sizeof(bits));
+	}
+}
+
+U_MATH_SSE42_ATTR
+inline void fma_batch_f64_sse42(const double* a, const double* b, const double* c, double* out, size_t n) noexcept
+{
+	size_t blocks = n >> 1;
+	const double* pa = a;
+	const double* pb = b;
+	const double* pc = c;
+	double* pd = out;
+	if (blocks > 0u)
+	{
+		__asm__ volatile(
+			".p2align 4\n\t"
+			"1:\n\t"
+			"movupd (%[pa]), %%xmm0\n\t"
+			"movupd (%[pb]), %%xmm1\n\t"
+			"movupd (%[pc]), %%xmm2\n\t"
+			"mulpd  %%xmm1, %%xmm0\n\t"
+			"addpd  %%xmm2, %%xmm0\n\t"
+			"movupd %%xmm0, (%[pd])\n\t"
+			"add $16, %[pa]\n\t"
+			"add $16, %[pb]\n\t"
+			"add $16, %[pc]\n\t"
+			"add $16, %[pd]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			: [pa] "+r"(pa), [pb] "+r"(pb), [pc] "+r"(pc), [pd] "+r"(pd), [cnt] "+r"(blocks)
+			:
+			: "xmm0", "xmm1", "xmm2", "cc", "memory"
+		);
+	}
+	if ((n & 1u) != 0u) *pd = (*pa) * (*pb) + (*pc);
+}
+
+U_MATH_SSE42_ATTR
+inline void sqrt_batch_f64_sse42(const double* in, double* out, size_t n) noexcept
+{
+	size_t blocks = n >> 1;
+	const double* s = in;
+	double* d = out;
+	if (blocks > 0u)
+	{
+		__asm__ volatile(
+			".p2align 4\n\t"
+			"1:\n\t"
+			"movupd (%[s]), %%xmm0\n\t"
+			"sqrtpd %%xmm0, %%xmm0\n\t"
+			"movupd %%xmm0, (%[d])\n\t"
+			"add $16, %[s]\n\t"
+			"add $16, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			: [s] "+r"(s), [d] "+r"(d), [cnt] "+r"(blocks)
+			:
+			: "xmm0", "cc", "memory"
+		);
+	}
+	if ((n & 1u) != 0u)
+	{
+		double r = 0.0;
+		__asm__ volatile("sqrtsd %[x], %[r]" : [r] "=x"(r) : [x] "x"(*s));
+		*d = r;
+	}
+}
+
+U_MATH_SSE42_ATTR
+inline void round_rne_batch_f64_sse42(const double* in, double* out, size_t n) noexcept
+{
+	size_t blocks = n >> 1;
+	const double* s = in;
+	double* d = out;
+	if (blocks > 0u)
+	{
+		__asm__ volatile(
+			".p2align 4\n\t"
+			"1:\n\t"
+			"movupd  (%[s]), %%xmm0\n\t"
+			"roundpd $0, %%xmm0, %%xmm0\n\t"
+			"movupd  %%xmm0, (%[d])\n\t"
+			"add $16, %[s]\n\t"
+			"add $16, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			: [s] "+r"(s), [d] "+r"(d), [cnt] "+r"(blocks)
+			:
+			: "xmm0", "cc", "memory"
+		);
+	}
+	if ((n & 1u) != 0u)
+	{
+		double r = 0.0;
+		__asm__ volatile("roundsd $0, %[x], %[r]" : [r] "=x"(r) : [x] "x"(*s));
+		*d = r;
+	}
+}
+#endif // U_MATH_HAS_SSE42
 } // namespace u_math_detail
 
 class UMath
@@ -690,6 +1107,20 @@ public:
 			return;
 		}
 #endif
+#if U_MATH_HAS_AVX
+		if (n >= 4u && u_mem_detail::has_avx())
+		{
+			u_math_detail::abs_batch_i32_avx(in, out, n);
+			return;
+		}
+#endif
+#if U_MATH_HAS_SSE42
+		if (n >= 4u && u_mem_detail::has_sse42())
+		{
+			u_math_detail::abs_batch_i32_sse42(in, out, n);
+			return;
+		}
+#endif
 		for (size_t i = 0; i < n; ++i) out[i] = absI32(in[i]);
 	}
 
@@ -706,6 +1137,20 @@ public:
 		if (n >= 8u && u_mem_detail::has_avx2())
 		{
 			u_math_detail::clamp_batch_i32_avx2(in, out, n, lo, hi);
+			return;
+		}
+#endif
+#if U_MATH_HAS_AVX
+		if (n >= 4u && u_mem_detail::has_avx())
+		{
+			u_math_detail::clamp_batch_i32_avx(in, out, n, lo, hi);
+			return;
+		}
+#endif
+#if U_MATH_HAS_SSE42
+		if (n >= 4u && u_mem_detail::has_sse42())
+		{
+			u_math_detail::clamp_batch_i32_sse42(in, out, n, lo, hi);
 			return;
 		}
 #endif
@@ -728,6 +1173,20 @@ public:
 			return;
 		}
 #endif
+#if U_MATH_HAS_AVX
+		if (n >= 4u && u_mem_detail::has_avx())
+		{
+			u_math_detail::abs_batch_f64_avx(in, out, n);
+			return;
+		}
+#endif
+#if U_MATH_HAS_SSE42
+		if (n >= 2u && u_mem_detail::has_sse42())
+		{
+			u_math_detail::abs_batch_f64_sse42(in, out, n);
+			return;
+		}
+#endif
 		for (size_t i = 0; i < n; ++i) out[i] = fabs(in[i]);
 	}
 
@@ -744,6 +1203,20 @@ public:
 		if (n >= 4u && u_mem_detail::has_avx2_fma())
 		{
 			u_math_detail::fma_batch_f64_avx2(a, b, c, out, n);
+			return;
+		}
+#endif
+#if U_MATH_HAS_AVX
+		if (n >= 4u && u_mem_detail::has_avx())
+		{
+			u_math_detail::fma_batch_f64_avx(a, b, c, out, n);
+			return;
+		}
+#endif
+#if U_MATH_HAS_SSE42
+		if (n >= 2u && u_mem_detail::has_sse42())
+		{
+			u_math_detail::fma_batch_f64_sse42(a, b, c, out, n);
 			return;
 		}
 #endif
@@ -766,6 +1239,20 @@ public:
 			return;
 		}
 #endif
+#if U_MATH_HAS_AVX
+		if (n >= 4u && u_mem_detail::has_avx())
+		{
+			u_math_detail::sqrt_batch_f64_avx(in, out, n);
+			return;
+		}
+#endif
+#if U_MATH_HAS_SSE42
+		if (n >= 2u && u_mem_detail::has_sse42())
+		{
+			u_math_detail::sqrt_batch_f64_sse42(in, out, n);
+			return;
+		}
+#endif
 		for (size_t i = 0; i < n; ++i) out[i] = sqrt(in[i]);
 	}
 
@@ -785,6 +1272,20 @@ public:
 			return;
 		}
 #endif
+#if U_MATH_HAS_AVX
+		if (n >= 4u && u_mem_detail::has_avx())
+		{
+			u_math_detail::round_rne_batch_f64_avx(in, out, n);
+			return;
+		}
+#endif
+#if U_MATH_HAS_SSE42
+		if (n >= 2u && u_mem_detail::has_sse42())
+		{
+			u_math_detail::round_rne_batch_f64_sse42(in, out, n);
+			return;
+		}
+#endif
 		for (size_t i = 0; i < n; ++i) out[i] = rintRne(in[i]);
 	}
 };
@@ -794,6 +1295,16 @@ public:
 #undef U_MATH_HAS_AVX512
 #undef U_MATH_AVX512_ATTR
 #undef U_MATH_HAS_AVX2
-#undef U_MATH_AVX2_ATTR
+#ifdef U_MATH_AVX2_ATTR
+#  undef U_MATH_AVX2_ATTR
+#endif
+#undef U_MATH_HAS_AVX
+#ifdef U_MATH_AVX_ATTR
+#  undef U_MATH_AVX_ATTR
+#endif
+#undef U_MATH_HAS_SSE42
+#ifdef U_MATH_SSE42_ATTR
+#  undef U_MATH_SSE42_ATTR
+#endif
 
 #endif // UDECIMAL_INCLUDE_UMATH_H_

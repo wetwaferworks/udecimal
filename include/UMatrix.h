@@ -73,6 +73,20 @@ inline constexpr int32_t UMAT_UDEC2_MIN_TICK = -99999999;
 #  define UMAT_HAS_AVX2 0
 #endif
 
+#if !defined(__CUDA_ARCH__) && (defined(UDEC_ENABLE_AVX) || defined(__AVX__)) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#  define UMAT_HAS_AVX 1
+#  define UMAT_AVX_ATTR __attribute__((target("avx"), noinline))
+#else
+#  define UMAT_HAS_AVX 0
+#endif
+
+#if !defined(__CUDA_ARCH__) && (defined(UDEC_ENABLE_SSE42) || defined(__SSE4_2__) || defined(__SSE4_1__)) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#  define UMAT_HAS_SSE42 1
+#  define UMAT_SSE42_ATTR __attribute__((target("sse4.2"), noinline))
+#else
+#  define UMAT_HAS_SSE42 0
+#endif
+
 // 64-byte-aligned C-backed RAII buffer for contiguous tick panels (UMemory::alignedAlloc).
 struct AlignedInt32Buf
 {
@@ -466,6 +480,228 @@ inline void umat_panel_dot_1x8_avx2_hw(
 }
 #endif  // UMAT_HAS_AVX2
 
+#if UMAT_HAS_AVX
+// 4 rows x 4 cols exact int64 dot-product panel kernel (AVX 1.0 VEX 128-bit inline asm).
+// Precondition: kLen <= 512, bPanel is 16-byte aligned with stride 4 int32_t per k,
+// accEven/accOdd are 16-byte aligned.
+// Lane mapping: accEven[r][m] = col (2*m), accOdd[r][m] = col (2*m + 1) for m in {0, 1}.
+UMAT_AVX_ATTR
+inline void umat_panel_dot_4x4_avx_hw(
+	const int32_t* a0, const int32_t* a1, const int32_t* a2, const int32_t* a3,
+	const int32_t* bPanel, size_t kLen,
+	int64_t accEven[4][2], int64_t accOdd[4][2]) noexcept
+{
+	__asm__ volatile(
+		"vpxor %%xmm8,  %%xmm8,  %%xmm8\n\t"
+		"vpxor %%xmm9,  %%xmm9,  %%xmm9\n\t"
+		"vpxor %%xmm10, %%xmm10, %%xmm10\n\t"
+		"vpxor %%xmm11, %%xmm11, %%xmm11\n\t"
+		"vpxor %%xmm12, %%xmm12, %%xmm12\n\t"
+		"vpxor %%xmm13, %%xmm13, %%xmm13\n\t"
+		"vpxor %%xmm14, %%xmm14, %%xmm14\n\t"
+		"vpxor %%xmm15, %%xmm15, %%xmm15\n\t"
+		"test %[n], %[n]\n\t"
+		"jz 2f\n\t"
+		".p2align 4\n\t"
+		"1:\n\t"
+		"vmovdqa 0(%[bp]), %%xmm0\n\t"
+		"vpsrlq  $32, %%xmm0, %%xmm1\n\t"
+		"vmovd   0(%[a0]), %%xmm2\n\t"
+		"vpshufd $0, %%xmm2, %%xmm2\n\t"
+		"vmovd   0(%[a1]), %%xmm3\n\t"
+		"vpshufd $0, %%xmm3, %%xmm3\n\t"
+		"vmovd   0(%[a2]), %%xmm4\n\t"
+		"vpshufd $0, %%xmm4, %%xmm4\n\t"
+		"vmovd   0(%[a3]), %%xmm5\n\t"
+		"vpshufd $0, %%xmm5, %%xmm5\n\t"
+		"vpmuldq %%xmm0, %%xmm2, %%xmm6\n\t"
+		"vpmuldq %%xmm1, %%xmm2, %%xmm7\n\t"
+		"vpaddq  %%xmm6, %%xmm8,  %%xmm8\n\t"
+		"vpaddq  %%xmm7, %%xmm12, %%xmm12\n\t"
+		"vpmuldq %%xmm0, %%xmm3, %%xmm6\n\t"
+		"vpmuldq %%xmm1, %%xmm3, %%xmm7\n\t"
+		"vpaddq  %%xmm6, %%xmm9,  %%xmm9\n\t"
+		"vpaddq  %%xmm7, %%xmm13, %%xmm13\n\t"
+		"vpmuldq %%xmm0, %%xmm4, %%xmm6\n\t"
+		"vpmuldq %%xmm1, %%xmm4, %%xmm7\n\t"
+		"vpaddq  %%xmm6, %%xmm10, %%xmm10\n\t"
+		"vpaddq  %%xmm7, %%xmm14, %%xmm14\n\t"
+		"vpmuldq %%xmm0, %%xmm5, %%xmm6\n\t"
+		"vpmuldq %%xmm1, %%xmm5, %%xmm7\n\t"
+		"vpaddq  %%xmm6, %%xmm11, %%xmm11\n\t"
+		"vpaddq  %%xmm7, %%xmm15, %%xmm15\n\t"
+		"add $16, %[bp]\n\t"
+		"add $4, %[a0]\n\t"
+		"add $4, %[a1]\n\t"
+		"add $4, %[a2]\n\t"
+		"add $4, %[a3]\n\t"
+		"dec %[n]\n\t"
+		"jnz 1b\n\t"
+		"2:\n\t"
+		"vmovdqa %%xmm8,   0(%[ae])\n\t"
+		"vmovdqa %%xmm9,  16(%[ae])\n\t"
+		"vmovdqa %%xmm10, 32(%[ae])\n\t"
+		"vmovdqa %%xmm11, 48(%[ae])\n\t"
+		"vmovdqa %%xmm12,  0(%[ao])\n\t"
+		"vmovdqa %%xmm13, 16(%[ao])\n\t"
+		"vmovdqa %%xmm14, 32(%[ao])\n\t"
+		"vmovdqa %%xmm15, 48(%[ao])\n\t"
+		: [a0]"+r"(a0), [a1]"+r"(a1), [a2]"+r"(a2), [a3]"+r"(a3),
+		  [bp]"+r"(bPanel), [n]"+r"(kLen)
+		: [ae]"r"(accEven), [ao]"r"(accOdd)
+		: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+		  "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+		  "cc", "memory"
+	);
+}
+
+UMAT_AVX_ATTR
+inline void umat_panel_dot_1x4_avx_hw(
+	const int32_t* a0, const int32_t* bPanel, size_t kLen,
+	int64_t accEven[2], int64_t accOdd[2]) noexcept
+{
+	__asm__ volatile(
+		"vpxor %%xmm8,  %%xmm8,  %%xmm8\n\t"
+		"vpxor %%xmm12, %%xmm12, %%xmm12\n\t"
+		"test %[n], %[n]\n\t"
+		"jz 2f\n\t"
+		".p2align 4\n\t"
+		"1:\n\t"
+		"vmovdqa 0(%[bp]), %%xmm0\n\t"
+		"vpsrlq  $32, %%xmm0, %%xmm1\n\t"
+		"vmovd   0(%[a0]), %%xmm2\n\t"
+		"vpshufd $0, %%xmm2, %%xmm2\n\t"
+		"vpmuldq %%xmm0, %%xmm2, %%xmm6\n\t"
+		"vpmuldq %%xmm1, %%xmm2, %%xmm7\n\t"
+		"vpaddq  %%xmm6, %%xmm8,  %%xmm8\n\t"
+		"vpaddq  %%xmm7, %%xmm12, %%xmm12\n\t"
+		"add $16, %[bp]\n\t"
+		"add $4, %[a0]\n\t"
+		"dec %[n]\n\t"
+		"jnz 1b\n\t"
+		"2:\n\t"
+		"vmovdqa %%xmm8,  0(%[ae])\n\t"
+		"vmovdqa %%xmm12, 0(%[ao])\n\t"
+		: [a0]"+r"(a0), [bp]"+r"(bPanel), [n]"+r"(kLen)
+		: [ae]"r"(accEven), [ao]"r"(accOdd)
+		: "xmm0", "xmm1", "xmm2", "xmm6", "xmm7", "xmm8", "xmm12", "cc", "memory"
+	);
+}
+#endif  // UMAT_HAS_AVX
+
+#if UMAT_HAS_SSE42
+// 4 rows x 4 cols exact int64 dot-product panel kernel (SSE4.1/SSE4.2 128-bit inline asm).
+UMAT_SSE42_ATTR
+inline void umat_panel_dot_4x4_sse42_hw(
+	const int32_t* a0, const int32_t* a1, const int32_t* a2, const int32_t* a3,
+	const int32_t* bPanel, size_t kLen,
+	int64_t accEven[4][2], int64_t accOdd[4][2]) noexcept
+{
+	__asm__ volatile(
+		"pxor %%xmm8,  %%xmm8\n\t"
+		"pxor %%xmm9,  %%xmm9\n\t"
+		"pxor %%xmm10, %%xmm10\n\t"
+		"pxor %%xmm11, %%xmm11\n\t"
+		"pxor %%xmm12, %%xmm12\n\t"
+		"pxor %%xmm13, %%xmm13\n\t"
+		"pxor %%xmm14, %%xmm14\n\t"
+		"pxor %%xmm15, %%xmm15\n\t"
+		"test %[n], %[n]\n\t"
+		"jz 2f\n\t"
+		".p2align 4\n\t"
+		"1:\n\t"
+		"movdqa 0(%[bp]), %%xmm0\n\t"
+		"movdqa %%xmm0, %%xmm1\n\t"
+		"psrlq  $32, %%xmm1\n\t"
+		"movd   0(%[a0]), %%xmm2\n\t"
+		"pshufd $0, %%xmm2, %%xmm2\n\t"
+		"movd   0(%[a1]), %%xmm3\n\t"
+		"pshufd $0, %%xmm3, %%xmm3\n\t"
+		"movd   0(%[a2]), %%xmm4\n\t"
+		"pshufd $0, %%xmm4, %%xmm4\n\t"
+		"movd   0(%[a3]), %%xmm5\n\t"
+		"pshufd $0, %%xmm5, %%xmm5\n\t"
+		"movdqa %%xmm2, %%xmm6\n\t"
+		"pmuldq %%xmm0, %%xmm6\n\t"
+		"paddq  %%xmm6, %%xmm8\n\t"
+		"pmuldq %%xmm1, %%xmm2\n\t"
+		"paddq  %%xmm2, %%xmm12\n\t"
+		"movdqa %%xmm3, %%xmm6\n\t"
+		"pmuldq %%xmm0, %%xmm6\n\t"
+		"paddq  %%xmm6, %%xmm9\n\t"
+		"pmuldq %%xmm1, %%xmm3\n\t"
+		"paddq  %%xmm3, %%xmm13\n\t"
+		"movdqa %%xmm4, %%xmm6\n\t"
+		"pmuldq %%xmm0, %%xmm6\n\t"
+		"paddq  %%xmm6, %%xmm10\n\t"
+		"pmuldq %%xmm1, %%xmm4\n\t"
+		"paddq  %%xmm4, %%xmm14\n\t"
+		"movdqa %%xmm5, %%xmm6\n\t"
+		"pmuldq %%xmm0, %%xmm6\n\t"
+		"paddq  %%xmm6, %%xmm11\n\t"
+		"pmuldq %%xmm1, %%xmm5\n\t"
+		"paddq  %%xmm5, %%xmm15\n\t"
+		"add $16, %[bp]\n\t"
+		"add $4, %[a0]\n\t"
+		"add $4, %[a1]\n\t"
+		"add $4, %[a2]\n\t"
+		"add $4, %[a3]\n\t"
+		"dec %[n]\n\t"
+		"jnz 1b\n\t"
+		"2:\n\t"
+		"movdqa %%xmm8,   0(%[ae])\n\t"
+		"movdqa %%xmm9,  16(%[ae])\n\t"
+		"movdqa %%xmm10, 32(%[ae])\n\t"
+		"movdqa %%xmm11, 48(%[ae])\n\t"
+		"movdqa %%xmm12,  0(%[ao])\n\t"
+		"movdqa %%xmm13, 16(%[ao])\n\t"
+		"movdqa %%xmm14, 32(%[ao])\n\t"
+		"movdqa %%xmm15, 48(%[ao])\n\t"
+		: [a0]"+r"(a0), [a1]"+r"(a1), [a2]"+r"(a2), [a3]"+r"(a3),
+		  [bp]"+r"(bPanel), [n]"+r"(kLen)
+		: [ae]"r"(accEven), [ao]"r"(accOdd)
+		: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6",
+		  "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+		  "cc", "memory"
+	);
+}
+
+UMAT_SSE42_ATTR
+inline void umat_panel_dot_1x4_sse42_hw(
+	const int32_t* a0, const int32_t* bPanel, size_t kLen,
+	int64_t accEven[2], int64_t accOdd[2]) noexcept
+{
+	__asm__ volatile(
+		"pxor %%xmm8,  %%xmm8\n\t"
+		"pxor %%xmm12, %%xmm12\n\t"
+		"test %[n], %[n]\n\t"
+		"jz 2f\n\t"
+		".p2align 4\n\t"
+		"1:\n\t"
+		"movdqa 0(%[bp]), %%xmm0\n\t"
+		"movdqa %%xmm0, %%xmm1\n\t"
+		"psrlq  $32, %%xmm1\n\t"
+		"movd   0(%[a0]), %%xmm2\n\t"
+		"pshufd $0, %%xmm2, %%xmm2\n\t"
+		"movdqa %%xmm2, %%xmm6\n\t"
+		"pmuldq %%xmm0, %%xmm6\n\t"
+		"paddq  %%xmm6, %%xmm8\n\t"
+		"pmuldq %%xmm1, %%xmm2\n\t"
+		"paddq  %%xmm2, %%xmm12\n\t"
+		"add $16, %[bp]\n\t"
+		"add $4, %[a0]\n\t"
+		"dec %[n]\n\t"
+		"jnz 1b\n\t"
+		"2:\n\t"
+		"movdqa %%xmm8,  0(%[ae])\n\t"
+		"movdqa %%xmm12, 0(%[ao])\n\t"
+		: [a0]"+r"(a0), [bp]"+r"(bPanel), [n]"+r"(kLen)
+		: [ae]"r"(accEven), [ao]"r"(accOdd)
+		: "xmm0", "xmm1", "xmm2", "xmm6", "xmm8", "xmm12", "cc", "memory"
+	);
+}
+#endif  // UMAT_HAS_SSE42
+
 
 inline size_t checked_product(size_t r, size_t c)
 {
@@ -807,6 +1043,138 @@ inline void umat_tick32_matmul_wide_dispatch(
 		return;
 	}
 #endif  // UMAT_HAS_AVX2
+
+
+#if UMAT_HAS_AVX || UMAT_HAS_SSE42
+	if (
+#if UMAT_HAS_AVX
+		eff == UDecBackend::Avx ||
+#endif
+#if UMAT_HAS_SSE42
+		eff == UDecBackend::Sse42 ||
+#endif
+		false)
+	{
+		constexpr size_t PW = 4;
+		const size_t nPanels = (N + PW - 1) / PW;
+		const size_t bPanelStride = checked_product(K, PW);
+		AlignedInt32Buf fallbackPanels;
+		const int32_t* bpBase = prepackedBPanels;
+		if (bpBase == nullptr || prepackedPW != PW)
+		{
+			pack_tick_panels(bPtr, K, N, bStride, PW, fallbackPanels);
+			bpBase = fallbackPanels.data();
+		}
+
+		const bool useAvx =
+#if UMAT_HAS_AVX
+			(eff == UDecBackend::Avx);
+#else
+			false;
+#endif
+		(void)useAvx;
+
+		alignas(16) int64_t accEven4[4][2];
+		alignas(16) int64_t accOdd4[4][2];
+		alignas(16) int64_t accEven1[2];
+		alignas(16) int64_t accOdd1[2];
+		uint64_t posHi[4][PW], posLo[4][PW], negHi[4][PW], negLo[4][PW];
+
+		for (size_t p = 0; p < nPanels; ++p)
+		{
+			const size_t j0 = p * PW;
+			const size_t validC = (N - j0 < PW) ? (N - j0) : PW;
+			const int32_t* bpPanel = bpBase + p * bPanelStride;
+			size_t i = 0;
+			for (; i + 4 <= M; i += 4)
+			{
+				UMemory::zeroBytes(posHi, sizeof(posHi));
+				UMemory::zeroBytes(posLo, sizeof(posLo));
+				UMemory::zeroBytes(negHi, sizeof(negHi));
+				UMemory::zeroBytes(negLo, sizeof(negLo));
+				for (size_t k0 = 0; k0 < K; k0 += kFold)
+				{
+					const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
+#if UMAT_HAS_AVX
+					if (useAvx)
+						umat_panel_dot_4x4_avx_hw(
+							aPtr + (i + 0) * aStride + k0,
+							aPtr + (i + 1) * aStride + k0,
+							aPtr + (i + 2) * aStride + k0,
+							aPtr + (i + 3) * aStride + k0,
+							bpPanel + k0 * PW, kLen,
+							accEven4, accOdd4);
+					else
+#endif
+					{
+#if UMAT_HAS_SSE42
+						umat_panel_dot_4x4_sse42_hw(
+							aPtr + (i + 0) * aStride + k0,
+							aPtr + (i + 1) * aStride + k0,
+							aPtr + (i + 2) * aStride + k0,
+							aPtr + (i + 3) * aStride + k0,
+							bpPanel + k0 * PW, kLen,
+							accEven4, accOdd4);
+#endif
+					}
+					for (size_t r = 0; r < 4; ++r)
+					{
+						for (size_t m = 0; m < 2; ++m)
+						{
+							const size_t cEven = 2 * m;
+							const int64_t se = accEven4[r][m];
+							if (se > 0) add_u128(posHi[r][cEven], posLo[r][cEven], static_cast<uint64_t>(se));
+							else if (se < 0) add_u128(negHi[r][cEven], negLo[r][cEven], 0ULL - static_cast<uint64_t>(se));
+							const size_t cOdd = cEven + 1;
+							const int64_t so = accOdd4[r][m];
+							if (so > 0) add_u128(posHi[r][cOdd], posLo[r][cOdd], static_cast<uint64_t>(so));
+							else if (so < 0) add_u128(negHi[r][cOdd], negLo[r][cOdd], 0ULL - static_cast<uint64_t>(so));
+						}
+					}
+				}
+				for (size_t r = 0; r < 4; ++r)
+				{
+					UDecimal<6, 4>* dstRow = outData + (i + r) * N + j0;
+					for (size_t c = 0; c < validC; ++c)
+						dstRow[c] = u128_signed_to_wide64(posHi[r][c], posLo[r][c], negHi[r][c], negLo[r][c]);
+				}
+			}
+			for (; i < M; ++i)
+			{
+				uint64_t pHi[PW]{}, pLo[PW]{}, nHi[PW]{}, nLo[PW]{};
+				for (size_t k0 = 0; k0 < K; k0 += kFold)
+				{
+					const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
+#if UMAT_HAS_AVX
+					if (useAvx)
+						umat_panel_dot_1x4_avx_hw(aPtr + i * aStride + k0, bpPanel + k0 * PW, kLen, accEven1, accOdd1);
+					else
+#endif
+					{
+#if UMAT_HAS_SSE42
+						umat_panel_dot_1x4_sse42_hw(aPtr + i * aStride + k0, bpPanel + k0 * PW, kLen, accEven1, accOdd1);
+#endif
+					}
+					for (size_t m = 0; m < 2; ++m)
+					{
+						const size_t cEven = 2 * m;
+						const int64_t se = accEven1[m];
+						if (se > 0) add_u128(pHi[cEven], pLo[cEven], static_cast<uint64_t>(se));
+						else if (se < 0) add_u128(nHi[cEven], nLo[cEven], 0ULL - static_cast<uint64_t>(se));
+						const size_t cOdd = cEven + 1;
+						const int64_t so = accOdd1[m];
+						if (so > 0) add_u128(pHi[cOdd], pLo[cOdd], static_cast<uint64_t>(so));
+						else if (so < 0) add_u128(nHi[cOdd], nLo[cOdd], 0ULL - static_cast<uint64_t>(so));
+					}
+				}
+				UDecimal<6, 4>* dstRow = outData + i * N + j0;
+				for (size_t c = 0; c < validC; ++c)
+					dstRow[c] = u128_signed_to_wide64(pHi[c], pLo[c], nHi[c], nLo[c]);
+			}
+		}
+		return;
+	}
+#endif  // UMAT_HAS_AVX || UMAT_HAS_SSE42
 
 	// Scalar / NEON fallback: reads aligned ticks directly with zero unpack.
 	(void)eff;
@@ -1576,6 +1944,28 @@ public:
 				return;
 			}
 #endif  // UMAT_HAS_AVX2
+#if UMAT_HAS_AVX || UMAT_HAS_SSE42
+			if (
+#if UMAT_HAS_AVX
+				eff == UDecBackend::Avx ||
+#endif
+#if UMAT_HAS_SSE42
+				eff == UDecBackend::Sse42 ||
+#endif
+				false)
+			{
+				const size_t aSize = checkedProduct(M, K);
+				const size_t bSize = checkedProduct(K, N);
+				umat_detail::AlignedInt32Buf aTicks(aSize);
+				umat_detail::AlignedInt32Buf bTicks(bSize);
+				udec2_to_ticks_batch(data_.data(), aTicks.data(), aSize);
+				udec2_to_ticks_batch(rhs.data_.data(), bTicks.data(), bSize);
+				umat_detail::umat_tick32_matmul_wide_dispatch(
+					aTicks.data(), K, bTicks.data(), N,
+					nullptr, 0, outData, M, K, N);
+				return;
+			}
+#endif  // UMAT_HAS_AVX || UMAT_HAS_SSE42
 
 			// Pre-unpacked contiguous tick fallback for Scalar / NEON.
 			(void)eff;
@@ -2357,6 +2747,12 @@ public:
 #if UMAT_HAS_AVX2
 		if (pw == 0 && eff == UDecBackend::Avx2) pw = 8;
 #endif
+#if UMAT_HAS_AVX
+		if (pw == 0 && eff == UDecBackend::Avx) pw = 4;
+#endif
+#if UMAT_HAS_SSE42
+		if (pw == 0 && eff == UDecBackend::Sse42) pw = 4;
+#endif
 		(void)eff;
 		if (pw == 0)
 		{
@@ -2505,6 +2901,18 @@ inline UMatrixTick32 UMatrix<L, R>::freeze(bool packAsRhs) const
 #endif
 #ifdef UMAT_AVX2_ATTR
 #  undef UMAT_AVX2_ATTR
+#endif
+#ifdef UMAT_HAS_AVX
+#  undef UMAT_HAS_AVX
+#endif
+#ifdef UMAT_AVX_ATTR
+#  undef UMAT_AVX_ATTR
+#endif
+#ifdef UMAT_HAS_SSE42
+#  undef UMAT_HAS_SSE42
+#endif
+#ifdef UMAT_SSE42_ATTR
+#  undef UMAT_SSE42_ATTR
 #endif
 
 #endif  // UDECIMAL_INCLUDE_UMATRIX_H_

@@ -181,8 +181,8 @@ static void testMatMulAndMatVecParity()
         {9, 513, 33},
         {16, 64, 16}
     }};
-    const std::array<UDecBackend, 3> backends = {
-        UDecBackend::Scalar, UDecBackend::Avx2, UDecBackend::Avx512
+    const std::array<UDecBackend, 5> backends = {
+        UDecBackend::Scalar, UDecBackend::Sse42, UDecBackend::Avx, UDecBackend::Avx2, UDecBackend::Avx512
     };
 
     for (const Shape& sh : shapes)
@@ -278,8 +278,8 @@ static void testExtremeCancellation20002()
         for (size_t j = 0; j < 17; ++j)
             B(k, j) = maxPos;
 
-    const std::array<UDecBackend, 3> backends = {
-        UDecBackend::Scalar, UDecBackend::Avx2, UDecBackend::Avx512
+    const std::array<UDecBackend, 5> backends = {
+        UDecBackend::Scalar, UDecBackend::Sse42, UDecBackend::Avx, UDecBackend::Avx2, UDecBackend::Avx512
     };
     const UDecimal<6, 4> zero{};
     for (UDecBackend b : backends)
@@ -324,8 +324,8 @@ static void testRound5StaleRhsCache()
     for (size_t i = 0; i < A.size(); ++i) A.data()[i] = randUdec(seed);
     for (size_t i = 0; i < B.size(); ++i) B.data()[i] = randUdec(seed);
 
-    const std::array<UDecBackend, 3> backends = {
-        UDecBackend::Scalar, UDecBackend::Avx2, UDecBackend::Avx512
+    const std::array<UDecBackend, 5> backends = {
+        UDecBackend::Scalar, UDecBackend::Sse42, UDecBackend::Avx, UDecBackend::Avx2, UDecBackend::Avx512
     };
 
     auto reference = [&](const UMatrix<2, 2>& rhs) {
