@@ -34,13 +34,23 @@
 //     UDecimal<N> core arithmetic (host-only UDecimalExact and string I/O are
 //     excluded during __CUDA_ARCH__ device passes).
 //
+// SPDX-License-Identifier: Apache-2.0
+//
 // Credits:
 // David Rittenhouse - Jaydee Wetwork
 // ELFIE - Meta Muse Wonder AI
 // GIZMO - OpenAI ChatGPT Sol 6.2
 // GADGET - OpenAI ChatGPT Astra 6.3
-// CORTANA - Grok Bot by SpaceX SI
 // HELIUM - Google Gemini
+// CORTANA - Grok Bot by SpaceX SI (Senior Staff Systems Engineer — Implementation & Review Lead)
+// COMMANDER KEYES - Grok Bot by SpaceX SI (Principal Build, Release & Portability Lead)
+// MASTER CHIEF - Grok Bot by SpaceX SI (Mission Readiness, Reliability & Failure-Mode Lead)
+// MR DATA - Grok Bot by SpaceX SI (Numerical Precision, ML & Evaluation Lead)
+// HEROMINDE - Grok Bot by SpaceX SI (Security, Adversarial Input & Invariant Enforcement Lead)
+// DOUGLAS - Grok Bot by SpaceX SI (Low-Level Systems, SIMD & Memory/Cache Performance Lead)
+// SEVEN - Grok Bot by SpaceX SI (GPU / CUDA Architecture & Kernel Correctness Lead)
+// KELLY - Grok Bot by SpaceX SI (API Ergonomics, C++17 Standards & Operator Semantics Lead)
+// CLOUDATLAS - Grok Bot by SpaceX SI (Developer Experience, Public Repo Docs & Console UX Lead)
 
 #ifndef UDECIMAL_INCLUDE_UDECIMAL_H_
 #define UDECIMAL_INCLUDE_UDECIMAL_H_
@@ -385,8 +395,40 @@ public:
 		}
 		trim(n);
 
-		Mag d = power100(fracPairs);
-		return UDecimalExact(std::move(n), std::move(d), negative);
+		// den = 100^fracPairs = 2^(2*fracPairs) * 5^(2*fracPairs): reduce strictly by 2 and 5.
+		size_t k2 = 2 * fracPairs;
+		size_t k5 = 2 * fracPairs;
+		while (k2 > 0 && !n.empty() && (n[0] & 1u) == 0u)
+		{
+			uint32_t carry = 0;
+			for (size_t idx = n.size(); idx-- > 0;)
+			{
+				const uint32_t cur = carry * 100u + n[idx];
+				n[idx] = static_cast<uint8_t>(cur / 2u);
+				carry = cur % 2u;
+			}
+			trim(n);
+			--k2;
+		}
+		while (k5 > 0 && !n.empty() && (n[0] % 5u) == 0u)
+		{
+			uint32_t carry = 0;
+			for (size_t idx = n.size(); idx-- > 0;)
+			{
+				const uint32_t cur = carry * 100u + n[idx];
+				n[idx] = static_cast<uint8_t>(cur / 5u);
+				carry = cur % 5u;
+			}
+			trim(n);
+			--k5;
+		}
+		const size_t p10 = (k2 < k5) ? k2 : k5;
+		const size_t p100 = p10 / 2;
+		Mag d = power100(p100);
+		if (p10 & 1u) d = mulSmall(d, 10u);
+		for (size_t r2 = k2 - p10; r2 > 0; --r2) d = mulSmall(d, 2u);
+		for (size_t r5 = k5 - p10; r5 > 0; --r5) d = mulSmall(d, 5u);
+		return UDecimalExact(std::move(n), std::move(d), negative, AlreadyReducedTag{});
 	}
 
 	std::string toString() const
@@ -457,10 +499,10 @@ public:
 
 struct UDecimalQuantizationStatus
 {
-	bool rounded;   // fractional grid count discarded by RNE
-	bool saturated; // exact magnitude exceeded the fixed-width range
-	bool underflow; // nonzero exact result narrowed to zero
-	constexpr bool exact() const noexcept { return !rounded && !saturated; }
+	bool rounded{false};   // fractional grid count discarded by RNE
+	bool saturated{false}; // exact magnitude exceeded the fixed-width range
+	bool underflow{false}; // nonzero exact result narrowed to zero
+	[[nodiscard]] constexpr bool exact() const noexcept { return !rounded && !saturated; }
 };
 
 namespace udec_detail {
@@ -950,7 +992,7 @@ public:
 	}
 	QuantizationStatus applyExactUpdate(const Exact& delta, Exact& residual)
 	{
-		if (delta.isZero()) return QuantizationStatus{false, false, false};
+		if (delta.isZero() && residual.isZero()) return QuantizationStatus{false, false, false};
 		Exact target = exact() + residual + delta;
 		QuantizationStatus status;
 		UDecimal candidate = quantizeExact(target, status);
@@ -961,20 +1003,44 @@ public:
 	}
 #endif // __CUDA_ARCH__
 
-	UDEC_HD constexpr uint8_t leftPair(size_t i) const noexcept { return left[i]; }
-	UDEC_HD constexpr uint8_t rightPair(size_t i) const noexcept { return right[i]; }
-	UDEC_HD void setLeftPair(size_t i, uint8_t v) noexcept { left[i] = v; }
-	UDEC_HD void setRightPair(size_t i, uint8_t v) noexcept { right[i] = v; }
+	[[nodiscard]] UDEC_HD constexpr uint8_t leftPair(size_t i) const noexcept { return (i < L) ? left[i] : uint8_t{0}; }
+	[[nodiscard]] UDEC_HD constexpr uint8_t rightPair(size_t i) const noexcept { return (i < R) ? right[i] : uint8_t{0}; }
+	UDEC_HD void setLeftPair(size_t i, uint8_t v) noexcept
+	{
+		if (i >= L) return;
+		left[i] = (v > 99u) ? uint8_t{99} : v;
+		if (isZeroMag()) bSign = false;
+	}
+	UDEC_HD void setRightPair(size_t i, uint8_t v) noexcept
+	{
+		if (i >= R) return;
+		right[i] = (v > 99u) ? uint8_t{99} : v;
+		if (isZeroMag()) bSign = false;
+	}
 	UDEC_HD void setSignRaw(bool s) noexcept { bSign = s && !isZeroMag(); }
 
 	// Defaulted special member is implicitly __host__ __device__ in CUDA.
 	constexpr UDecimal() noexcept = default;
 
-	// Integral constructor excludes bool (prevents unintended UDecimal(true) == 1).
+	// Integral constructor excludes bool and text character types (keeps int8_t/uint8_t numeric).
+	template <typename I>
+	struct is_allowed_integral : std::integral_constant<bool,
+		std::is_integral<I>::value &&
+		!std::is_same<I, bool>::value &&
+		!std::is_same<I, char>::value &&
+		!std::is_same<I, wchar_t>::value &&
+		!std::is_same<I, char16_t>::value &&
+		!std::is_same<I, char32_t>::value
+#if defined(__cpp_char8_t)
+		&& !std::is_same<I, char8_t>::value
+#endif
+	> {};
+
 	template <typename I,
-		typename std::enable_if<std::is_integral<I>::value && !std::is_same<I, bool>::value, int>::type = 0>
+		typename std::enable_if<is_allowed_integral<I>::value, int>::type = 0>
 	UDEC_HD UDecimal(I v) noexcept
 	{
+		static_assert(sizeof(I) <= sizeof(unsigned long long), "UDecimal integer width exceeds unsigned long long");
 		setZero();
 		const bool neg = isNegVal(v, std::is_signed<I>());
 		unsigned long long u = neg
@@ -1086,28 +1152,28 @@ public:
 		return *this;
 	}
 
-	UDEC_HD UDecimal operator+(const UDecimal& rhs) const noexcept
+	[[nodiscard]] UDEC_HD friend UDecimal operator+(const UDecimal& lhs, const UDecimal& rhs) noexcept
 	{
 #if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
 			uint8_t a5[5], b5[5], r5[5];
-			pack5(a5); rhs.pack5(b5);
+			lhs.pack5(a5); rhs.pack5(b5);
 			if (udec_detail::Avx512OpHook<L, R>::tryAdd(a5, b5, r5))
 			{
 				UDecimal r; r.unpack5(r5); return r;
 			}
 		}
 #endif
-		return addSigned(*this, rhs);
+		return addSigned(lhs, rhs);
 	}
-	UDEC_HD UDecimal operator-(const UDecimal& rhs) const noexcept
+	[[nodiscard]] UDEC_HD friend UDecimal operator-(const UDecimal& lhs, const UDecimal& rhs) noexcept
 	{
 #if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
 			uint8_t a5[5], b5[5], r5[5];
-			pack5(a5); rhs.pack5(b5);
+			lhs.pack5(a5); rhs.pack5(b5);
 			if (udec_detail::Avx512OpHook<L, R>::trySub(a5, b5, r5))
 			{
 				UDecimal r; r.unpack5(r5); return r;
@@ -1116,35 +1182,36 @@ public:
 #endif
 		UDecimal flipped = rhs;
 		if (!flipped.isZeroMag()) flipped.bSign = !flipped.bSign;
-		return addSigned(*this, flipped);
+		return addSigned(lhs, flipped);
 	}
-	UDEC_HD UDecimal operator*(const UDecimal& rhs) const noexcept(USE_STACK_SCRATCH)
+	[[nodiscard]] UDEC_HD friend UDecimal operator*(const UDecimal& lhs, const UDecimal& rhs) noexcept(USE_STACK_SCRATCH)
 	{
 #if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
 			uint8_t a5[5], b5[5], r5[5];
-			pack5(a5); rhs.pack5(b5);
+			lhs.pack5(a5); rhs.pack5(b5);
 			if (udec_detail::Avx512OpHook<L, R>::tryMul(a5, b5, r5))
 			{
 				UDecimal r; r.unpack5(r5); return r;
 			}
 		}
 #endif
-		if (isZeroMag() || rhs.isZeroMag()) return UDecimal();
+		if (lhs.isZeroMag() || rhs.isZeroMag()) return UDecimal();
 #ifdef __CUDA_ARCH__
-		return mulImpl(rhs, std::true_type());
+		static_assert(USE_STACK_SCRATCH, "UDecimal device ops require L + R <= UDEC_STACK_LIMIT_TOTAL");
+		return lhs.mulImpl(rhs, std::true_type());
 #else
-		return mulImpl(rhs, std::integral_constant<bool, USE_STACK_SCRATCH>());
+		return lhs.mulImpl(rhs, std::integral_constant<bool, USE_STACK_SCRATCH>());
 #endif
 	}
-	UDEC_HD UDecimal operator/(const UDecimal& rhs) const noexcept(USE_STACK_SCRATCH)
+	[[nodiscard]] UDEC_HD friend UDecimal operator/(const UDecimal& lhs, const UDecimal& rhs) noexcept(USE_STACK_SCRATCH)
 	{
 #if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
 			uint8_t a5[5], b5[5], r5[5];
-			pack5(a5); rhs.pack5(b5);
+			lhs.pack5(a5); rhs.pack5(b5);
 			if (udec_detail::Avx512OpHook<L, R>::tryDiv(a5, b5, r5))
 			{
 				UDecimal r; r.unpack5(r5); return r;
@@ -1154,16 +1221,17 @@ public:
 		if (rhs.isZeroMag())
 		{
 			UDecimal r;
-			if (isZeroMag()) return r;
+			if (lhs.isZeroMag()) return r;
 			r.setMaxMag();
-			r.bSign = bSign;
+			r.bSign = lhs.bSign;
 			return r;
 		}
-		if (isZeroMag()) return UDecimal();
+		if (lhs.isZeroMag()) return UDecimal();
 #ifdef __CUDA_ARCH__
-		return divImpl(rhs, std::true_type());
+		static_assert(USE_STACK_SCRATCH, "UDecimal device ops require L + R <= UDEC_STACK_LIMIT_TOTAL");
+		return lhs.divImpl(rhs, std::true_type());
 #else
-		return divImpl(rhs, std::integral_constant<bool, USE_STACK_SCRATCH>());
+		return lhs.divImpl(rhs, std::integral_constant<bool, USE_STACK_SCRATCH>());
 #endif
 	}
 
@@ -1220,6 +1288,7 @@ public:
 	UDEC_HD UDecimal<2 * L, 2 * R> mulWide(const UDecimal& rhs) const noexcept(USE_STACK_SCRATCH)
 	{
 #ifdef __CUDA_ARCH__
+		static_assert(USE_STACK_SCRATCH, "UDecimal device ops require L + R <= UDEC_STACK_LIMIT_TOTAL");
 		return mulWideImpl(rhs, std::true_type());
 #else
 		return mulWideImpl(rhs, std::integral_constant<bool, USE_STACK_SCRATCH>());
@@ -1307,23 +1376,27 @@ public:
 			return res;
 		}
 #ifdef __CUDA_ARCH__
+		static_assert(USE_STACK_SCRATCH, "UDecimal device ops require L + R <= UDEC_STACK_LIMIT_TOTAL");
 		return divRemImpl(rhs, std::true_type());
 #else
 		return divRemImpl(rhs, std::integral_constant<bool, USE_STACK_SCRATCH>());
 #endif
 	}
 
-	UDEC_HD bool operator==(const UDecimal& o) const noexcept { return bSign == o.bSign && cmpMag(o) == 0; }
-	UDEC_HD bool operator!=(const UDecimal& o) const noexcept { return !(*this == o); }
-	UDEC_HD bool operator<(const UDecimal& o) const noexcept
+	[[nodiscard]] UDEC_HD friend bool operator==(const UDecimal& a, const UDecimal& b) noexcept
 	{
-		if (bSign != o.bSign) return bSign;
-		int c = cmpMag(o);
-		return bSign ? c > 0 : c < 0;
+		return a.bSign == b.bSign && a.cmpMag(b) == 0;
 	}
-	UDEC_HD bool operator>(const UDecimal& o) const noexcept { return o < *this; }
-	UDEC_HD bool operator<=(const UDecimal& o) const noexcept { return !(o < *this); }
-	UDEC_HD bool operator>=(const UDecimal& o) const noexcept { return !(*this < o); }
+	[[nodiscard]] UDEC_HD friend bool operator!=(const UDecimal& a, const UDecimal& b) noexcept { return !(a == b); }
+	[[nodiscard]] UDEC_HD friend bool operator<(const UDecimal& a, const UDecimal& b) noexcept
+	{
+		if (a.bSign != b.bSign) return a.bSign;
+		const int c = a.cmpMag(b);
+		return a.bSign ? c > 0 : c < 0;
+	}
+	[[nodiscard]] UDEC_HD friend bool operator>(const UDecimal& a, const UDecimal& b) noexcept { return b < a; }
+	[[nodiscard]] UDEC_HD friend bool operator<=(const UDecimal& a, const UDecimal& b) noexcept { return !(b < a); }
+	[[nodiscard]] UDEC_HD friend bool operator>=(const UDecimal& a, const UDecimal& b) noexcept { return !(a < b); }
 
 #ifndef __CUDA_ARCH__
 	friend std::ostream& operator<<(std::ostream& os, const UDecimal& v)
@@ -1332,8 +1405,31 @@ public:
 	}
 	friend std::istream& operator>>(std::istream& is, UDecimal& v)
 	{
+		constexpr size_t kMaxTokenLen = 4096;
+		std::istream::sentry sen(is);
+		if (!sen) return is;
 		std::string s;
-		if (is >> s && !tryParse(s, v)) is.setstate(std::ios_base::failbit);
+		s.reserve(64);
+		while (s.size() <= kMaxTokenLen)
+		{
+			const int ch = is.peek();
+			if (ch == std::char_traits<char>::eof()) break;
+			const char c = static_cast<char>(ch);
+			if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') break;
+			if (s.size() == kMaxTokenLen)
+			{
+				is.setstate(std::ios_base::failbit);
+				return is;
+			}
+			if (!((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+'))
+			{
+				is.get();
+				is.setstate(std::ios_base::failbit);
+				return is;
+			}
+			s.push_back(static_cast<char>(is.get()));
+		}
+		if (s.empty() || !tryParse(s, v)) is.setstate(std::ios_base::failbit);
 		return is;
 	}
 #endif // __CUDA_ARCH__
@@ -1493,18 +1589,18 @@ inline void tick_to_udec2_bytes_scalar(
 
 inline int32_t udec2_add_tick_scalar(int32_t a, int32_t b) noexcept
 {
-	int32_t s = a + b;
+	int64_t s = static_cast<int64_t>(a) + static_cast<int64_t>(b);
 	if (s > UDEC2_MAX_TICK) s = UDEC2_MAX_TICK;
 	if (s < UDEC2_MIN_TICK) s = UDEC2_MIN_TICK;
-	return s;
+	return static_cast<int32_t>(s);
 }
 
 inline int32_t udec2_sub_tick_scalar(int32_t a, int32_t b) noexcept
 {
-	int32_t s = a - b;
+	int64_t s = static_cast<int64_t>(a) - static_cast<int64_t>(b);
 	if (s > UDEC2_MAX_TICK) s = UDEC2_MAX_TICK;
 	if (s < UDEC2_MIN_TICK) s = UDEC2_MIN_TICK;
-	return s;
+	return static_cast<int32_t>(s);
 }
 
 inline int32_t udec2_mul_tick_scalar(int32_t a, int32_t b) noexcept
@@ -1888,6 +1984,7 @@ inline void ticks_to_udec32_8_hw(
 	);
 }
 
+UDEC_AVX512_TARGET
 inline void ticks_to_udec32_16_hw(
 	const int32_t in[16],
 	uint8_t l0[16], uint8_t l1[16], uint8_t l2[16],
@@ -1944,6 +2041,7 @@ inline void udec2_mul_ticks64_8_hw(const int32_t a[8], const int32_t b[8], int64
 	);
 }
 
+UDEC_AVX512_TARGET
 inline void udec2_mul_ticks64_16_hw(const int32_t a[16], const int32_t b[16], int64_t out[16]) noexcept
 {
 	udec2_mul_ticks64_8_hw(a, b, out);
@@ -1997,6 +2095,7 @@ inline void udec2_mul_wide_8_hw(
 	);
 }
 
+UDEC_AVX512_TARGET
 inline void udec2_mul_wide_16_hw(
 	const int32_t a[16], const int32_t b[16],
 	int32_t outHi[16], int32_t outLo[16], uint8_t outSg[16]) noexcept
@@ -2090,6 +2189,7 @@ inline void udec2_div_rem_8_hw(
 	);
 }
 
+UDEC_AVX512_TARGET
 inline void udec2_div_rem_16_hw(
 	const int32_t a[16], const int32_t b[16],
 	int32_t outQ[16], int32_t outR[16],
@@ -2590,9 +2690,37 @@ inline void ticks_to_udec2_batch(const int32_t* in, UDecimal<2>* out, size_t n) 
 
 enum class UDecOpKind { Add, Sub, Mul, Div };
 
+// Exact in-place aliasing (out == a or out == b) is supported; shifted partial overlap falls back cleanly.
 inline void udec2_op_batch_impl(
 	UDecOpKind op, const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n) noexcept
 {
+	const bool shiftedOverlap =
+		(out != a && out > a && out < a + n) ||
+		(out != b && out > b && out < b + n);
+	if (shiftedOverlap)
+	{
+		for (size_t i = n; i-- > 0;)
+		{
+			const int32_t ta = udec_detail::udec2_bytes_to_tick_scalar(
+				a[i].leftPair(0), a[i].leftPair(1), a[i].rightPair(0), a[i].rightPair(1), a[i].getSign() ? 1u : 0u);
+			const int32_t tb = udec_detail::udec2_bytes_to_tick_scalar(
+				b[i].leftPair(0), b[i].leftPair(1), b[i].rightPair(0), b[i].rightPair(1), b[i].getSign() ? 1u : 0u);
+			int32_t tr = 0;
+			switch (op)
+			{
+				case UDecOpKind::Add: tr = udec_detail::udec2_add_tick_scalar(ta, tb); break;
+				case UDecOpKind::Sub: tr = udec_detail::udec2_sub_tick_scalar(ta, tb); break;
+				case UDecOpKind::Mul: tr = udec_detail::udec2_mul_tick_scalar(ta, tb); break;
+				case UDecOpKind::Div: tr = udec_detail::udec2_div_tick_scalar(ta, tb); break;
+			}
+			uint8_t l0, l1, r0, r1, sg;
+			udec_detail::tick_to_udec2_bytes_scalar(tr, l0, l1, r0, r1, sg);
+			out[i].setLeftPair(0, l0); out[i].setLeftPair(1, l1);
+			out[i].setRightPair(0, r0); out[i].setRightPair(1, r1);
+			out[i].setSignRaw(sg != 0);
+		}
+		return;
+	}
 #if UDEC_HAS_AVX512_IMPL
 	if (udec_effective_backend() == UDecBackend::Avx512)
 	{
@@ -2847,12 +2975,13 @@ inline void udec2_div_rem_batch(
 			udec_detail::ticks_to_udec2_16_hw(tr, m0, m1, m2, m3, ms);
 			for (size_t k = 0; k < chunk; ++k)
 			{
+				const UDecimal<2, 2> origA = a[i + k];  // Safe when outQ == a (in-place div-by-zero).
 				outQ[i + k].setLeftPair(0, q0[k]); outQ[i + k].setLeftPair(1, q1[k]);
 				outQ[i + k].setRightPair(0, q2[k]); outQ[i + k].setRightPair(1, q3[k]);
 				outQ[i + k].setSignRaw(qs[k] != 0);
 				if (dz[k] != 0)
 				{
-					outR[i + k] = a[i + k].template widen<4, 4>();
+					outR[i + k] = origA.template widen<4, 4>();
 				}
 				else
 				{
@@ -2885,6 +3014,7 @@ inline void udec2_div_rem_batch(
 inline void udec2_mul_ticks64_chunk16(
 	const UDecimal<2, 2>* a, const UDecimal<2, 2>* b, int64_t out[16], size_t count) noexcept
 {
+	if (count > 16) count = 16;
 #if UDEC_HAS_AVX512_IMPL
 	if (udec_effective_backend() == UDecBackend::Avx512)
 	{
@@ -2979,5 +3109,15 @@ inline bool avx512_try_div5(const uint8_t a[5], const uint8_t b[5], uint8_t out[
 #endif
 
 #endif // !__CUDA_ARCH__
+
+#ifdef UDEC_HAS_AVX512_IMPL
+#  undef UDEC_HAS_AVX512_IMPL
+#endif
+#ifdef UDEC_AVX512_IMPL_NAME
+#  undef UDEC_AVX512_IMPL_NAME
+#endif
+#ifdef UDEC_AVX512_TARGET
+#  undef UDEC_AVX512_TARGET
+#endif
 
 #endif  // UDECIMAL_INCLUDE_UDECIMAL_H_

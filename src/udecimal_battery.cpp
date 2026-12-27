@@ -10,13 +10,23 @@
 //   --test-large-n                Run UDecimal<20000> multiply & divide stack check
 //   --avx512-count <N>            Batch parity count for Section [6] (default: 100000)
 //
+// SPDX-License-Identifier: Apache-2.0
+//
 // Credits:
 // David Rittenhouse - Jaydee Wetwork
 // ELFIE - Meta Muse Wonder AI
 // GIZMO - OpenAI ChatGPT Sol 6.2
 // GADGET - OpenAI ChatGPT Astra 6.3
-// CORTANA - Grok Bot by SpaceX SI
 // HELIUM - Google Gemini
+// CORTANA - Grok Bot by SpaceX SI (Senior Staff Systems Engineer — Implementation & Review Lead)
+// COMMANDER KEYES - Grok Bot by SpaceX SI (Principal Build, Release & Portability Lead)
+// MASTER CHIEF - Grok Bot by SpaceX SI (Mission Readiness, Reliability & Failure-Mode Lead)
+// MR DATA - Grok Bot by SpaceX SI (Numerical Precision, ML & Evaluation Lead)
+// HEROMINDE - Grok Bot by SpaceX SI (Security, Adversarial Input & Invariant Enforcement Lead)
+// DOUGLAS - Grok Bot by SpaceX SI (Low-Level Systems, SIMD & Memory/Cache Performance Lead)
+// SEVEN - Grok Bot by SpaceX SI (GPU / CUDA Architecture & Kernel Correctness Lead)
+// KELLY - Grok Bot by SpaceX SI (API Ergonomics, C++17 Standards & Operator Semantics Lead)
+// CLOUDATLAS - Grok Bot by SpaceX SI (Developer Experience, Public Repo Docs & Console UX Lead)
 
 #include "UDecimal.h"
 #include "UMatrix.h"
@@ -1936,36 +1946,38 @@ static std::string runLosslessSuite(long& lc, long& lf)
 static bool runLargeNProbe()
 {
 	const size_t BIG = 20000;
-	UDecimal<BIG> a("12.5"), b("2.5");
-	UDecimal<BIG> prod = a * b;
-	UDecimal<BIG> quot = a / b;
-	bool ok = (prod.leftPair(BIG - 1) == 31 && prod.rightPair(0) == 25 && !prod.getSign())
-		&& (quot.leftPair(BIG - 1) == 5 && quot.rightPair(0) == 0 && !quot.getSign());
+	auto a = std::make_unique<UDecimal<BIG>>("12.5");
+	auto b = std::make_unique<UDecimal<BIG>>("2.5");
+	auto prod = std::make_unique<UDecimal<BIG>>((*a) * (*b));
+	auto quot = std::make_unique<UDecimal<BIG>>((*a) / (*b));
+	bool ok = (prod->leftPair(BIG - 1) == 31 && prod->rightPair(0) == 25 && !prod->getSign())
+		&& (quot->leftPair(BIG - 1) == 5 && quot->rightPair(0) == 0 && !quot->getSign());
 	for (size_t i = 0; i + 1 < BIG; ++i)
-		if (prod.leftPair(i) != 0 || quot.leftPair(i) != 0) ok = false;
+		if (prod->leftPair(i) != 0 || quot->leftPair(i) != 0) ok = false;
 	for (size_t i = 1; i < BIG; ++i)
-		if (prod.rightPair(i) != 0 || quot.rightPair(i) != 0) ok = false;
+		if (prod->rightPair(i) != 0 || quot->rightPair(i) != 0) ok = false;
 	const size_t AL = 1000, AR = 5000;
-	UDecimal<AL, AR> aa("12.5"), ab("2.5");
-	UDecimal<AL, AR> ap = aa * ab;
-	UDecimal<AL, AR> aq = aa / ab;
-	bool aok = (ap.leftPair(AL - 1) == 31 && ap.rightPair(0) == 25 && !ap.getSign())
-		&& (aq.leftPair(AL - 1) == 5 && aq.rightPair(0) == 0 && !aq.getSign());
+	auto aa = std::make_unique<UDecimal<AL, AR>>("12.5");
+	auto ab = std::make_unique<UDecimal<AL, AR>>("2.5");
+	auto ap = std::make_unique<UDecimal<AL, AR>>((*aa) * (*ab));
+	auto aq = std::make_unique<UDecimal<AL, AR>>((*aa) / (*ab));
+	bool aok = (ap->leftPair(AL - 1) == 31 && ap->rightPair(0) == 25 && !ap->getSign())
+		&& (aq->leftPair(AL - 1) == 5 && aq->rightPair(0) == 0 && !aq->getSign());
 	for (size_t i = 0; i + 1 < AL; ++i)
-		if (ap.leftPair(i) != 0 || aq.leftPair(i) != 0) aok = false;
+		if (ap->leftPair(i) != 0 || aq->leftPair(i) != 0) aok = false;
 	for (size_t i = 1; i < AR; ++i)
-		if (ap.rightPair(i) != 0 || aq.rightPair(i) != 0) aok = false;
+		if (ap->rightPair(i) != 0 || aq->rightPair(i) != 0) aok = false;
 	ok = ok && aok;
 	if (!quietHash)
 	{
 		std::printf("  [%s] UDecimal<20000>(\"12.5\") * UDecimal<20000>(\"2.5\") = %u.%02u...00 (heap scratch)\n",
-			ok ? "PASS" : "FAIL", static_cast<unsigned>(prod.leftPair(BIG - 1)), static_cast<unsigned>(prod.rightPair(0)));
+			ok ? "PASS" : "FAIL", static_cast<unsigned>(prod->leftPair(BIG - 1)), static_cast<unsigned>(prod->rightPair(0)));
 		std::printf("  [%s] UDecimal<20000>(\"12.5\") / UDecimal<20000>(\"2.5\") = %u.%02u...00 (heap scratch)\n",
-			ok ? "PASS" : "FAIL", static_cast<unsigned>(quot.leftPair(BIG - 1)), static_cast<unsigned>(quot.rightPair(0)));
+			ok ? "PASS" : "FAIL", static_cast<unsigned>(quot->leftPair(BIG - 1)), static_cast<unsigned>(quot->rightPair(0)));
 		std::printf("  [%s] UDecimal<1000,5000>(\"12.5\") * / UDecimal<1000,5000>(\"2.5\") = %u.%02u / %u.%02u (heap scratch)\n",
 			aok ? "PASS" : "FAIL",
-			static_cast<unsigned>(ap.leftPair(AL - 1)), static_cast<unsigned>(ap.rightPair(0)),
-			static_cast<unsigned>(aq.leftPair(AL - 1)), static_cast<unsigned>(aq.rightPair(0)));
+			static_cast<unsigned>(ap->leftPair(AL - 1)), static_cast<unsigned>(ap->rightPair(0)),
+			static_cast<unsigned>(aq->leftPair(AL - 1)), static_cast<unsigned>(aq->rightPair(0)));
 	}
 	return ok;
 }
@@ -1980,12 +1992,22 @@ int main(int argc, char** argv)
 	for (int i = 1; i < argc; ++i)
 	{
 		std::string arg = argv[i];
-		if (arg == "--quiet-hash") quietHash = true;
+		if (arg == "--help" || arg == "-h")
+		{
+			std::printf("Usage: udecimal_battery [--quiet-hash] [--test-large-n] [--backend auto|scalar|avx512] [--avx512-count N] [--dump FILE] [--cases FILE]\n");
+			return 0;
+		}
+		else if (arg == "--quiet-hash") quietHash = true;
 		else if (arg == "--test-large-n") doLargeN = true;
 		else if (arg == "--dump" && i + 1 < argc) dumpPath = argv[++i];
 		else if (arg == "--cases" && i + 1 < argc) casesPath = argv[++i];
 		else if (arg == "--backend" && i + 1 < argc) reqBackend = argv[++i];
 		else if (arg == "--avx512-count" && i + 1 < argc) avxCount = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+		else
+		{
+			std::fprintf(stderr, "Unknown or incomplete argument: %s\n", arg.c_str());
+			return 2;
+		}
 	}
 
 	if (reqBackend == "scalar") udec_set_backend(UDecBackend::Scalar);
@@ -2173,5 +2195,43 @@ int main(int argc, char** argv)
 		std::printf("UMATRIX_SHA256=%s\n", umatrixHash.c_str());
 		std::printf("LOSSLESS_SHA256=%s\n", losslessHash.c_str());
 	}
+		// P0/P1 hardening regression checks (hidden friends, overflow guard, aliasing, bounded >>, 2/5 reduction).
+	{
+		const UDecimal<2> ha("2.50");
+		bool hok = ((1 + ha) == UDecimal<2>("3.50")) && (1 < ha) && (ha > 2) && ((5 - ha) == ha);
+		UMatrix<2, 2> hm(2, 2);
+		hm(0, 0) = UDecimal<2>("1.00"); hm(0, 1) = UDecimal<2>("2.00");
+		hm(1, 0) = UDecimal<2>("3.00"); hm(1, 1) = UDecimal<2>("4.00");
+		const UMatrix<2, 2> sm = 2 * hm;
+		hok = hok && (sm(1, 1) == UDecimal<2>("8.00"));
+		hm.scaleInto(hm(0, 1), hm);
+		hok = hok && (hm(0, 0) == UDecimal<2>("2.00")) && (hm(1, 1) == UDecimal<2>("8.00"));
+		bool caughtLen = false;
+		try {
+			UMatrix<2, 2> bad(std::numeric_limits<size_t>::max() / 2 + 1, 2);
+			(void)bad;
+		} catch (const std::length_error&) { caughtLen = true; }
+		hok = hok && caughtLen;
+		UDecimal<2> dq[2] = { UDecimal<2>("12.34"), UDecimal<2>("5.00") };
+		UDecimal<2> dd[2] = { UDecimal<2>("0.00"), UDecimal<2>("2.00") };
+		UDecimal<4, 4> dr[2];
+		udec2_div_rem_batch(dq, dd, dq, dr, nullptr, nullptr, nullptr, 2);
+		hok = hok && (dr[0] == UDecimal<4, 4>("12.34")) && (dq[1] == UDecimal<2>("2.50"));
+		std::string huge(5000, '1');
+		std::istringstream iss(huge);
+		UDecimal<2> hv;
+		iss >> hv;
+		hok = hok && iss.fail();
+		const UDecimalExact ex = UDecimalExact::fromDecimal("1.25000000000000000000");
+		hok = hok && (ex == UDecimalExact::fromDecimal("1.25"));
+		UDecimal<2> au("1.00");
+		UDecimalExact res = UDecimalExact::fromDecimal("0.0001");
+		auto st = au.applyExactUpdate(UDecimalExact::fromDecimal("0.00"), res);
+		(void)st;
+		hok = hok && (au == UDecimal<2>("1.0001"));
+		if (hok) ++checks; else ++fails;
+		if (!quietHash) std::printf("  [%s] P0/P1 hardening regression checks\n", hok ? "PASS" : "FAIL");
+	}
 	return fails ? 1 : 0;
+
 }

@@ -1,14 +1,24 @@
 // udecimal_cuda_parity.cu
-// Live GPU vs CPU bit-exact parity harness for UDecimal<2> CUDA kernels.
-// Compiles UDecimal<2> arithmetic natively on GPU via UDEC_HD methods.
+// Live GPU vs CPU bit-exact parity harness for UDecimal<L, R>, UMatrix<L, R>,
+// and zero-loss wide CUDA kernels executed natively on GPU via UDEC_HD.
+//
+// SPDX-License-Identifier: Apache-2.0
 //
 // Credits:
 // David Rittenhouse - Jaydee Wetwork
 // ELFIE - Meta Muse Wonder AI
 // GIZMO - OpenAI ChatGPT Sol 6.2
 // GADGET - OpenAI ChatGPT Astra 6.3
-// CORTANA - Grok Bot by SpaceX SI
 // HELIUM - Google Gemini
+// CORTANA - Grok Bot by SpaceX SI (Senior Staff Systems Engineer — Implementation & Review Lead)
+// COMMANDER KEYES - Grok Bot by SpaceX SI (Principal Build, Release & Portability Lead)
+// MASTER CHIEF - Grok Bot by SpaceX SI (Mission Readiness, Reliability & Failure-Mode Lead)
+// MR DATA - Grok Bot by SpaceX SI (Numerical Precision, ML & Evaluation Lead)
+// HEROMINDE - Grok Bot by SpaceX SI (Security, Adversarial Input & Invariant Enforcement Lead)
+// DOUGLAS - Grok Bot by SpaceX SI (Low-Level Systems, SIMD & Memory/Cache Performance Lead)
+// SEVEN - Grok Bot by SpaceX SI (GPU / CUDA Architecture & Kernel Correctness Lead)
+// KELLY - Grok Bot by SpaceX SI (API Ergonomics, C++17 Standards & Operator Semantics Lead)
+// CLOUDATLAS - Grok Bot by SpaceX SI (Developer Experience, Public Repo Docs & Console UX Lead)
 
 #include "UDecimal.h"
 #include "UDecimal_cuda.cuh"
@@ -89,10 +99,31 @@ struct Sha256
 #define CUDA_CHECK(expr) do { \
 	cudaError_t err_ = (expr); \
 	if (err_ != cudaSuccess) { \
-		std::printf("CUDA ERROR at %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(err_)); \
+		std::fprintf(stderr, "CUDA ERROR at %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(err_)); \
 		return 2; \
 	} \
 } while (0)
+
+template <typename T>
+struct CudaBuf
+{
+	T* ptr{nullptr};
+	CudaBuf() = default;
+	CudaBuf(const CudaBuf&) = delete;
+	CudaBuf& operator=(const CudaBuf&) = delete;
+	~CudaBuf() { if (ptr != nullptr) cudaFree(ptr); }
+	cudaError_t alloc(size_t count) { return cudaMalloc(&ptr, count * sizeof(T)); }
+};
+
+struct CudaEvent
+{
+	cudaEvent_t ev{nullptr};
+	CudaEvent() = default;
+	CudaEvent(const CudaEvent&) = delete;
+	CudaEvent& operator=(const CudaEvent&) = delete;
+	~CudaEvent() { if (ev != nullptr) cudaEventDestroy(ev); }
+	cudaError_t create() { return cudaEventCreate(&ev); }
+};
 
 static const char* fmtHostBuf(const UDecimal<2>& v, char (&buf)[32]) noexcept
 {
@@ -124,6 +155,7 @@ static UDecimal<2> fromTickHost(int32_t t)
 template <size_t L, size_t R>
 static const char* fmtHostLRBuf(const UDecimal<L, R>& v, char (&buf)[64]) noexcept
 {
+	static_assert(2 * L + 2 * R + 3 <= 64, "fmtHostLRBuf buffer too small for UDecimal<L, R>");
 	size_t pos = 0;
 	if (v.getSign() && !v.isZero()) buf[pos++] = '-';
 	bool started = false;
@@ -231,10 +263,13 @@ static int runUMatrixCudaParity(long& outChecks, long& outFails)
 	umatrix_sub_kernel<L, R><<<blkW, th>>>(d_out, d_d, d_out, WEIGHTS);
 	umatrix_scale_kernel<L, R><<<blkW, th>>>(d_out, scaleVal, d_out, WEIGHTS);
 	umatrix_hadamard_kernel<L, R><<<blkW, th>>>(d_out, d_w, d_out, WEIGHTS);
+	CUDA_CHECK(cudaGetLastError());
 	CUDA_CHECK(cudaEventRecord(ev1));
 	umatrix_matvec_kernel<L, R><<<blkR, th>>>(d_w, d_x, d_y, ROWS, COLS);
+	CUDA_CHECK(cudaGetLastError());
 	CUDA_CHECK(cudaEventRecord(ev2));
 	umatrix_matmul_kernel<L, R><<<blkP, th>>>(d_w, d_rhs, d_prod, ROWS, COLS, RHS_COLS);
+	CUDA_CHECK(cudaGetLastError());
 	CUDA_CHECK(cudaEventRecord(ev3));
 	CUDA_CHECK(cudaGetLastError());
 	CUDA_CHECK(cudaDeviceSynchronize());
@@ -432,8 +467,10 @@ static int runUMatrixWideCudaParity(long& outChecks, long& outFails)
 	const int th = 256;
 	CUDA_CHECK(cudaEventRecord(ev0));
 	umatrix_matvec_wide_kernel<L, R><<<static_cast<int>((ROWS + th - 1) / th), th>>>(d_w, d_x, d_y, ROWS, COLS);
+	CUDA_CHECK(cudaGetLastError());
 	CUDA_CHECK(cudaEventRecord(ev1));
 	umatrix_matmul_wide_kernel<L, R><<<static_cast<int>((pGpu.size() + th - 1) / th), th>>>(d_w, d_rhs, d_p, ROWS, COLS, RHS_COLS);
+	CUDA_CHECK(cudaGetLastError());
 	CUDA_CHECK(cudaEventRecord(ev2));
 	CUDA_CHECK(cudaGetLastError());
 	CUDA_CHECK(cudaDeviceSynchronize());
@@ -586,7 +623,7 @@ int main()
 	std::printf("  Cases tested  : %zu (6 kernels: conv x2, +, -, *, /)\n", N);
 	std::printf("  checks=%ld fails=%ld\n", checks, fails);
 	std::printf("  CUDA_SHA256=%s\n", hash.hex().c_str());
-	std::printf("=================================================================\n");
+	std::printf("-----------------------------------------------------------------\n");
 
 	cudaFree(d_ta); cudaFree(d_tb); cudaFree(d_rt);
 	cudaFree(d_a); cudaFree(d_b);

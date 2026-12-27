@@ -7,5 +7,16 @@ out/
 *.ilk
 *.exp
 *.lib
+*.so
+*.dylib
+*.a
+*.dll
 cases.txt
 *.log
+CMakeUserPresets.json
+compile_commands.json
+__pycache__/
+*.pyc
+.vs/
+.vscode/
+Testing/

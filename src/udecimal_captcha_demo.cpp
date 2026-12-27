@@ -7,13 +7,23 @@
 // per-slot UMatrix<4, 8> classifier with zero loop-internal heap allocations, and
 // prints per-epoch metrics plus ASCII previews of held-out test predictions.
 //
+// SPDX-License-Identifier: Apache-2.0
+//
 // Credits:
 // David Rittenhouse - Jaydee Wetwork
 // ELFIE - Meta Muse Wonder AI
 // GIZMO - OpenAI ChatGPT Sol 6.2
 // GADGET - OpenAI ChatGPT Astra 6.3
-// CORTANA - Grok Bot by SpaceX SI
 // HELIUM - Google Gemini
+// CORTANA - Grok Bot by SpaceX SI (Senior Staff Systems Engineer — Implementation & Review Lead)
+// COMMANDER KEYES - Grok Bot by SpaceX SI (Principal Build, Release & Portability Lead)
+// MASTER CHIEF - Grok Bot by SpaceX SI (Mission Readiness, Reliability & Failure-Mode Lead)
+// MR DATA - Grok Bot by SpaceX SI (Numerical Precision, ML & Evaluation Lead)
+// HEROMINDE - Grok Bot by SpaceX SI (Security, Adversarial Input & Invariant Enforcement Lead)
+// DOUGLAS - Grok Bot by SpaceX SI (Low-Level Systems, SIMD & Memory/Cache Performance Lead)
+// SEVEN - Grok Bot by SpaceX SI (GPU / CUDA Architecture & Kernel Correctness Lead)
+// KELLY - Grok Bot by SpaceX SI (API Ergonomics, C++17 Standards & Operator Semantics Lead)
+// CLOUDATLAS - Grok Bot by SpaceX SI (Developer Experience, Public Repo Docs & Console UX Lead)
 
 #include "UMatrix.h"
 
@@ -108,7 +118,7 @@ Dec fromCenti(int32_t c) noexcept
 {
 	Dec out;
 	const bool neg = (c < 0);
-	uint32_t m = static_cast<uint32_t>(neg ? -c : c);
+	uint32_t m = neg ? (0u - static_cast<uint32_t>(c)) : static_cast<uint32_t>(c);
 	out.setRightPair(0, static_cast<uint8_t>(m % 100u));
 	m /= 100u;
 	size_t li = 4;
@@ -127,7 +137,7 @@ Dec fromMicro(int64_t u) noexcept
 {
 	Dec out;
 	const bool neg = (u < 0);
-	uint64_t m = static_cast<uint64_t>(neg ? -u : u);
+	uint64_t m = neg ? (0ULL - static_cast<uint64_t>(u)) : static_cast<uint64_t>(u);
 	// 1e-6 fills rightPair(2), rightPair(1), rightPair(0), then left limbs.
 	for (size_t i = 3; i-- > 0;)
 	{
@@ -262,7 +272,15 @@ std::string predString(const uint8_t preds[kMaxLen])
 	out.reserve(kMaxLen);
 	for (size_t i = 0; i < kMaxLen; ++i)
 	{
-		if (preds[i] == kBlankClass) break;
+		if (preds[i] == kBlankClass)
+		{
+			bool more = false;
+			for (size_t j = i + 1; j < kMaxLen; ++j)
+				if (preds[j] != kBlankClass) { more = true; break; }
+			if (!more) break;
+			out.push_back('_');
+			continue;
+		}
 		out.push_back(classToChar(preds[i]));
 	}
 	return out;
@@ -338,7 +356,7 @@ int main()
 	double lr = baseLr;
 	uint8_t preds[kMaxLen]{};
 
-	std::printf("  Epoch | TrainLoss | TrainCharAcc | TestCharAcc | TestExactMatch | TimeMs\n");
+	std::printf("  Epoch | OnlineLoss | OnlineAcc   | TestCharAcc | TestExactMatch | TimeMs\n");
 	std::printf("  ------+-----------+--------------+-------------+----------------+-------\n");
 
 	for (int ep = 1; ep <= epochs; ++ep)

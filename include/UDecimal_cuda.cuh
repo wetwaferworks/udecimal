@@ -1,18 +1,26 @@
 // UDecimal_cuda.cuh
-// Opt-in portable C++ CUDA device kernels for UDecimal<L, R>, zero-loss
-// widening / divRem primitives, and UMatrix<L, R> (including wide-accumulator
-// matVecWide / matMulWide), executing UDecimal directly on GPU via UDEC_HD
-// methods with zero inline PTX.
+// Portable C++ CUDA device kernels for UDecimal<L, R>, zero-loss widening /
+// divRem primitives, and UMatrix<L, R> (including wide-accumulator matVecWide /
+// matMulWide), executing UDecimal directly on GPU via UDEC_HD methods with
+// grid-stride loops, stack-scratch static_assert guards, and zero inline PTX.
 //
-// Enable via CMake -DUDEC_CUDA=ON (or compile directly with nvcc).
+// SPDX-License-Identifier: Apache-2.0
 //
 // Credits:
 // David Rittenhouse - Jaydee Wetwork
 // ELFIE - Meta Muse Wonder AI
 // GIZMO - OpenAI ChatGPT Sol 6.2
 // GADGET - OpenAI ChatGPT Astra 6.3
-// CORTANA - Grok Bot by SpaceX SI
 // HELIUM - Google Gemini
+// CORTANA - Grok Bot by SpaceX SI (Senior Staff Systems Engineer — Implementation & Review Lead)
+// COMMANDER KEYES - Grok Bot by SpaceX SI (Principal Build, Release & Portability Lead)
+// MASTER CHIEF - Grok Bot by SpaceX SI (Mission Readiness, Reliability & Failure-Mode Lead)
+// MR DATA - Grok Bot by SpaceX SI (Numerical Precision, ML & Evaluation Lead)
+// HEROMINDE - Grok Bot by SpaceX SI (Security, Adversarial Input & Invariant Enforcement Lead)
+// DOUGLAS - Grok Bot by SpaceX SI (Low-Level Systems, SIMD & Memory/Cache Performance Lead)
+// SEVEN - Grok Bot by SpaceX SI (GPU / CUDA Architecture & Kernel Correctness Lead)
+// KELLY - Grok Bot by SpaceX SI (API Ergonomics, C++17 Standards & Operator Semantics Lead)
+// CLOUDATLAS - Grok Bot by SpaceX SI (Developer Experience, Public Repo Docs & Console UX Lead)
 
 #ifndef UDECIMAL_INCLUDE_UDECIMAL_CUDA_CUH_
 #define UDECIMAL_INCLUDE_UDECIMAL_CUDA_CUH_
@@ -31,36 +39,40 @@ static constexpr int32_t UDEC2_CUDA_MIN_TICK = -99999999;
 static __global__ void udec2_add_kernel(
 	const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n) out[idx] = a[idx] + b[idx];
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+		out[idx] = a[idx] + b[idx];
 }
 
 static __global__ void udec2_sub_kernel(
 	const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n) out[idx] = a[idx] - b[idx];
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+		out[idx] = a[idx] - b[idx];
 }
 
 static __global__ void udec2_mul_kernel(
 	const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n) out[idx] = a[idx] * b[idx];
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+		out[idx] = a[idx] * b[idx];
 }
 
 static __global__ void udec2_div_kernel(
 	const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n) out[idx] = a[idx] / b[idx];
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+		out[idx] = a[idx] / b[idx];
 }
 
 static __global__ void udec2_to_ticks_kernel(
 	const UDecimal<2>* in, int32_t* out, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n)
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
 	{
 		const UDecimal<2>& v = in[idx];
 		int32_t mag = ((static_cast<int32_t>(v.leftPair(0)) * 100
@@ -74,8 +86,8 @@ static __global__ void udec2_to_ticks_kernel(
 static __global__ void ticks_to_udec2_kernel(
 	const int32_t* in, UDecimal<2>* out, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n)
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
 	{
 		int32_t t = in[idx];
 		if (t > UDEC2_CUDA_MAX_TICK) t = UDEC2_CUDA_MAX_TICK;
@@ -102,32 +114,40 @@ template <size_t L, size_t R>
 static __global__ void umatrix_add_kernel(
 	const UDecimal<L, R>* a, const UDecimal<L, R>* b, UDecimal<L, R>* out, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n) out[idx] = a[idx] + b[idx];
+	static_assert(L + R <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires L + R <= UDEC_STACK_LIMIT_TOTAL");
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+		out[idx] = a[idx] + b[idx];
 }
 
 template <size_t L, size_t R>
 static __global__ void umatrix_sub_kernel(
 	const UDecimal<L, R>* a, const UDecimal<L, R>* b, UDecimal<L, R>* out, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n) out[idx] = a[idx] - b[idx];
+	static_assert(L + R <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires L + R <= UDEC_STACK_LIMIT_TOTAL");
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+		out[idx] = a[idx] - b[idx];
 }
 
 template <size_t L, size_t R>
 static __global__ void umatrix_hadamard_kernel(
 	const UDecimal<L, R>* a, const UDecimal<L, R>* b, UDecimal<L, R>* out, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n) out[idx] = a[idx] * b[idx];
+	static_assert(L + R <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires L + R <= UDEC_STACK_LIMIT_TOTAL");
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+		out[idx] = a[idx] * b[idx];
 }
 
 template <size_t L, size_t R>
 static __global__ void umatrix_scale_kernel(
 	const UDecimal<L, R>* a, UDecimal<L, R> s, UDecimal<L, R>* out, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n) out[idx] = a[idx] * s;
+	static_assert(L + R <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires L + R <= UDEC_STACK_LIMIT_TOTAL");
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+		out[idx] = a[idx] * s;
 }
 
 template <size_t L, size_t R>
@@ -135,8 +155,9 @@ static __global__ void umatrix_matvec_kernel(
 	const UDecimal<L, R>* w, const UDecimal<L, R>* x, UDecimal<L, R>* y,
 	size_t rows, size_t cols)
 {
-	size_t r = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (r < rows)
+	static_assert(L + R <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires L + R <= UDEC_STACK_LIMIT_TOTAL");
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t r = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < rows; r += stride)
 	{
 		const size_t base = r * cols;
 		UDecimal<L, R> acc{};
@@ -154,12 +175,13 @@ static __global__ void umatrix_matmul_kernel(
 	const UDecimal<L, R>* a, const UDecimal<L, R>* b, UDecimal<L, R>* c,
 	size_t rows, size_t inner, size_t cols)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	size_t total = rows * cols;
-	if (idx < total)
+	static_assert(L + R <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires L + R <= UDEC_STACK_LIMIT_TOTAL");
+	const size_t total = rows * cols;
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
 	{
-		size_t i = idx / cols;
-		size_t j = idx % cols;
+		const size_t i = idx / cols;
+		const size_t j = idx % cols;
 		const size_t aBase = i * inner;
 		UDecimal<L, R> acc{};
 		for (size_t k = 0; k < inner; ++k)
@@ -178,8 +200,10 @@ static __global__ void udec_add_wide_kernel(
 	const UDecimal<L, R>* a, const UDecimal<L, R>* b,
 	UDecimal<L + 1, R>* out, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n) out[idx] = a[idx].addWide(b[idx]);
+	static_assert(L + R + 1 <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires L + R + 1 <= UDEC_STACK_LIMIT_TOTAL");
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+		out[idx] = a[idx].addWide(b[idx]);
 }
 
 template <size_t L, size_t R>
@@ -187,8 +211,10 @@ static __global__ void udec_sub_wide_kernel(
 	const UDecimal<L, R>* a, const UDecimal<L, R>* b,
 	UDecimal<L + 1, R>* out, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n) out[idx] = a[idx].subWide(b[idx]);
+	static_assert(L + R + 1 <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires L + R + 1 <= UDEC_STACK_LIMIT_TOTAL");
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+		out[idx] = a[idx].subWide(b[idx]);
 }
 
 template <size_t L, size_t R>
@@ -196,8 +222,10 @@ static __global__ void udec_mul_wide_kernel(
 	const UDecimal<L, R>* a, const UDecimal<L, R>* b,
 	UDecimal<2 * L, 2 * R>* out, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n) out[idx] = a[idx].mulWide(b[idx]);
+	static_assert(2 * (L + R) <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires 2*(L+R) <= UDEC_STACK_LIMIT_TOTAL");
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
+		out[idx] = a[idx].mulWide(b[idx]);
 }
 
 template <size_t L, size_t R>
@@ -205,8 +233,9 @@ static __global__ void udec_div_rem_kernel(
 	const UDecimal<L, R>* a, const UDecimal<L, R>* b,
 	typename UDecimal<L, R>::DivRemResult* out, uint8_t* idOk, size_t n)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx < n)
+	static_assert(2 * (L + R) <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires 2*(L+R) <= UDEC_STACK_LIMIT_TOTAL");
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride)
 	{
 		typename UDecimal<L, R>::DivRemResult dr = a[idx].divRem(b[idx]);
 		out[idx] = dr;
@@ -231,8 +260,9 @@ static __global__ void umatrix_matvec_wide_kernel(
 	UDecimal<2 * L + 2, 2 * R>* y,
 	size_t rows, size_t cols)
 {
-	size_t r = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (r < rows)
+	static_assert(2 * (L + R) + 2 <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires 2*(L+R)+2 <= UDEC_STACK_LIMIT_TOTAL");
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t r = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < rows; r += stride)
 	{
 		const size_t base = r * cols;
 		UDecimal<2 * L + 2, 2 * R> acc{};
@@ -254,12 +284,13 @@ static __global__ void umatrix_matmul_wide_kernel(
 	UDecimal<2 * L + 2, 2 * R>* c,
 	size_t rows, size_t inner, size_t cols)
 {
-	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	size_t total = rows * cols;
-	if (idx < total)
+	static_assert(2 * (L + R) + 2 <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires 2*(L+R)+2 <= UDEC_STACK_LIMIT_TOTAL");
+	const size_t total = rows * cols;
+	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
 	{
-		size_t i = idx / cols;
-		size_t j = idx % cols;
+		const size_t i = idx / cols;
+		const size_t j = idx % cols;
 		const size_t aBase = i * inner;
 		UDecimal<2 * L + 2, 2 * R> acc{};
 		for (size_t k = 0; k < inner; ++k)

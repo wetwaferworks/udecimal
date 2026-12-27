@@ -1,17 +1,28 @@
 // UMatrix.h
 // Compact contiguous row-major matrix container for UDecimal<L, R> with
-// zero-allocation *Into() math overloads, full operator overloads, cache-friendly
-// i-k-j matmul, lossless wide-accumulator dot/matmul (*Wide), single-step RNE
-// quantizeInto(), residual-conserving applyDeltaInto(), and opt-in AVX-512 ZMM
-// batch dispatch for UDecimal<2, 2>.
+// overflow-checked allocation, strong exception-safe resize, zero-allocation
+// *Into() math overloads, full operator overloads, cache-friendly i-k-j matmul,
+// tiled 32x32 transpose, lossless wide-accumulator dot/matmul (*Wide),
+// single-step RNE quantizeInto(), residual-conserving applyDeltaInto(), and
+// runtime-gated AVX-512 batch dispatch for UDecimal<2, 2>.
+//
+// SPDX-License-Identifier: Apache-2.0
 //
 // Credits:
 // David Rittenhouse - Jaydee Wetwork
 // ELFIE - Meta Muse Wonder AI
 // GIZMO - OpenAI ChatGPT Sol 6.2
 // GADGET - OpenAI ChatGPT Astra 6.3
-// CORTANA - Grok Bot by SpaceX SI
 // HELIUM - Google Gemini
+// CORTANA - Grok Bot by SpaceX SI (Senior Staff Systems Engineer — Implementation & Review Lead)
+// COMMANDER KEYES - Grok Bot by SpaceX SI (Principal Build, Release & Portability Lead)
+// MASTER CHIEF - Grok Bot by SpaceX SI (Mission Readiness, Reliability & Failure-Mode Lead)
+// MR DATA - Grok Bot by SpaceX SI (Numerical Precision, ML & Evaluation Lead)
+// HEROMINDE - Grok Bot by SpaceX SI (Security, Adversarial Input & Invariant Enforcement Lead)
+// DOUGLAS - Grok Bot by SpaceX SI (Low-Level Systems, SIMD & Memory/Cache Performance Lead)
+// SEVEN - Grok Bot by SpaceX SI (GPU / CUDA Architecture & Kernel Correctness Lead)
+// KELLY - Grok Bot by SpaceX SI (API Ergonomics, C++17 Standards & Operator Semantics Lead)
+// CLOUDATLAS - Grok Bot by SpaceX SI (Developer Experience, Public Repo Docs & Console UX Lead)
 
 #ifndef UDECIMAL_INCLUDE_UMATRIX_H_
 #define UDECIMAL_INCLUDE_UMATRIX_H_
@@ -20,7 +31,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 template <size_t L, size_t R = L>
@@ -40,6 +53,13 @@ private:
 	size_t rows_{0};
 	size_t cols_{0};
 	std::vector<Scalar> data_{};
+
+	static size_t checkedProduct(size_t r, size_t c)
+	{
+		if (r != 0 && c > std::numeric_limits<size_t>::max() / r)
+			throw std::length_error("UMatrix: rows * cols overflows size_t");
+		return r * c;
+	}
 
 	void checkSameShape(const UMatrix& o, const char* op) const
 	{
@@ -107,38 +127,47 @@ private:
 		out.setSignRaw(neg);
 		return out;
 	}
+
+	static int64_t udec2ToTick64(const UDecimal<2, 2>& v) noexcept
+	{
+		const int64_t mag = ((static_cast<int64_t>(v.leftPair(0)) * 100LL
+			+ static_cast<int64_t>(v.leftPair(1))) * 100LL
+			+ static_cast<int64_t>(v.rightPair(0))) * 100LL
+			+ static_cast<int64_t>(v.rightPair(1));
+		return v.getSign() ? -mag : mag;
+	}
 #endif
 
 public:
 	UMatrix() = default;
 	UMatrix(size_t rows, size_t cols)
-		: rows_(rows), cols_(cols), data_(rows * cols, Scalar{})
+		: rows_(rows), cols_(cols), data_(checkedProduct(rows, cols), Scalar{})
 	{
 	}
 	UMatrix(size_t rows, size_t cols, const Scalar& fillVal)
-		: rows_(rows), cols_(cols), data_(rows * cols, fillVal)
+		: rows_(rows), cols_(cols), data_(checkedProduct(rows, cols), fillVal)
 	{
 	}
 
-	size_t rows() const noexcept { return rows_; }
-	size_t cols() const noexcept { return cols_; }
-	size_t size() const noexcept { return data_.size(); }
-	size_t byteSize() const noexcept { return data_.size() * sizeof(Scalar); }
-	bool empty() const noexcept { return data_.empty(); }
+	[[nodiscard]] size_t rows() const noexcept { return rows_; }
+	[[nodiscard]] size_t cols() const noexcept { return cols_; }
+	[[nodiscard]] size_t size() const noexcept { return data_.size(); }
+	[[nodiscard]] size_t byteSize() const noexcept { return data_.size() * sizeof(Scalar); }
+	[[nodiscard]] bool empty() const noexcept { return data_.empty(); }
 
-	Scalar* data() noexcept { return data_.data(); }
-	const Scalar* data() const noexcept { return data_.data(); }
+	[[nodiscard]] Scalar* data() noexcept { return data_.data(); }
+	[[nodiscard]] const Scalar* data() const noexcept { return data_.data(); }
 
-	Scalar& operator()(size_t r, size_t c) noexcept { return data_[r * cols_ + c]; }
-	const Scalar& operator()(size_t r, size_t c) const noexcept { return data_[r * cols_ + c]; }
+	[[nodiscard]] Scalar& operator()(size_t r, size_t c) noexcept { return data_[r * cols_ + c]; }
+	[[nodiscard]] const Scalar& operator()(size_t r, size_t c) const noexcept { return data_[r * cols_ + c]; }
 
-	Scalar& at(size_t r, size_t c)
+	[[nodiscard]] Scalar& at(size_t r, size_t c)
 	{
 		if (r >= rows_ || c >= cols_)
 			throw std::out_of_range("UMatrix::at: index out of range");
 		return data_[r * cols_ + c];
 	}
-	const Scalar& at(size_t r, size_t c) const
+	[[nodiscard]] const Scalar& at(size_t r, size_t c) const
 	{
 		if (r >= rows_ || c >= cols_)
 			throw std::out_of_range("UMatrix::at: index out of range");
@@ -147,14 +176,17 @@ public:
 
 	void fill(const Scalar& val) noexcept
 	{
-		for (size_t i = 0; i < data_.size(); ++i) data_[i] = val;
+		const Scalar sv = val;
+		for (size_t i = 0; i < data_.size(); ++i) data_[i] = sv;
 	}
 
-	void resize(size_t rows, size_t cols)
+	// Strong exception-safe resize: allocates before mutating object state.
+	void resize(size_t rows, size_t cols, const Scalar& val = Scalar{})
 	{
+		std::vector<Scalar> tmp(checkedProduct(rows, cols), val);
 		rows_ = rows;
 		cols_ = cols;
-		data_.assign(rows * cols, Scalar{});
+		data_.swap(tmp);
 	}
 
 	// ---------- Elementwise ops (zero allocation when output is pre-sized) ----------
@@ -171,8 +203,9 @@ public:
 #endif
 		for (size_t i = 0; i < data_.size(); ++i) out.data_[i] = data_[i] + rhs.data_[i];
 	}
-	UMatrix add(const UMatrix& rhs) const
+	[[nodiscard]] UMatrix add(const UMatrix& rhs) const
 	{
+		checkSameShape(rhs, "UMatrix::add: shape mismatch");
 		UMatrix out(rows_, cols_);
 		addInto(rhs, out);
 		return out;
@@ -191,8 +224,9 @@ public:
 #endif
 		for (size_t i = 0; i < data_.size(); ++i) out.data_[i] = data_[i] - rhs.data_[i];
 	}
-	UMatrix sub(const UMatrix& rhs) const
+	[[nodiscard]] UMatrix sub(const UMatrix& rhs) const
 	{
+		checkSameShape(rhs, "UMatrix::sub: shape mismatch");
 		UMatrix out(rows_, cols_);
 		subInto(rhs, out);
 		return out;
@@ -211,8 +245,9 @@ public:
 #endif
 		for (size_t i = 0; i < data_.size(); ++i) out.data_[i] = data_[i] * rhs.data_[i];
 	}
-	UMatrix hadamard(const UMatrix& rhs) const
+	[[nodiscard]] UMatrix hadamard(const UMatrix& rhs) const
 	{
+		checkSameShape(rhs, "UMatrix::hadamard: shape mismatch");
 		UMatrix out(rows_, cols_);
 		hadamardInto(rhs, out);
 		return out;
@@ -221,13 +256,14 @@ public:
 	void scaleInto(const Scalar& s, UMatrix& out) const
 	{
 		checkSameShape(out, "UMatrix::scaleInto: out shape mismatch");
+		const Scalar sv = s;  // Guard self-aliasing (e.g., m.scaleInto(m(0,0), m)).
 #if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
 			if (udec_effective_backend() == UDecBackend::Avx512)
 			{
 				Scalar s16[16];
-				for (size_t k = 0; k < 16; ++k) s16[k] = s;
+				for (size_t k = 0; k < 16; ++k) s16[k] = sv;
 				const size_t n = data_.size();
 				size_t i = 0;
 				while (i < n)
@@ -240,30 +276,39 @@ public:
 			}
 		}
 #endif
-		for (size_t i = 0; i < data_.size(); ++i) out.data_[i] = data_[i] * s;
+		for (size_t i = 0; i < data_.size(); ++i) out.data_[i] = data_[i] * sv;
 	}
-	UMatrix scale(const Scalar& s) const
+	[[nodiscard]] UMatrix scale(const Scalar& s) const
 	{
 		UMatrix out(rows_, cols_);
 		scaleInto(s, out);
 		return out;
 	}
 
-	// ---------- Transpose ----------
+	// ---------- Cache-friendly 32x32 tiled transpose ----------
 	void transposeInto(UMatrix& out) const
 	{
 		if (&out == this)
 			throw std::invalid_argument("UMatrix::transposeInto: output aliases input");
 		if (out.rows_ != cols_ || out.cols_ != rows_)
 			throw std::invalid_argument("UMatrix::transposeInto: out shape mismatch");
-		for (size_t r = 0; r < rows_; ++r)
+		constexpr size_t kTile = 32;
+		for (size_t r0 = 0; r0 < rows_; r0 += kTile)
 		{
-			const size_t rowBase = r * cols_;
-			for (size_t c = 0; c < cols_; ++c)
-				out.data_[c * rows_ + r] = data_[rowBase + c];
+			const size_t rEnd = (r0 + kTile < rows_) ? (r0 + kTile) : rows_;
+			for (size_t c0 = 0; c0 < cols_; c0 += kTile)
+			{
+				const size_t cEnd = (c0 + kTile < cols_) ? (c0 + kTile) : cols_;
+				for (size_t r = r0; r < rEnd; ++r)
+				{
+					const size_t rowBase = r * cols_;
+					for (size_t c = c0; c < cEnd; ++c)
+						out.data_[c * rows_ + r] = data_[rowBase + c];
+				}
+			}
 		}
 	}
-	UMatrix transpose() const
+	[[nodiscard]] UMatrix transpose() const
 	{
 		UMatrix out(cols_, rows_);
 		transposeInto(out);
@@ -290,8 +335,10 @@ public:
 			y[r] = acc;
 		}
 	}
-	std::vector<Scalar> matVec(const std::vector<Scalar>& x) const
+	[[nodiscard]] std::vector<Scalar> matVec(const std::vector<Scalar>& x) const
 	{
+		if (x.size() != cols_)
+			throw std::invalid_argument("UMatrix::matVec: dimension mismatch");
 		std::vector<Scalar> y(rows_, Scalar{});
 		matVecInto(x, y);
 		return y;
@@ -319,25 +366,36 @@ public:
 			}
 		}
 	}
-	UMatrix matMul(const UMatrix& rhs) const
+	[[nodiscard]] UMatrix matMul(const UMatrix& rhs) const
 	{
+		if (cols_ != rhs.rows_)
+			throw std::invalid_argument("UMatrix::matMul: dimension mismatch");
 		UMatrix out(rows_, rhs.cols_);
 		matMulInto(rhs, out);
 		return out;
 	}
 
 	// ---------- Lossless wide-accumulator matrix-vector & matrix-matrix multiply ----------
+	// For L == 2 && R == 2, BOTH Scalar and AVX-512 paths accumulate split positive and
+	// negative exact 128-bit tick sums (identical even for K > 10,000 cancelling terms!).
 	void matVecWideInto(const UMatrix& x, WideMatrix& out) const
 	{
 		if (x.rows_ != cols_ || x.cols_ != 1)
 			throw std::invalid_argument("UMatrix::matVecWideInto: x must be (cols x 1)");
 		if (out.rows() != rows_ || out.cols() != 1)
 			throw std::invalid_argument("UMatrix::matVecWideInto: out must be (rows x 1)");
-#if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
+#if !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
-			if (udec_effective_backend() == UDecBackend::Avx512)
+			const bool useAvx =
+#if defined(UDEC_ENABLE_AVX512)
+				(udec_effective_backend() == UDecBackend::Avx512);
+#else
+				false;
+#endif
+			if (useAvx)
 			{
+#if defined(UDEC_ENABLE_AVX512)
 				alignas(64) int64_t prod16[16]{};
 				for (size_t r = 0; r < rows_; ++r)
 				{
@@ -360,7 +418,21 @@ public:
 					out(r, 0) = u128SignedToWide64(posHi, posLo, negHi, negLo);
 				}
 				return;
+#endif
 			}
+			for (size_t r = 0; r < rows_; ++r)
+			{
+				const size_t rowBase = r * cols_;
+				uint64_t posHi = 0, posLo = 0, negHi = 0, negLo = 0;
+				for (size_t c = 0; c < cols_; ++c)
+				{
+					const int64_t pk = udec2ToTick64(data_[rowBase + c]) * udec2ToTick64(x.data_[c]);
+					if (pk > 0) addU128(posHi, posLo, static_cast<uint64_t>(pk));
+					else if (pk < 0) addU128(negHi, negLo, 0ULL - static_cast<uint64_t>(pk));
+				}
+				out(r, 0) = u128SignedToWide64(posHi, posLo, negHi, negLo);
+			}
+			return;
 		}
 #endif
 		for (size_t r = 0; r < rows_; ++r)
@@ -378,8 +450,10 @@ public:
 			out(r, 0) = acc;
 		}
 	}
-	WideMatrix matVecWide(const UMatrix& x) const
+	[[nodiscard]] WideMatrix matVecWide(const UMatrix& x) const
 	{
+		if (x.rows_ != cols_ || x.cols_ != 1)
+			throw std::invalid_argument("UMatrix::matVecWide: x must be (cols x 1)");
 		WideMatrix out(rows_, 1);
 		matVecWideInto(x, out);
 		return out;
@@ -389,15 +463,22 @@ public:
 	{
 		if (cols_ != rhs.rows_ || out.rows() != rows_ || out.cols() != rhs.cols_)
 			throw std::invalid_argument("UMatrix::matMulWideInto: dimension mismatch");
-#if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
+#if !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
-			if (udec_effective_backend() == UDecBackend::Avx512)
+			const bool useAvx =
+#if defined(UDEC_ENABLE_AVX512)
+				(udec_effective_backend() == UDecBackend::Avx512);
+#else
+				false;
+#endif
+			WideScalar* outData = out.data();
+			const size_t nCols = rhs.cols_;
+			if (useAvx)
 			{
+#if defined(UDEC_ENABLE_AVX512)
 				alignas(64) int64_t prod16[16]{};
 				Scalar b16[16];
-				WideScalar* outData = out.data();
-				const size_t nCols = rhs.cols_;
 				for (size_t i = 0; i < rows_; ++i)
 				{
 					const size_t aBase = i * cols_;
@@ -424,7 +505,25 @@ public:
 					}
 				}
 				return;
+#endif
 			}
+			for (size_t i = 0; i < rows_; ++i)
+			{
+				const size_t aBase = i * cols_;
+				const size_t cBase = i * nCols;
+				for (size_t j = 0; j < nCols; ++j)
+				{
+					uint64_t posHi = 0, posLo = 0, negHi = 0, negLo = 0;
+					for (size_t k = 0; k < cols_; ++k)
+					{
+						const int64_t pk = udec2ToTick64(data_[aBase + k]) * udec2ToTick64(rhs.data_[k * nCols + j]);
+						if (pk > 0) addU128(posHi, posLo, static_cast<uint64_t>(pk));
+						else if (pk < 0) addU128(negHi, negLo, 0ULL - static_cast<uint64_t>(pk));
+					}
+					outData[cBase + j] = u128SignedToWide64(posHi, posLo, negHi, negLo);
+				}
+			}
+			return;
 		}
 #endif
 		out.fill(WideScalar{});
@@ -447,8 +546,10 @@ public:
 			}
 		}
 	}
-	WideMatrix matMulWide(const UMatrix& rhs) const
+	[[nodiscard]] WideMatrix matMulWide(const UMatrix& rhs) const
 	{
+		if (cols_ != rhs.rows_)
+			throw std::invalid_argument("UMatrix::matMulWide: dimension mismatch");
 		WideMatrix out(rows_, rhs.cols_);
 		matMulWideInto(rhs, out);
 		return out;
@@ -525,23 +626,30 @@ public:
 		}
 	}
 
-	// ---------- Operator overloads ----------
-	UMatrix operator+(const UMatrix& rhs) const { return add(rhs); }
+	// ---------- Operator overloads (including hidden-friend left scalar multiply) ----------
+	[[nodiscard]] UMatrix operator+(const UMatrix& rhs) const { return add(rhs); }
 	UMatrix& operator+=(const UMatrix& rhs) { addInto(rhs, *this); return *this; }
 
-	UMatrix operator-(const UMatrix& rhs) const { return sub(rhs); }
+	[[nodiscard]] UMatrix operator-(const UMatrix& rhs) const { return sub(rhs); }
 	UMatrix& operator-=(const UMatrix& rhs) { subInto(rhs, *this); return *this; }
 
-	UMatrix operator-() const
+	[[nodiscard]] UMatrix operator-() const
 	{
 		UMatrix out(rows_, cols_);
 		for (size_t i = 0; i < data_.size(); ++i) out.data_[i] = -data_[i];
 		return out;
 	}
 
-	UMatrix operator*(const UMatrix& rhs) const { return matMul(rhs); }
-	UMatrix operator*(const Scalar& s) const { return scale(s); }
-	UMatrix& operator*=(const Scalar& s) { scaleInto(s, *this); return *this; }
+	[[nodiscard]] UMatrix operator*(const UMatrix& rhs) const { return matMul(rhs); }
+	[[nodiscard]] UMatrix operator*(const Scalar& s) const { return scale(s); }
+	[[nodiscard]] friend UMatrix operator*(const Scalar& s, const UMatrix& m) { return m.scale(s); }
+
+	UMatrix& operator*=(const Scalar& s)
+	{
+		const Scalar sv = s;
+		scaleInto(sv, *this);
+		return *this;
+	}
 	UMatrix& operator*=(const UMatrix& rhs)
 	{
 		UMatrix tmp = matMul(rhs);
@@ -549,14 +657,14 @@ public:
 		return *this;
 	}
 
-	bool operator==(const UMatrix& rhs) const noexcept
+	[[nodiscard]] bool operator==(const UMatrix& rhs) const noexcept
 	{
 		if (rows_ != rhs.rows_ || cols_ != rhs.cols_) return false;
 		for (size_t i = 0; i < data_.size(); ++i)
 			if (data_[i] != rhs.data_[i]) return false;
 		return true;
 	}
-	bool operator!=(const UMatrix& rhs) const noexcept { return !(*this == rhs); }
+	[[nodiscard]] bool operator!=(const UMatrix& rhs) const noexcept { return !(*this == rhs); }
 
 #ifndef __CUDA_ARCH__
 	// ---------- Residual-conserving exact weight-space delta update ----------
@@ -576,11 +684,5 @@ public:
 	}
 #endif  // __CUDA_ARCH__
 };
-
-template <size_t L, size_t R>
-inline UMatrix<L, R> operator*(const UDecimal<L, R>& s, const UMatrix<L, R>& m)
-{
-	return m.scale(s);
-}
 
 #endif  // UDECIMAL_INCLUDE_UMATRIX_H_

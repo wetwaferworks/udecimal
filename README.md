@@ -1,12 +1,15 @@
 # UDecimal
 
-Compact base-100 rolling fixed-point decimal library in C++17 (`UDecimal<N>`) with an exact rational companion (`UDecimalExact`), strict decimal parsing, residual-conserving updates, and opt-in **AVX-512** and **CUDA** acceleration backends.
+Compact base-100 rolling fixed-point decimal library in C++17 (`UDecimal<N>`) with an exact rational companion (`UDecimalExact`), strict decimal parsing, residual-conserving updates, and default-enabled (runtime-gated) **AVX-512** and **CUDA** acceleration backends.
 
 CMake builds enable **AVX-512** (`UDEC_AVX512=ON`) and **CUDA** (`UDEC_CUDA=ON`) by default, with automatic runtime CPUID+XGETBV fallback to portable scalar C++ on non-AVX-512 CPUs and graceful CPU fallback when no CUDA toolkit is installed. Pass `-DUDEC_AVX512=OFF -DUDEC_CUDA=OFF` for a pure scalar build.
 
 ## Layout
 
-- `include/UDecimal.h` - Single self-contained header containing core `UDecimal<N>` (`uint8_t` limbs, `sizeof == 2*N + 1`, trivially copyable), host-only `UDecimalExact`, runtime CPUID+XGETBV selector (`Auto`, `Scalar`, `Avx512`), and opt-in (`UDEC_ENABLE_AVX512`) x86-64 AT&T inline-assembly ZMM kernels (GCC/Clang, no `-mavx512*` needed) plus matching `__declspec(noinline)` `_mm512_*` intrinsics (MSVC x64, no global `/arch:AVX512` needed) with safe scalar fallback.
+- `LICENSE` - Apache License 2.0.
+- `include/UMatrix.h` - Flat row-major `UMatrix<L, R>` container with zero-allocation `*Into()` ops, operators, and wide accumulators.
+- `src/udecimal_captcha_demo.cpp` - Standalone `UMatrix<4, 8>` noisy CAPTCHA learner demo.
+- `include/UDecimal.h` - Single self-contained header containing core `UDecimal<L, R>` (`uint8_t` limbs, `sizeof == 2*N + 1`, trivially copyable), host-only `UDecimalExact`, runtime CPUID+XGETBV selector (`Auto`, `Scalar`, `Avx512`), and opt-in (`UDEC_ENABLE_AVX512`) x86-64 AT&T inline-assembly ZMM kernels (GCC/Clang, no `-mavx512*` needed) plus matching `__declspec(noinline)` `_mm512_*` intrinsics (MSVC x64, no global `/arch:AVX512` needed) with safe scalar fallback.
 - `include/UDecimal_cuda.cuh` - Opt-in (`UDEC_ENABLE_CUDA`) CUDA kernels executing `UDecimal<2>` natively on GPU via `UDEC_HD`.
 - `src/udecimal_battery.cpp` - Portable console adversarial & fuzz test battery (1,502,819+ checks, 288,000 fuzz ops, portable pure-C++ 128-bit oracle, SHA-256 verification).
 - `cuda/udecimal_cuda_parity.cu` - Live GPU vs. CPU bit-exact parity harness (16,384 cases across 6 kernels, 98,304 checks).
@@ -29,7 +32,11 @@ CMake builds enable **AVX-512** (`UDEC_AVX512=ON`) and **CUDA** (`UDEC_CUDA=ON`)
 ## Build & Run (CMake Presets)
 
 ```sh
-# Portable scalar default (GCC / MinGW)
+# Quick start (defaults to UDEC_AVX512=ON & UDEC_CUDA=ON with graceful fallback)
+cmake -B build && cmake --build build && ctest --test-dir build --output-on-failure
+./build/udecimal_captcha_demo
+
+# Portable scalar preset (GCC / MinGW; MSVC presets require a VS Developer shell)
 cmake --preset gcc-release && cmake --build --preset gcc-release
 ./build/gcc-release/udecimal_battery
 
@@ -91,7 +98,7 @@ As documented in Helium's senior C/C++ review:
 
 - `.clang-format` - Google C++17 style baseline (`BasedOnStyle: Google`, `ColumnLimit: 100`, `PointerAlignment: Left`, sorted includes), with `// clang-format off/on` around raw x86-64 AT&T `__asm__` kernels.
 - `.clang-tidy` - Enables `google-*`, `bugprone-*`, `performance-*`, `modernize-*`, and `clang-analyzer-*` (excluding noisy/breaking rules for public API names, fixed-size arrays, and inline-asm/CUDA idioms).
-- Header guards follow Google style (`UDECIMAL_INCLUDE_UDECIMAL_H_`, `UDECIMAL_INCLUDE_UDECIMAL_CUDA_CUH_`), includes are ordered per Google style, and all code compiles cleanly with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wimplicit-fallthrough -Wcast-qual -Wold-style-cast` (GCC/Clang) and `/W4` (MSVC).
+- Header guards follow Google style (`UDECIMAL_INCLUDE_UDECIMAL_H_`, `UDECIMAL_INCLUDE_UMATRIX_H_`, `UDECIMAL_INCLUDE_UDECIMAL_CUDA_CUH_`), includes are ordered per Google style, and all code compiles cleanly with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wimplicit-fallthrough -Wcast-qual -Wold-style-cast` (GCC/Clang) and `/W4` (MSVC).
 
 
 ## Asymmetric Widths (`UDecimal<L, R>`) & `UMatrix<L, R>`
@@ -137,11 +144,23 @@ A standalone, zero-dependency learning example (`src/udecimal_captcha_demo.cpp`,
 - Trains a shared-weight per-slot **`UMatrix<4, 8>`** classifier (`37 x 80 + 37 = 2,997` `UDecimal<4, 8>` parameters = `38,961` bytes, `sizeof == 13`, 8 integer digits / 16 decimal places) using `matVecInto` with zero loop-internal heap allocations.
 - Smoke-tests `UMatrix<4, 8>` operators (`+`, `-`, `*`, `s * m`, `==`), prints per-epoch loss / char accuracy / exact-match accuracy (~99.3% held-out char accuracy, ~94.5–96.9% full-CAPTCHA exact-match accuracy in 10 epochs), and renders ASCII previews of 10 held-out predictions.
 
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
+
 ## Credits
 
 - David Rittenhouse - Jaydee Wetwork
 - ELFIE - Meta Muse Wonder AI
 - GIZMO - OpenAI ChatGPT Sol 6.2
 - GADGET - OpenAI ChatGPT Astra 6.3
-- CORTANA - Grok Bot by SpaceX SI
 - HELIUM - Google Gemini
+- CORTANA - Grok Bot by SpaceX SI (Senior Staff Systems Engineer — Implementation & Review Lead)
+- COMMANDER KEYES - Grok Bot by SpaceX SI (Principal Build, Release & Portability Lead)
+- MASTER CHIEF - Grok Bot by SpaceX SI (Mission Readiness, Reliability & Failure-Mode Lead)
+- MR DATA - Grok Bot by SpaceX SI (Numerical Precision, ML & Evaluation Lead)
+- HEROMINDE - Grok Bot by SpaceX SI (Security, Adversarial Input & Invariant Enforcement Lead)
+- DOUGLAS - Grok Bot by SpaceX SI (Low-Level Systems, SIMD & Memory/Cache Performance Lead)
+- SEVEN - Grok Bot by SpaceX SI (GPU / CUDA Architecture & Kernel Correctness Lead)
+- KELLY - Grok Bot by SpaceX SI (API Ergonomics, C++17 Standards & Operator Semantics Lead)
+- CLOUDATLAS - Grok Bot by SpaceX SI (Developer Experience, Public Repo Docs & Console UX Lead)

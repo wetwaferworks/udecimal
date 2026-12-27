@@ -16,6 +16,6 @@ Checks: >-
   -bugprone-implicit-widening-of-multiplication-result,
   -clang-analyzer-core.UndefinedBinaryOperatorResult
 WarningsAsErrors: ''
-HeaderFilterRegex: 'include/UDecimal(\.h|_cuda\.cuh)$'
+HeaderFilterRegex: 'include/.*\.(h|cuh)$'
 FormatStyle: file
 ...
