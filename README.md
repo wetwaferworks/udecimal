@@ -1,4 +1,4 @@
-﻿# UDecimal
+# UDecimal
 
 Compact base-100 rolling fixed-point decimal library in C++17 (`UDecimal<N>`) with an exact rational companion (`UDecimalExact`), strict decimal parsing, residual-conserving updates, and opt-in **AVX-512** and **CUDA** acceleration backends.
 
@@ -114,6 +114,20 @@ UMatrix<2, 2> A(600, 1000);      // 600,000 contiguous weights (2.86 MiB, AVX-51
 - Canonical digests (all bit-exact across compilers):
   - `ASYM_SHA256=f2d700b80241a7de2c34292ad17a2728033c83d242bbe9bcf4b48cc6314bf649`
   - `UMATRIX_SHA256=8338e472f26e67f0839a43990ada87ccaff61f8e558a730e5ff0cfb6ddd152a8`
+
+## Zero-Loss Primitives & Wide Accumulators
+
+Alongside `UDecimalExact` (`multiplyExact`, `divideExact`, `applyExactUpdate`, and `UMatrix::applyDeltaInto`), `UDecimal<L, R>` and `UMatrix<L, R>` provide stack-only, CUDA-safe, zero-loss arithmetic primitives:
+
+- `widen<L2, R2>()` — exact zero-extended lossless widening (`L2 >= L && R2 >= R`).
+- `addWide(rhs)` / `subWide(rhs)` — returns `UDecimal<L + 1, R>` with zero overflow and zero rounding.
+- `mulWide(rhs)` — returns `UDecimal<2 * L, 2 * R>` exact base-100 product (`max * max` always fits).
+- `divRem(rhs)` — returns `DivRemResult { quotient, remainder, exact, saturated, divByZero }` satisfying `q.mulWide(b) + r == a.widen<2*L, 2*R>()` bit-for-bit whenever `!divByZero && !saturated` (e.g. `1 / 3 -> q=0.3333, r=0.00010000`).
+- `UMatrix<L, R>` defines `WIDE_L = 2 * L + 2`, `WIDE_R = 2 * R`, `WideScalar`, `WideMatrix`, `matVecWide` / `matVecWideInto`, `matMulWide` / `matMulWideInto`, and single-step exact RNE `quantizeInto<L2, R2>()`.
+- `UMatrix<L, R>` provides full operator overloads: `+`, `+=`, `-`, `-=`, unary `-`, `*` (matmul & scalar, plus free `s * m`), `*=`, `==`, and `!=`.
+- For `L == 2 && R == 2` with `UDEC_ENABLE_AVX512`, `udec2_add_wide_batch`, `udec2_sub_wide_batch`, `udec2_mul_wide_batch`, `udec2_div_rem_batch`, and `matVecWideInto` / `matMulWideInto` execute live on 512-bit ZMM registers (88.2 MMAC/s for 600k `matVecWide` on Xeon, 8.1x faster than scalar).
+- `include/UDecimal_cuda.cuh` provides portable C++ `static __global__` CUDA kernels (`udec_add_wide_kernel`, `udec_sub_wide_kernel`, `udec_mul_wide_kernel`, `udec_div_rem_kernel`, `umatrix_matvec_wide_kernel`, `umatrix_matmul_wide_kernel`) with zero inline PTX.
+- Canonical digest: `LOSSLESS_SHA256=0a81d86cba324b69dc73d9143258839c44b1b4f10b8ad9ed8a511d152ec3a5ca`
 
 ## Credits
 

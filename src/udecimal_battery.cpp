@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -1485,6 +1486,24 @@ static void runUMatrixAlgebraChecks(long& mc, long& mf)
 	chk(tmp(0, 0) == D("5.00") && tmp(0, 1) == D("-2.50") && tmp(1, 0) == D("5.50") && tmp(1, 1) == D("13.50"),
 		"matMul exact: [5.00 -2.50; 5.50 13.50]");
 
+	// Operator overloads (+, +=, -, -=, unary -, *, s*m, *=, ==, !=)
+	M opSum = a + b;
+	M opDiff = opSum - b;
+	M opNeg = -a;
+	M opScaledL = D("2") * a;
+	M opScaledR = a * D("2");
+	M opProd = a * b;
+	M opInPlace = a;
+	opInPlace += b;
+	opInPlace -= b;
+	opInPlace *= D("2");
+	M opMatInPlace = a;
+	opMatInPlace *= b;
+	chk(opDiff == a && opDiff != b && opNeg(0, 0) == -a(0, 0)
+		&& opScaledL == opScaledR && opScaledL == opInPlace
+		&& opProd == opMatInPlace,
+		"operators (+, +=, -, -=, unary -, *, s*m, *=, ==, !=) exact");
+
 	// Residual-conserving matrix delta update: 3 steps of 1/3 -> 1.0 exactly
 	M w(2, 2);
 	UDecimalExact third = UDecimalExact::fromDecimal("1") / UDecimalExact::fromDecimal("3");
@@ -1603,6 +1622,314 @@ static std::string runUMatrixSuite(long& mc, long& mf)
 	runUMatrixAlgebraChecks<2, 4>(mc, mf);
 	runUMatrix600kExperiment<2, 2>(mc, mf, h);
 	runUMatrix600kExperiment<2, 4>(mc, mf, h);
+	return h.hex();
+}
+
+
+// ---------- Section [9]: Zero-Loss Primitives & Wide UMatrix Suite ----------
+template <size_t L, size_t R>
+static void testZeroLossFormat(int fuzzCount, long& lc, long& lf, Sha256& hash)
+{
+	using D = UDecimal<L, R>;
+	using W1 = UDecimal<L + 1, R>;
+	using W2 = UDecimal<2 * L, 2 * R>;
+	using W3 = UDecimal<2 * L + 1, 2 * R>;
+	using DR = typename D::DivRemResult;
+	static_assert(sizeof(W1) == L + R + 2, "addWide/subWide width");
+	static_assert(sizeof(W2) == 2 * (L + R) + 1, "mulWide width");
+	static_assert(noexcept(D{}.template widen<L + 1, R>()), "widen noexcept");
+	static_assert(noexcept(D{}.addWide(D{})), "addWide noexcept");
+	static_assert(noexcept(D{}.subWide(D{})), "subWide noexcept");
+	static_assert(noexcept(D{}.mulWide(D{})), "mulWide noexcept on stack size");
+	static_assert(noexcept(D{}.divRem(D{})), "divRem noexcept on stack size");
+
+	auto chk = [&](bool ok, const std::string& msg) {
+		++lc;
+		if (!ok) { ++lf; if (lf <= 40) std::printf("  [FAIL] loss<%zu,%zu> %s\n", L, R, msg.c_str()); }
+		else if (!quietHash) std::printf("  [PASS] loss<%zu,%zu> %s\n", L, R, msg.c_str());
+	};
+
+	const std::string mx = OracleLR<L, R>::fmt(OracleLR<L, R>::maxT());
+	const std::string nmx = OracleLR<L, R>::fmt(-OracleLR<L, R>::maxT());
+	const std::string tk = OracleLR<L, R>::fmt(I128(1));
+	const std::string one = OracleLR<L, R>::fmt(OracleLR<L, R>::scale());
+	const std::string three = OracleLR<L, R>::fmt(OracleLR<L, R>::scale() * I128(3));
+	D dmax(mx), dmin(nmx), dtk(tk), done(one), dthree(three), dz;
+
+	W1 aw = dmax.addWide(dmax);
+	W1 sw = dmin.subWide(dmax);
+	W2 mw = dmax.mulWide(dmax);
+	UDecimalExact exAw = dmax.exact() + dmax.exact();
+	UDecimalExact exSw = dmin.exact() - dmax.exact();
+	UDecimalExact exMw = dmax.exact() * dmax.exact();
+	chk(aw.exact() == exAw, mx + " + " + mx + " = " + aw.toString() + " (addWide)");
+	chk(sw.exact() == exSw, nmx + " - " + mx + " = " + sw.toString() + " (subWide)");
+	chk(mw.exact() == exMw, mx + " * " + mx + " = " + mw.toString() + " (mulWide)");
+	chk(dmax.addWide(dmin).isZero() && !dmax.addWide(dmin).getSign(), "max + (-max) = 0 (no -0)");
+
+	// Exact divRem on 1/3, -1/3, 1/-3, -1/-3, 0/0, 1/0, -1/0, 0/3, sat
+	DR r13 = done.divRem(dthree);
+	bool id13 = !r13.divByZero && !r13.saturated && !r13.exact
+		&& (r13.quotient.mulWide(dthree) + r13.remainder == done.template widen<2 * L, 2 * R>())
+		&& (r13.quotient.mulWide(dthree).addWide(r13.remainder) == done.template widen<2 * L + 1, 2 * R>());
+	chk(id13, "1 / 3 -> q=" + r13.quotient.toString() + " r=" + r13.remainder.toString()
+		+ " q*3+r==" + (r13.quotient.mulWide(dthree) + r13.remainder).toString());
+
+	const D signsA[] = {done, -done, done, -done};
+	const D signsB[] = {dthree, dthree, -dthree, -dthree};
+	bool signIdOk = true;
+	for (int k = 0; k < 4; ++k)
+	{
+		DR dr = signsA[k].divRem(signsB[k]);
+		W2 recon = dr.quotient.mulWide(signsB[k]) + dr.remainder;
+		if (dr.divByZero || dr.saturated || dr.exact || recon != signsA[k].template widen<2 * L, 2 * R>())
+			signIdOk = false;
+	}
+	chk(signIdOk, "signed divRem identity across (+,+),(-,+),(+,-),(-,-)");
+
+	DR r00 = dz.divRem(dz);
+	DR r10 = done.divRem(dz);
+	DR rm10 = (-done).divRem(dz);
+	DR r03 = dz.divRem(dthree);
+	DR rsat = dmax.divRem(dtk);
+	DR rnsat = dmin.divRem(dtk);
+	chk(r00.divByZero && !r00.saturated && !r00.exact && r00.quotient.isZero() && r00.remainder.isZero(),
+		"0 / 0 -> dbz=1 sat=0 q=0 r=0");
+	chk(r10.divByZero && r10.saturated && !r10.exact && r10.quotient == dmax && r10.remainder == done.template widen<2 * L, 2 * R>(),
+		"1 / 0 -> dbz=1 sat=1 q=max r=1");
+	chk(rm10.divByZero && rm10.saturated && !rm10.exact && rm10.quotient == dmin && rm10.remainder == (-done).template widen<2 * L, 2 * R>(),
+		"-1 / 0 -> dbz=1 sat=1 q=-max r=-1");
+	chk(!r03.divByZero && !r03.saturated && r03.exact && r03.quotient.isZero() && r03.remainder.isZero(),
+		"0 / 3 -> exact=1 q=0 r=0");
+	chk(!rsat.divByZero && rsat.saturated && !rsat.exact && rsat.quotient == dmax && rsat.remainder.isZero(),
+		"max / tick -> sat=1 exact=0 q=max r=0");
+	chk(!rnsat.divByZero && rnsat.saturated && !rnsat.exact && rnsat.quotient == dmin && rnsat.remainder.isZero(),
+		"-max / tick -> sat=1 exact=0 q=-max r=0");
+
+	// Randomized zero-loss fuzz verifying exact algebraic identities
+	std::string line;
+	line.reserve(128);
+	for (int k = 0; k < fuzzCount; ++k)
+	{
+		I128 ta = randTicksLR<L, R>((k % 3) == 0);
+		I128 tb = randTicksLR<L, R>((k % 2) == 0);
+		if (k % 17 == 0) tb = I128(0);
+		D a = fromTicksLR<L, R>(ta);
+		D b = fromTicksLR<L, R>(tb);
+		W1 saw = a.addWide(b);
+		W1 ssw = a.subWide(b);
+		W2 smw = a.mulWide(b);
+		DR sdr = a.divRem(b);
+		// Check exact integer arithmetic via W2 identity + divRem contract.
+		bool ok = (saw.template widen<2 * L, 2 * R>() == a.template widen<2 * L, 2 * R>() + b.template widen<2 * L, 2 * R>())
+			&& (ssw.template widen<2 * L, 2 * R>() == a.template widen<2 * L, 2 * R>() - b.template widen<2 * L, 2 * R>());
+		if (k < 250)
+		{
+			ok = ok && (smw.exact() == a.exact() * b.exact())
+				&& (saw.exact() == a.exact() + b.exact())
+				&& (ssw.exact() == a.exact() - b.exact());
+		}
+		if (!sdr.divByZero && !sdr.saturated)
+		{
+			W2 recon = sdr.quotient.mulWide(b) + sdr.remainder;
+			W3 reconW = sdr.quotient.mulWide(b).addWide(sdr.remainder);
+			ok = ok && (recon == a.template widen<2 * L, 2 * R>())
+				&& (reconW == a.template widen<2 * L + 1, 2 * R>())
+				&& (sdr.exact == sdr.remainder.isZero());
+		}
+		else if (sdr.divByZero)
+		{
+			ok = ok && (sdr.remainder == a.template widen<2 * L, 2 * R>());
+		}
+		else
+		{
+			ok = ok && sdr.remainder.isZero() && !sdr.exact;
+		}
+		++lc;
+		if (!ok)
+		{
+			++lf;
+			if (lf <= 40)
+				std::printf("  [FAIL] loss<%zu,%zu> fuzz k=%d a=%s b=%s\n", L, R, k, a.toString().c_str(), b.toString().c_str());
+		}
+		hash.update(&saw, sizeof(saw));
+		hash.update(&ssw, sizeof(ssw));
+		hash.update(&smw, sizeof(smw));
+		hash.update(&sdr.quotient, sizeof(sdr.quotient));
+		hash.update(&sdr.remainder, sizeof(sdr.remainder));
+	}
+}
+
+static std::string runLosslessSuite(long& lc, long& lf)
+{
+	Sha256 h;
+	testZeroLossFormat<2, 2>(4000, lc, lf, h);
+	testZeroLossFormat<2, 4>(2000, lc, lf, h);
+
+	auto chk = [&](bool ok, const std::string& msg) {
+		++lc;
+		if (!ok) { ++lf; if (lf <= 40) std::printf("  [FAIL] lossless %s\n", msg.c_str()); }
+		else if (!quietHash) std::printf("  [PASS] lossless %s\n", msg.c_str());
+	};
+
+	// AVX-512 wide batch vs Scalar parity across 16,384 pairs + tail lengths.
+	{
+		const size_t N = 16384;
+		std::vector<UDecimal<2, 2>> a(N), b(N), qRef(N), qGot(N);
+		std::vector<UDecimal<3, 2>> awRef(N), awGot(N), swRef(N), swGot(N);
+		std::vector<UDecimal<4, 4>> mwRef(N), mwGot(N), rRef(N), rGot(N);
+		std::vector<uint8_t> exRef(N), exGot(N), satRef(N), satGot(N), dbzRef(N), dbzGot(N);
+		const int32_t eA[] = {0, 0, 1, -1, 99999999, -99999999, 99999999, 10000, -10000, 99999999, -99999999, 67108865, -90071992, 5000, -5000, 12345678};
+		const int32_t eB[] = {0, 1, 0, 0, 99999999, 99999999, -99999999, 30000, 30000, 1, 1, 99999999, 99999999, -30000, -30000, 87654321};
+		for (size_t i = 0; i < 16; ++i) { a[i] = fromTicks<2>(I128(eA[i])); b[i] = fromTicks<2>(I128(eB[i])); }
+		for (size_t i = 16; i < N; ++i)
+		{
+			a[i] = fromTicks<2>(randTicks<2>(true));
+			b[i] = (i % 13 == 0) ? UDecimal<2, 2>{} : fromTicks<2>(randTicks<2>(true));
+		}
+		const UDecBackend saved = udec_get_backend();
+		udec_set_backend(UDecBackend::Scalar);
+		for (size_t i = 0; i < N; ++i)
+		{
+			awRef[i] = a[i].addWide(b[i]);
+			swRef[i] = a[i].subWide(b[i]);
+			mwRef[i] = a[i].mulWide(b[i]);
+			auto dr = a[i].divRem(b[i]);
+			qRef[i] = dr.quotient; rRef[i] = dr.remainder;
+			exRef[i] = dr.exact ? 1u : 0u;
+			satRef[i] = dr.saturated ? 1u : 0u;
+			dbzRef[i] = dr.divByZero ? 1u : 0u;
+		}
+		udec_set_backend(saved);
+		std::unique_ptr<bool[]> exB(new bool[N]()), satB(new bool[N]()), dbzB(new bool[N]());
+		const bool hwAvx = (udec_effective_backend() == UDecBackend::Avx512 && udec_avx512_compiled_in());
+		udec2_add_wide_batch(a.data(), b.data(), awGot.data(), N);
+		udec2_sub_wide_batch(a.data(), b.data(), swGot.data(), N);
+		udec2_mul_wide_batch(a.data(), b.data(), mwGot.data(), N);
+		udec2_div_rem_batch(a.data(), b.data(), qGot.data(), rGot.data(), exB.get(), satB.get(), dbzB.get(), N);
+		long mm = 0;
+		for (size_t i = 0; i < N; ++i)
+		{
+			exGot[i] = exB[i] ? 1u : 0u; satGot[i] = satB[i] ? 1u : 0u; dbzGot[i] = dbzB[i] ? 1u : 0u;
+			if (std::memcmp(&awGot[i], &awRef[i], sizeof(UDecimal<3, 2>)) != 0) ++mm;
+			if (std::memcmp(&swGot[i], &swRef[i], sizeof(UDecimal<3, 2>)) != 0) ++mm;
+			if (std::memcmp(&mwGot[i], &mwRef[i], sizeof(UDecimal<4, 4>)) != 0) ++mm;
+			if (std::memcmp(&qGot[i], &qRef[i], sizeof(UDecimal<2, 2>)) != 0) ++mm;
+			if (std::memcmp(&rGot[i], &rRef[i], sizeof(UDecimal<4, 4>)) != 0) ++mm;
+			if (exGot[i] != exRef[i] || satGot[i] != satRef[i] || dbzGot[i] != dbzRef[i]) ++mm;
+			h.update(&awGot[i], sizeof(UDecimal<3, 2>));
+			h.update(&swGot[i], sizeof(UDecimal<3, 2>));
+			h.update(&mwGot[i], sizeof(UDecimal<4, 4>));
+			h.update(&qGot[i], sizeof(UDecimal<2, 2>));
+			h.update(&rGot[i], sizeof(UDecimal<4, 4>));
+		}
+		const size_t tails[] = {1, 7, 15, 16, 17, 31, 32, 33};
+		for (size_t tn : tails)
+		{
+			udec2_mul_wide_batch(a.data(), b.data(), mwGot.data(), tn);
+			udec2_div_rem_batch(a.data(), b.data(), qGot.data(), rGot.data(), exB.get(), satB.get(), dbzB.get(), tn);
+			for (size_t i = 0; i < tn; ++i)
+			{
+				if (std::memcmp(&mwGot[i], &mwRef[i], sizeof(UDecimal<4, 4>)) != 0) ++mm;
+				if (std::memcmp(&qGot[i], &qRef[i], sizeof(UDecimal<2, 2>)) != 0) ++mm;
+				if (std::memcmp(&rGot[i], &rRef[i], sizeof(UDecimal<4, 4>)) != 0) ++mm;
+			}
+		}
+		chk(mm == 0, std::string("wide batch parity (16,384 elems + tails, ")
+			+ (hwAvx ? "HW-ZMM vs Scalar)" : "SCALAR vs Scalar)"));
+	}
+
+	// UMatrix wide matVecWide / matMulWide vs exact UDecimalExact oracle + quantizeInto.
+	{
+		using M2 = UMatrix<2, 2>;
+		using W2 = M2::WideMatrix;
+		static_assert(M2::WIDE_L == 6 && M2::WIDE_R == 4, "WIDE_L/WIDE_R");
+		M2 w(4, 5), x(5, 1), rhs(5, 3);
+		w(0, 0) = UDecimal<2, 2>("9999.9999"); w(0, 1) = UDecimal<2, 2>("9999.9999");
+		w(0, 2) = UDecimal<2, 2>("-0.0001"); w(0, 3) = UDecimal<2, 2>("1.2345"); w(0, 4) = UDecimal<2, 2>("0.5000");
+		for (size_t r = 1; r < 4; ++r)
+			for (size_t c = 0; c < 5; ++c)
+				w(r, c) = fromTicks<2>(I128(static_cast<int64_t>((r * 37 + c * 91) * 1111) - 50000));
+		x(0, 0) = UDecimal<2, 2>("9999.9999"); x(1, 0) = UDecimal<2, 2>("9999.9999");
+		x(2, 0) = UDecimal<2, 2>("0.0001"); x(3, 0) = UDecimal<2, 2>("-2.3456"); x(4, 0) = UDecimal<2, 2>("3.1415");
+		for (size_t i = 0; i < rhs.size(); ++i)
+			rhs.data()[i] = fromTicks<2>(I128(static_cast<int64_t>(i * 7777) - 40000));
+
+		W2 yw = w.matVecWide(x);
+		W2 pw = w.matMulWide(rhs);
+		bool mvOk = true, mmOk = true, qOk = true;
+		for (size_t r = 0; r < 4; ++r)
+		{
+			UDecimalExact ex{};
+			for (size_t c = 0; c < 5; ++c) ex = ex + w(r, c).exact() * x(c, 0).exact();
+			if (yw(r, 0).exact() != ex) mvOk = false;
+		}
+		for (size_t i = 0; i < 4; ++i)
+		{
+			for (size_t j = 0; j < 3; ++j)
+			{
+				UDecimalExact ex{};
+				for (size_t k = 0; k < 5; ++k) ex = ex + w(i, k).exact() * rhs(k, j).exact();
+				if (pw(i, j).exact() != ex) mmOk = false;
+			}
+		}
+		M2 qMat(4, 3);
+		pw.quantizeInto(qMat);
+		for (size_t i = 0; i < pw.size(); ++i)
+		{
+			UDecimalQuantizationStatus st;
+			UDecimal<2, 2> ref = UDecimal<2, 2>::quantizeExact(pw.data()[i].exact(), st);
+			if (qMat.data()[i] != ref) qOk = false;
+		}
+		chk(mvOk, "UMatrix<2,2>::matVecWide == UDecimalExact oracle (row0=" + yw(0, 0).toString() + ")");
+		chk(mmOk, "UMatrix<2,2>::matMulWide == UDecimalExact oracle");
+		chk(qOk, "UMatrix<6,4>::quantizeInto<2,2> == quantizeExact (single-step RNE)");
+		h.update(yw.data(), yw.byteSize());
+		h.update(pw.data(), pw.byteSize());
+	}
+
+	// 600,000-weight UMatrix<2,2>::matVecWide + 32x64x8 matMulWide (HW-ZMM == Scalar + timing)
+	{
+		using M2 = UMatrix<2, 2>;
+		using W2 = M2::WideMatrix;
+		constexpr size_t ROWS = 600, COLS = 1000;
+		M2 w(ROWS, COLS), x(COLS, 1), a32(32, 64), b64(64, 8);
+		W2 yGot(ROWS, 1), yRef(ROWS, 1), pGot(32, 8), pRef(32, 8);
+		uint64_t lrng = 0x9E3779B97F4A7C15ULL;
+		auto nxt = [&]() noexcept -> UDecimal<2, 2> {
+			lrng ^= lrng << 13; lrng ^= lrng >> 7; lrng ^= lrng << 17;
+			return fromTicks<2>(I128(static_cast<int64_t>(lrng % 1999ULL) - 999));
+		};
+		for (size_t i = 0; i < w.size(); ++i) w.data()[i] = nxt();
+		for (size_t i = 0; i < x.size(); ++i) x.data()[i] = nxt();
+		for (size_t i = 0; i < a32.size(); ++i) a32.data()[i] = nxt();
+		for (size_t i = 0; i < b64.size(); ++i) b64.data()[i] = nxt();
+
+		const UDecBackend saved = udec_get_backend();
+		udec_set_backend(UDecBackend::Scalar);
+		w.matVecWideInto(x, yRef);
+		a32.matMulWideInto(b64, pRef);
+		udec_set_backend(saved);
+
+		auto t0 = std::chrono::steady_clock::now();
+		w.matVecWideInto(x, yGot);
+		auto t1 = std::chrono::steady_clock::now();
+		a32.matMulWideInto(b64, pGot);
+		double mvMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+		long mm = 0;
+		for (size_t i = 0; i < yGot.size(); ++i)
+			if (std::memcmp(&yGot.data()[i], &yRef.data()[i], sizeof(M2::WideScalar)) != 0) ++mm;
+		for (size_t i = 0; i < pGot.size(); ++i)
+			if (std::memcmp(&pGot.data()[i], &pRef.data()[i], sizeof(M2::WideScalar)) != 0) ++mm;
+		const bool hwAvx = (udec_effective_backend() == UDecBackend::Avx512 && udec_avx512_compiled_in());
+		chk(mm == 0, std::string("UMatrix<2,2> 600k matVecWide + 32x64x8 matMulWide (")
+			+ (hwAvx ? "HW-ZMM" : "SCALAR") + ") y[0]=" + yGot(0, 0).toString());
+		if (!quietHash)
+			std::printf("    matVecWide (600k, %-6s): %6.1f ms  y[0]=%s\n",
+				hwAvx ? "HW-ZMM" : "SCALAR", mvMs, yGot(0, 0).toString().c_str());
+		h.update(yGot.data(), yGot.byteSize());
+		h.update(pGot.data(), pGot.byteSize());
+	}
 	return h.hex();
 }
 
@@ -1787,6 +2114,17 @@ int main(int argc, char** argv)
 		std::printf("[8] UMatrix 600k-Weight Battery              : %7ld checks, %ld fails (%.1f ms)\n",
 			matChecks, matFails, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
 
+	secStart = secEnd;
+	beginLiveSection("[9] Zero-Loss Primitives (addWide, subWide, mulWide, divRem, matVecWide, matMulWide)");
+	long lossChecks = 0, lossFails = 0;
+	std::string losslessHash = runLosslessSuite(lossChecks, lossFails);
+	checks += lossChecks;
+	fails += lossFails;
+	secEnd = std::chrono::steady_clock::now();
+	if (!quietHash)
+		std::printf("[9] Zero-Loss Primitives Suite               : %7ld checks, %ld fails (%.1f ms)\n",
+			lossChecks, lossFails, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
+
 	if (doLargeN)
 	{
 		secStart = secEnd;
@@ -1822,6 +2160,7 @@ int main(int argc, char** argv)
 		std::printf("  BATCH_SHA256=%s\n", batchHash.c_str());
 		std::printf("  ASYM_SHA256=%s\n", asymHash.c_str());
 		std::printf("  UMATRIX_SHA256=%s\n", umatrixHash.c_str());
+		std::printf("  LOSSLESS_SHA256=%s\n", losslessHash.c_str());
 		std::printf("=================================================================\n");
 	}
 	else
@@ -1832,6 +2171,7 @@ int main(int argc, char** argv)
 		std::printf("BATCH_SHA256=%s\n", batchHash.c_str());
 		std::printf("ASYM_SHA256=%s\n", asymHash.c_str());
 		std::printf("UMATRIX_SHA256=%s\n", umatrixHash.c_str());
+		std::printf("LOSSLESS_SHA256=%s\n", losslessHash.c_str());
 	}
 	return fails ? 1 : 0;
 }

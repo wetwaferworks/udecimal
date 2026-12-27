@@ -1,6 +1,8 @@
 // UDecimal_cuda.cuh
-// Opt-in CUDA device kernels for UDecimal<2> batch arithmetic and tick
-// conversions, executing UDecimal<2> directly on GPU via UDEC_HD methods.
+// Opt-in portable C++ CUDA device kernels for UDecimal<L, R>, zero-loss
+// widening / divRem primitives, and UMatrix<L, R> (including wide-accumulator
+// matVecWide / matMulWide), executing UDecimal directly on GPU via UDEC_HD
+// methods with zero inline PTX.
 //
 // Enable via CMake -DUDEC_CUDA=ON (or compile directly with nvcc).
 //
@@ -94,7 +96,6 @@ static __global__ void ticks_to_udec2_kernel(
 	}
 }
 
-
 // ---------- Generic UMatrix<L, R> CUDA Kernels (L + R <= 2048, stack-only) ----------
 
 template <size_t L, size_t R>
@@ -170,5 +171,108 @@ static __global__ void umatrix_matmul_kernel(
 	}
 }
 
-#endif // __CUDACC__
+// ---------- Zero-Loss Widening, DivRem & Wide-Accumulator UMatrix Kernels ----------
+
+template <size_t L, size_t R>
+static __global__ void udec_add_wide_kernel(
+	const UDecimal<L, R>* a, const UDecimal<L, R>* b,
+	UDecimal<L + 1, R>* out, size_t n)
+{
+	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx < n) out[idx] = a[idx].addWide(b[idx]);
+}
+
+template <size_t L, size_t R>
+static __global__ void udec_sub_wide_kernel(
+	const UDecimal<L, R>* a, const UDecimal<L, R>* b,
+	UDecimal<L + 1, R>* out, size_t n)
+{
+	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx < n) out[idx] = a[idx].subWide(b[idx]);
+}
+
+template <size_t L, size_t R>
+static __global__ void udec_mul_wide_kernel(
+	const UDecimal<L, R>* a, const UDecimal<L, R>* b,
+	UDecimal<2 * L, 2 * R>* out, size_t n)
+{
+	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx < n) out[idx] = a[idx].mulWide(b[idx]);
+}
+
+template <size_t L, size_t R>
+static __global__ void udec_div_rem_kernel(
+	const UDecimal<L, R>* a, const UDecimal<L, R>* b,
+	typename UDecimal<L, R>::DivRemResult* out, uint8_t* idOk, size_t n)
+{
+	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx < n)
+	{
+		typename UDecimal<L, R>::DivRemResult dr = a[idx].divRem(b[idx]);
+		out[idx] = dr;
+		if (idOk != nullptr)
+		{
+			if (!dr.divByZero && !dr.saturated)
+			{
+				UDecimal<2 * L, 2 * R> recon = dr.quotient.mulWide(b[idx]) + dr.remainder;
+				idOk[idx] = (recon == a[idx].template widen<2 * L, 2 * R>()) ? 1u : 0u;
+			}
+			else
+			{
+				idOk[idx] = 1u;
+			}
+		}
+	}
+}
+
+template <size_t L, size_t R>
+static __global__ void umatrix_matvec_wide_kernel(
+	const UDecimal<L, R>* w, const UDecimal<L, R>* x,
+	UDecimal<2 * L + 2, 2 * R>* y,
+	size_t rows, size_t cols)
+{
+	size_t r = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (r < rows)
+	{
+		const size_t base = r * cols;
+		UDecimal<2 * L + 2, 2 * R> acc{};
+		for (size_t c = 0; c < cols; ++c)
+		{
+			const UDecimal<L, R> wc = w[base + c];
+			if (wc.isZero()) continue;
+			const UDecimal<L, R> xc = x[c];
+			if (xc.isZero()) continue;
+			acc += wc.mulWide(xc).template widen<2 * L + 2, 2 * R>();
+		}
+		y[r] = acc;
+	}
+}
+
+template <size_t L, size_t R>
+static __global__ void umatrix_matmul_wide_kernel(
+	const UDecimal<L, R>* a, const UDecimal<L, R>* b,
+	UDecimal<2 * L + 2, 2 * R>* c,
+	size_t rows, size_t inner, size_t cols)
+{
+	size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	size_t total = rows * cols;
+	if (idx < total)
+	{
+		size_t i = idx / cols;
+		size_t j = idx % cols;
+		const size_t aBase = i * inner;
+		UDecimal<2 * L + 2, 2 * R> acc{};
+		for (size_t k = 0; k < inner; ++k)
+		{
+			const UDecimal<L, R> aik = a[aBase + k];
+			if (aik.isZero()) continue;
+			const UDecimal<L, R> bkj = b[k * cols + j];
+			if (bkj.isZero()) continue;
+			acc += aik.mulWide(bkj).template widen<2 * L + 2, 2 * R>();
+		}
+		c[idx] = acc;
+	}
+}
+
+#endif  // __CUDACC__
 #endif  // UDECIMAL_INCLUDE_UDECIMAL_CUDA_CUH_
