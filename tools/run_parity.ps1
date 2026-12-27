@@ -1,4 +1,4 @@
-# run_parity.ps1 - Cross-compiler parity runner for UDecimal
+﻿# run_parity.ps1 - Cross-compiler parity runner for UDecimal
 # Compiles and runs udecimal_battery across every available compiler on this
 # machine (MSYS2 g++, MSVC cl.exe, Clang, WSL g++, CUDA nvcc) and verifies
 # bit-exact TRANSCRIPT_SHA256 and BATCH_SHA256 parity.
@@ -88,7 +88,7 @@ if (Test-Path $VsWhere) {
 # 4. WSL g++ (if installed)
 $Wsl = Get-Command wsl -ErrorAction SilentlyContinue
 if ($Wsl) {
-    $WslRepo = (& wsl -d Ubuntu-TensorOS -- wslpath -a $RepoRoot 2>$null)
+    $WslRepo = (& wsl -d Ubuntu-TensorOS -- wslpath -u ($RepoRoot -replace '\\', '/') 2>$null)
     if ($WslRepo) {
         $WslRepo = $WslRepo.Trim()
         $WslOut = (& wsl -d Ubuntu-TensorOS -- bash -lc "g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -I'$WslRepo/include' '$WslRepo/src/udecimal_battery.cpp' -o /tmp/ub_wsl_scalar && ulimit -s 1024 && /tmp/ub_wsl_scalar --quiet-hash --test-large-n" 2>&1) -join [Environment]::NewLine
