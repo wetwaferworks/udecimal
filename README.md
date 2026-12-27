@@ -166,7 +166,7 @@ UMatrixTick32::matMulWideInto(A, tW, C);    // live UMatrix<2,2> activations x f
 ```
 
 - **Bit-exact parity:** Produces identical `UDecimal<6, 4>` results to `UMatrix<2, 2>::matMulWideInto` and `matVecWideInto` across Scalar, AVX2, AVX-512, and CUDA (`udec_cuda::launch_tick32_matmul_wide`), including `K = 20,002` extreme sign cancellation.
-- **Safe mutation & backend switching:** `setTick` / `setDecimal` automatically invalidate cached RHS panels, and runtime `udec_set_backend()` switches after `freeze()` transparently re-pack when the active panel width changes.
+- **Safe mutation & backend switching:** `setTick` / `setDecimal` and the mutable `data()` / `rowPtr()` accessors automatically invalidate cached RHS panels (call `packForRhs()` again after bulk edits; the `const` accessors keep them), and runtime `udec_set_backend()` switches after `freeze()` transparently re-pack when the active panel width changes.
 
 ## Noisy CAPTCHA Learner Demo (`udecimal_captcha_demo`)
 

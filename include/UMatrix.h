@@ -2069,12 +2069,6 @@ private:
 		return (cols + 15u) & ~size_t{15u};
 	}
 
-	void invalidateRhsPanels() noexcept
-	{
-		m_bPanels = umat_detail::AlignedInt32Buf{};
-		m_bPanelWidth = 0;
-	}
-
 	static int32_t clampTick(int32_t t) noexcept
 	{
 		if (t > umat_detail::UMAT_UDEC2_MAX_TICK) return umat_detail::UMAT_UDEC2_MAX_TICK;
@@ -2167,7 +2161,7 @@ public:
 			for (size_t r = 0; r < R; ++r)
 			{
 				const UDecimal<2, 2>* srcRow = srcData + r * C;
-				int32_t* dstRow = out.rowPtr(r);
+				int32_t* dstRow = out.m_ticks.data() + r * out.m_rowStride;
 #if UMAT_HAS_AVX512
 				if (useAvx512)
 				{
@@ -2208,10 +2202,19 @@ public:
 	[[nodiscard]] bool empty() const noexcept { return m_rows == 0 || m_cols == 0; }
 	[[nodiscard]] size_t size() const noexcept { return m_rows * m_cols; }
 
-	[[nodiscard]] int32_t* data() noexcept { return m_ticks.data(); }
+	// Drops any pre-packed RHS panels so later edits through mutable pointers cannot leave them stale.
+	void invalidateRhsCache() noexcept
+	{
+		m_bPanels = umat_detail::AlignedInt32Buf{};
+		m_bPanelWidth = 0;
+	}
+
+	// Mutable access: invalidates pre-packed RHS panels; call packForRhs() again after bulk edits to restore zero-allocation packing.
+	[[nodiscard]] int32_t* data() noexcept { invalidateRhsCache(); return m_ticks.data(); }
 	[[nodiscard]] const int32_t* data() const noexcept { return m_ticks.data(); }
 
-	[[nodiscard]] int32_t* rowPtr(size_t r) noexcept { return m_ticks.data() + r * m_rowStride; }
+	// Mutable access: invalidates pre-packed RHS panels; call packForRhs() again after bulk edits to restore zero-allocation packing.
+	[[nodiscard]] int32_t* rowPtr(size_t r) noexcept { invalidateRhsCache(); return m_ticks.data() + r * m_rowStride; }
 	[[nodiscard]] const int32_t* rowPtr(size_t r) const noexcept { return m_ticks.data() + r * m_rowStride; }
 
 	[[nodiscard]] int32_t tickAt(size_t r, size_t c) const noexcept
@@ -2236,7 +2239,7 @@ public:
 		if (r >= m_rows || c >= m_cols)
 			throw std::out_of_range("UMatrixTick32::setTick: index out of range");
 		m_ticks.data()[r * m_rowStride + c] = clampTick(tick);
-		invalidateRhsPanels();
+		invalidateRhsCache();
 	}
 
 	void setDecimal(size_t r, size_t c, const UDecimal<2, 2>& v)
@@ -2248,7 +2251,7 @@ public:
 	{
 		if (m_rows == 0 || m_cols == 0)
 		{
-			invalidateRhsPanels();
+			invalidateRhsCache();
 			return;
 		}
 #if !defined(__CUDA_ARCH__)
@@ -2266,7 +2269,7 @@ public:
 		(void)eff;
 		if (pw == 0)
 		{
-			invalidateRhsPanels();
+			invalidateRhsCache();
 			return;
 		}
 		umat_detail::pack_tick_panels(m_ticks.data(), m_rows, m_cols, m_rowStride, pw, m_bPanels);

@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 static int g_fails = 0;
@@ -313,12 +314,110 @@ static void testExtremeCancellation20002()
     check(mvZero, "matVecWideInto K=20,002 cancellation produces exact 0");
 }
 
+// Round 5 regression: direct edits through mutable data() / rowPtr() must drop
+// the pre-packed RHS panels so Scalar, AVX2, and AVX-512 all see the new weights.
+static void testRound5StaleRhsCache()
+{
+    const size_t M = 3, K = 19, N = 17;
+    uint64_t seed = 0x0DDBA11C0FFEE123ULL;
+    UMatrix<2, 2> A(M, K), B(K, N);
+    for (size_t i = 0; i < A.size(); ++i) A.data()[i] = randUdec(seed);
+    for (size_t i = 0; i < B.size(); ++i) B.data()[i] = randUdec(seed);
+
+    const std::array<UDecBackend, 3> backends = {
+        UDecBackend::Scalar, UDecBackend::Avx2, UDecBackend::Avx512
+    };
+
+    auto reference = [&](const UMatrix<2, 2>& rhs) {
+        udec_set_backend(UDecBackend::Scalar);
+        UMatrix<6, 4> ref(M, N);
+        A.matMulWideInto(rhs, ref);
+        return ref;
+    };
+
+    auto checkAllBackends = [&](const UMatrixTick32& tA, const UMatrixTick32& tB,
+                                const UMatrix<6, 4>& ref, const char* msg) {
+        for (UDecBackend b : backends)
+        {
+            udec_set_backend(b);
+            UMatrix<6, 4> outTT(M, N), outMT(M, N);
+            UMatrixTick32::matMulWideInto(tA, tB, outTT);
+            UMatrixTick32::matMulWideInto(A, tB, outMT);
+            check(wideEqual(ref, outTT), msg);
+            check(wideEqual(ref, outMT), msg);
+        }
+    };
+
+    UMatrixTick32 tA = A.freeze(false);
+    UMatrixTick32 tB = B.freeze(true);
+
+    // Packed baseline agrees with the reference on every backend.
+    for (UDecBackend b : backends)
+    {
+        udec_set_backend(b);
+        tB.packForRhs();
+        checkAllBackends(tA, tB, reference(B), "Round 5: packed baseline matches reference");
+    }
+
+    // Const accessors must preserve the packed panels.
+    for (UDecBackend b : backends)
+    {
+        udec_set_backend(b);
+        tB.packForRhs();
+        const bool packedBefore = tB.isPackedForRhs();
+        const int32_t* cd = std::as_const(tB).data();
+        const int32_t* cr = std::as_const(tB).rowPtr(0);
+        check(cd != nullptr && cr != nullptr, "Round 5: const accessors return pointers");
+        check(tB.isPackedForRhs() == packedBefore, "Round 5: const data()/rowPtr() keep packed panels");
+    }
+
+    // Edit through mutable data().
+    int32_t dataEdit = 12345678;
+    for (UDecBackend b : backends)
+    {
+        udec_set_backend(b);
+        tB.packForRhs();
+        const bool packedOnBackend = tB.isPackedForRhs();
+        dataEdit += 1111111;  // a fresh value each round, so stale panels cannot coincide
+        tB.data()[2 * tB.rowStride() + 3] = dataEdit;
+        B(2, 3) = tB.getDecimal(2, 3);
+        if (packedOnBackend)
+            check(!tB.isPackedForRhs(), "Round 5: mutable data() invalidates packed panels");
+        checkAllBackends(tA, tB, reference(B), "Round 5: edit via data() seen identically on every backend");
+    }
+
+    // Edit through mutable rowPtr(r).
+    int32_t rowEdit = -87654321;
+    for (UDecBackend b : backends)
+    {
+        udec_set_backend(b);
+        tB.packForRhs();
+        const bool packedOnBackend = tB.isPackedForRhs();
+        rowEdit += 2222222;  // a fresh value each round, so stale panels cannot coincide
+        tB.rowPtr(5)[9] = rowEdit;
+        B(5, 9) = tB.getDecimal(5, 9);
+        if (packedOnBackend)
+            check(!tB.isPackedForRhs(), "Round 5: mutable rowPtr() invalidates packed panels");
+        checkAllBackends(tA, tB, reference(B), "Round 5: edit via rowPtr() seen identically on every backend");
+    }
+
+    // Explicit invalidateRhsCache() and re-pack restore the fast path.
+    udec_set_backend(UDecBackend::Avx512);
+    tB.packForRhs();
+    tB.invalidateRhsCache();
+    check(!tB.isPackedForRhs() && tB.packedPanelWidth() == 0, "Round 5: invalidateRhsCache() drops panels");
+    checkAllBackends(tA, tB, reference(B), "Round 5: result after invalidateRhsCache() matches reference");
+    tB.packForRhs();
+    checkAllBackends(tA, tB, reference(B), "Round 5: result after re-pack matches reference");
+}
+
 int main()
 {
     testLayoutAndAlignment();
     testCopyMoveAndInvalidation();
     testMatMulAndMatVecParity();
     testExtremeCancellation20002();
+    testRound5StaleRhsCache();
     udec_set_backend(UDecBackend::Auto);
     if (g_fails == 0)
     {
