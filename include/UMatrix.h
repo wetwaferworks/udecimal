@@ -1242,74 +1242,21 @@ public:
 		return out;
 	}
 
-	// Single-step exact RNE quantization to UMatrix<L2, R2> (zero heap allocations).
+	// Single-step exact RNE quantization to UMatrix<L2, R2>, delegating each element to
+	// UDecimal::castTo<L2, R2>. When outStatuses is non-null it is resized to the element
+	// count and receives each element's UDecimalQuantizationStatus.
 	template <size_t L2, size_t R2>
-	void quantizeInto(UMatrix<L2, R2>& out) const
+	void quantizeInto(UMatrix<L2, R2>& out, std::vector<UDecimalQuantizationStatus>* outStatuses = nullptr) const
 	{
 		if (rows_ != out.rows() || cols_ != out.cols())
 			throw std::invalid_argument("UMatrix::quantizeInto: shape mismatch");
-		using Dst = UDecimal<L2, R2>;
-		for (size_t idx = 0; idx < data_.size(); ++idx)
+		const size_t n = data_.size();
+		if (outStatuses != nullptr) outStatuses->assign(n, UDecimalQuantizationStatus{});
+		for (size_t idx = 0; idx < n; ++idx)
 		{
-			const Scalar& v = data_[idx];
-			Dst dst{};
-			if constexpr (L2 >= L && R2 >= R)
-			{
-				dst = v.template widen<L2, R2>();
-			}
-			else
-			{
-				bool ovf = false;
-				const size_t copyL = (L < L2) ? L : L2;
-				for (size_t k = 0; k < copyL; ++k)
-					dst.setLeftPair(L2 - 1 - k, v.leftPair(L - 1 - k));
-				if constexpr (L > L2)
-				{
-					for (size_t k = 0; k < L - L2; ++k)
-						if (v.leftPair(k) != 0) ovf = true;
-				}
-				const size_t copyR = (R < R2) ? R : R2;
-				for (size_t k = 0; k < copyR; ++k)
-					dst.setRightPair(k, v.rightPair(k));
-				bool up = false;
-				if constexpr (R > R2)
-				{
-					const uint8_t guard = v.rightPair(R2);
-					if (guard > 50u) up = true;
-					else if (guard == 50u)
-					{
-						bool sticky = false;
-						for (size_t k = R2 + 1; k < R; ++k)
-							if (v.rightPair(k) != 0) { sticky = true; break; }
-						const uint8_t lsb = (R2 > 0) ? dst.rightPair(R2 - 1) : dst.leftPair(L2 - 1);
-						if (sticky || (lsb % 2u != 0u)) up = true;
-					}
-				}
-				if (up && !ovf)
-				{
-					uint8_t carry = 1;
-					for (size_t k = R2; k-- > 0 && carry != 0;)
-					{
-						uint8_t s = static_cast<uint8_t>(dst.rightPair(k) + carry);
-						if (s >= 100u) { dst.setRightPair(k, 0); carry = 1; }
-						else { dst.setRightPair(k, s); carry = 0; }
-					}
-					for (size_t k = L2; k-- > 0 && carry != 0;)
-					{
-						uint8_t s = static_cast<uint8_t>(dst.leftPair(k) + carry);
-						if (s >= 100u) { dst.setLeftPair(k, 0); carry = 1; }
-						else { dst.setLeftPair(k, s); carry = 0; }
-					}
-					if (carry != 0) ovf = true;
-				}
-				if (ovf)
-				{
-					for (size_t k = 0; k < L2; ++k) dst.setLeftPair(k, 99);
-					for (size_t k = 0; k < R2; ++k) dst.setRightPair(k, 99);
-				}
-				dst.setSignRaw(v.getSign());
-			}
-			out.data()[idx] = dst;
+			UDecimalQuantizationStatus st{};
+			out.data()[idx] = data_[idx].template castTo<L2, R2>(&st);
+			if (outStatuses != nullptr) (*outStatuses)[idx] = st;
 		}
 	}
 
@@ -1620,7 +1567,6 @@ public:
 			return false;
 		const size_t newRows = static_cast<size_t>(hdrRows);
 		const size_t newCols = static_cast<size_t>(hdrCols);
-		if ((newRows == 0) != (newCols == 0)) return false;
 		size_t count = 0;
 		try { count = checkedProduct(newRows, newCols); }
 		catch (const std::length_error&) { return false; }

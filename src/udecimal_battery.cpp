@@ -2599,12 +2599,17 @@ int main(int argc, char** argv)
 				}
 				if (probe.loadBinary(advPath) || probe != sentinel) r2ok = false;
 			}
-			// (e) asymmetric zero-area (0, UINT64_MAX).
+			// (e) asymmetric zero-area (0, UINT64_MAX) is a valid empty shape: the element
+			// count is 0, so it loads as a 0 x UINT64_MAX matrix without allocating.
 			{
 				std::vector<uint8_t> pay;
 				auto file = makeHdr(0u, std::numeric_limits<uint64_t>::max(), pay);
 				writeRaw(file);
-				if (probe.loadBinary(advPath) || probe != sentinel) r2ok = false;
+				UMatrix<2, 2> zeroArea = sentinel;
+				if (!zeroArea.loadBinary(advPath) || zeroArea.rows() != 0u ||
+					zeroArea.cols() != static_cast<size_t>(std::numeric_limits<uint64_t>::max()))
+					r2ok = false;
+				probe = sentinel;
 			}
 			// (f) 48-byte oversized header (no OOM).
 			{

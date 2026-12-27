@@ -265,10 +265,11 @@ private:
 			}
 			if (est > 99u) est = 99u;
 			mulSmallInto(b, est, trial);
+			// trial == b * est here; each correction step subtracts one b instead of re-multiplying.
 			while (est > 0u && cmp(trial, r) > 0)
 			{
 				--est;
-				mulSmallInto(b, est, trial);
+				subInPlace(trial, b);
 			}
 			q[i] = static_cast<uint8_t>(est);
 			if (est != 0u) subInPlace(r, trial);
@@ -2238,39 +2239,17 @@ private:
 	UDEC_HD UDecimal sqrtWithBuffers(
 		uint8_t* rem, uint8_t* q, uint8_t* trial, uint8_t* bestTrial, size_t bufLen) const noexcept
 	{
-		// Work on N = L + R + 1 pairs (LSB-first in rem/q/trial).
-		// Input M has L + R pairs; scaled by 100^(R + 1) => total pairs P = L + 2*R + 1.
-		// Output root has (P + 1)/2? We want EXACTLY K = L + R + 1 root pairs (so K pairs => 2*K input pairs!).
-		// Wait: X = M * 100^(-R), so sqrt(X) * 100^(R + 1) = sqrt(M * 100^(R + 2)).
-		// For L+R+1 root pairs: pair stream length = 2*(L+R+1). Top pairs pad with leading 0.
-		constexpr size_t K = L + R + 1;
+		// Invariant: the input stream is M * 100^(R + 1), i.e. L + 2*R + 1 base-100 pairs
+		// (the L + R pairs of this value, most significant first, then R + 1 zero pairs).
+		// Each step brings down one base-100 pair and produces one decimal digit, so the
+		// digit-by-digit root q ends as floor(sqrt(X) * 10^(2*R + 1)): L + 2*R integer and
+		// fraction digits plus one guard digit used for round-to-nearest-even.
 		for (size_t i = 0; i < bufLen; ++i) { rem[i] = 0u; q[i] = 0u; trial[i] = 0u; bestTrial[i] = 0u; }
 		size_t remLen = 0;
 		size_t qLen = 0;
-		// Stream K pairs from MSB to LSB: each step brings down ONE base-100 pair!
-		//Wait: bringing down ONE base-100 pair multiplies q by 10 and rem by 100!
-		//Better: bring down TWO base-100 pairs (base-10000 step) OR compute in base-10 digits (2*K digits)!
-		// Base-10 digit-by-digit: bring down ONE base-100 pair (2 decimal digits) per output decimal digit!
-		// Total output decimal digits = 2*(L + R) + 1 guard decimal digit!
-		// Even simpler & crystal clear: bring down pairs of input decimal digits:
-		// X = D * 10^(-2R), sqrt(X) * 10^(2R + 1) = sqrt(D * 10^(2R + 2)).
-		// Each output decimal digit consumes 2 input decimal digits (1 base-100 pair!).
-		// Wait: D has 2*(L + R) decimal digits = L + R base-100 pairs.
-		// D * 10^(2R + 2) has 2*L + 4*R + 2 decimal digits = L + 2*R + 1 base-100 pairs!
-		// So bringing down 1 base-100 pair per output decimal digit gives EXACTLY L + 2*R + 1 decimal digits:
-		// 2*L? No: L*2 + R*2 + 1? Wait:
-		// If L=2, R=2: D has 8 dec digits (4 pairs), D*10^6 has 14 dec digits (7 pairs).
-		// sqrt(10^14) has 7 dec digits = 4 int + 4 frac? No! 2*L=4 int + 2*R=4 frac + 1 guard = 9 dec digits!
-		// So we need 9 pairs = 2*(2*L + 2*R + 1) dec digits, shifted by 2*R + 2 = 6 trailing dec digits (3 zero pairs),
-		// Wait: 2*L+2*R+1 = 9: max X has 4 int digits => sqrt max < 100 (2 int digits), so 2 int + 4 frac + 1 guard = 7 dec digits!
-		// And for general L, R: sqrt(10^(2L)) = 10^L (L int dec digits!).
-		// Max output has L int dec digits + 2*R frac dec digits + 1 guard dec digit = L + 2*R + 1 dec digits!
-		// Input stream length = (L + 2*R + 1) base-100 pairs:
-		//   first (L + R) pairs from this number (left[0..L-1], right[0..R-1]),
-		//   followed by (R + 1) zero pairs!
 		constexpr size_t TOTAL_DIGS = L + 2 * R + 1;
-		// Maintain rem and q in base-100 LSB-first? Even cleaner: base-100 limbs with digit step base-10:
-		// At each step: rem = rem * 100 + nextPair; find d in 0..9 such that (20*q + d)*d <= rem.
+		// Base-100 limbs, one decimal digit per step:
+		// rem = rem * 100 + nextPair; find largest d in 0..9 with (20*q + d)*d <= rem;
 		// rem -= (20*q + d)*d; q = q * 10 + d.
 		for (size_t step = 0; step < TOTAL_DIGS; ++step)
 		{
@@ -2378,7 +2357,6 @@ private:
 				carry /= 100u;
 			}
 		}
-		(void)K;
 		UDecimal out;
 		for (size_t i = 0; i < R; ++i)
 			out.right[R - 1 - i] = (i < qLen) ? q[i] : 0u;
@@ -4331,6 +4309,9 @@ inline void udec2_mul_wide_batch(
 	for (size_t i = 0; i < n; ++i) out[i] = a[i].mulWide(b[i]);
 }
 
+// outR may be nullptr to compute only quotients and flags.
+// outExact, outSat, and outDbz (each may be nullptr) must be disjoint from
+// a, b, outQ, and outR; the overlap staging below covers only a, b, outQ, and outR.
 inline void udec2_div_rem_batch(
 	const UDecimal<2, 2>* a, const UDecimal<2, 2>* b,
 	UDecimal<2, 2>* outQ, UDecimal<4, 4>* outR,
@@ -4405,17 +4386,20 @@ inline void udec2_div_rem_batch(
 				outQ[i + k].setLeftPair(0, q0[k]); outQ[i + k].setLeftPair(1, q1[k]);
 				outQ[i + k].setRightPair(0, q2[k]); outQ[i + k].setRightPair(1, q3[k]);
 				outQ[i + k].setSignRaw(qs[k] != 0);
-				if (dz[k] != 0)
+				if (outR != nullptr)
 				{
-					outR[i + k] = origA.template widen<4, 4>();
-				}
-				else
-				{
-					outR[i + k].setLeftPair(0, 0); outR[i + k].setLeftPair(1, 0);
-					outR[i + k].setLeftPair(2, 0); outR[i + k].setLeftPair(3, 0);
-					outR[i + k].setRightPair(0, m0[k]); outR[i + k].setRightPair(1, m1[k]);
-					outR[i + k].setRightPair(2, m2[k]); outR[i + k].setRightPair(3, m3[k]);
-					outR[i + k].setSignRaw(ms[k] != 0);
+					if (dz[k] != 0)
+					{
+						outR[i + k] = origA.template widen<4, 4>();
+					}
+					else
+					{
+						outR[i + k].setLeftPair(0, 0); outR[i + k].setLeftPair(1, 0);
+						outR[i + k].setLeftPair(2, 0); outR[i + k].setLeftPair(3, 0);
+						outR[i + k].setRightPair(0, m0[k]); outR[i + k].setRightPair(1, m1[k]);
+						outR[i + k].setRightPair(2, m2[k]); outR[i + k].setRightPair(3, m3[k]);
+						outR[i + k].setSignRaw(ms[k] != 0);
+					}
 				}
 				if (outExact != nullptr) outExact[i + k] = (ex[k] != 0);
 				if (outSat != nullptr) outSat[i + k] = (st[k] != 0);
@@ -4430,7 +4414,7 @@ inline void udec2_div_rem_batch(
 	{
 		UDecimal<2, 2>::DivRemResult dr = a[i].divRem(b[i]);
 		outQ[i] = dr.quotient;
-		outR[i] = dr.remainder;
+		if (outR != nullptr) outR[i] = dr.remainder;
 		if (outExact != nullptr) outExact[i] = dr.exact;
 		if (outSat != nullptr) outSat[i] = dr.saturated;
 		if (outDbz != nullptr) outDbz[i] = dr.divByZero;

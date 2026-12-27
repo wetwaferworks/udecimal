@@ -24,6 +24,7 @@
 #include "UDecimalConv.h"
 #include "UDecimalConv_cuda.cuh"
 #include "UDecimal_cuda.cuh"
+#include "UMatrix.h"
 
 #include <cfenv>
 #include <cmath>
@@ -34,6 +35,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 
@@ -536,6 +538,86 @@ void test_keyes_seven_kelly() {
 	check(!udec_cuda::pointers_overlap(buf, 0, buf, 16), "pointers_overlap ignores zero length");
 }
 
+
+// Audit regression: udec2_div_rem_batch with outR == nullptr (quotients and flags only),
+// across Scalar, AVX2, and AVX-512 backend requests, including divide-by-zero,
+// exact and inexact quotients, negative operands, and a partial final 16-lane chunk.
+void test_div_rem_batch_null_remainder() {
+	const UDecBackend prev = udec_get_backend();
+	constexpr size_t N = 37;
+	std::vector<UDecimal<2, 2>> a(N), b(N);
+	const char* av[] = {"12.5000", "-7.2500", "0.0000", "9999.9999", "1.0000", "-3.3333", "100.0000", "0.0001"};
+	const char* bv[] = {"2.5000", "0.0000", "0.0000", "3.0000", "3.0000", "-1.1000", "-0.0007", "7.0000"};
+	for (size_t i = 0; i < N; ++i) {
+		a[i] = UDecimal<2, 2>(av[i % 8]);
+		b[i] = UDecimal<2, 2>(bv[(i / 2) % 8]);
+	}
+	b[5] = UDecimal<2, 2>("0.0000");
+	std::vector<UDecimal<2, 2>> qRef(N);
+	std::vector<UDecimal<4, 4>> rRef(N);
+	bool exRef[N]{}, satRef[N]{}, dzRef[N]{};
+	udec_set_backend(UDecBackend::Scalar);
+	udec2_div_rem_batch(a.data(), b.data(), qRef.data(), rRef.data(), exRef, satRef, dzRef, N);
+
+	bool sawDbz = false, sawExact = false, sawInexact = false;
+	for (size_t i = 0; i < N; ++i) {
+		if (dzRef[i]) sawDbz = true;
+		else if (exRef[i]) sawExact = true;
+		else sawInexact = true;
+	}
+	check(sawDbz && sawExact && sawInexact, "div_rem null-remainder inputs cover divide-by-zero, exact, and inexact quotients");
+
+	for (UDecBackend bk : {UDecBackend::Scalar, UDecBackend::Avx2, UDecBackend::Avx512, UDecBackend::Auto}) {
+		udec_set_backend(bk);
+		std::vector<UDecimal<2, 2>> q(N, UDecimal<2, 2>("1.0000"));
+		bool ex[N]{}, sat[N]{}, dz[N]{};
+		udec2_div_rem_batch(a.data(), b.data(), q.data(), nullptr, ex, sat, dz, N);
+		bool ok = true;
+		for (size_t i = 0; i < N; ++i) {
+			if (q[i] != qRef[i] || ex[i] != exRef[i] || sat[i] != satRef[i] || dz[i] != dzRef[i]) ok = false;
+		}
+		check(ok, "udec2_div_rem_batch with outR == nullptr matches scalar quotients and flags");
+
+		// Remainder output still matches when a buffer is supplied.
+		std::vector<UDecimal<2, 2>> q2(N);
+		std::vector<UDecimal<4, 4>> r2(N);
+		udec2_div_rem_batch(a.data(), b.data(), q2.data(), r2.data(), nullptr, nullptr, nullptr, N);
+		bool okR = true;
+		for (size_t i = 0; i < N; ++i) if (q2[i] != qRef[i] || r2[i] != rRef[i]) okR = false;
+		check(okR, "udec2_div_rem_batch with remainder buffer still matches scalar");
+	}
+	udec_set_backend(prev);
+}
+
+// Audit regression: UMatrix::quantizeInto status output and zero-dimension binary round-trip.
+void test_umatrix_quantize_and_zero_dim_binary() {
+	UMatrix<2, 3> src(1, 3);
+	src(0, 0) = UDecimal<2, 3>("9999.999901");
+	src(0, 1) = UDecimal<2, 3>("1.234449");
+	src(0, 2) = UDecimal<2, 3>("-2.500000");
+	UMatrix<2, 2> dst(1, 3);
+	std::vector<UDecimalQuantizationStatus> st;
+	src.quantizeInto(dst, &st);
+	check(st.size() == 3, "quantizeInto sizes the status vector to the element count");
+	check(st.size() == 3 && st[0].saturated, "quantizeInto reports saturated for 9999.999901 narrowed <2,3> -> <2,2>");
+	check(dst(0, 0) == UDecimal<2, 2>("9999.9999"), "quantizeInto saturates 9999.999901 to 9999.9999");
+	check(st.size() == 3 && !st[2].saturated && dst(0, 2) == UDecimal<2, 2>("-2.5000"), "quantizeInto keeps an exactly representable negative value unsaturated");
+	UMatrix<2, 2> dst2(1, 3);
+	src.quantizeInto(dst2);
+	check(dst2 == dst, "quantizeInto without status output matches the status-reporting call");
+
+	const char* path = "udec_zero_dim_roundtrip.umat";
+	for (auto shape : {std::pair<size_t, size_t>{0, 5}, std::pair<size_t, size_t>{5, 0}}) {
+		UMatrix<2, 2> m(shape.first, shape.second);
+		check(m.saveBinary(path), "saveBinary writes a zero-dimension matrix");
+		UMatrix<2, 2> loaded(1, 1);
+		const bool ok = loaded.loadBinary(path);
+		check(ok && loaded.rows() == shape.first && loaded.cols() == shape.second,
+		      "loadBinary round-trips a zero-dimension matrix shape");
+	}
+	std::remove(path);
+}
+
 } // namespace
 
 int main() {
@@ -545,6 +627,8 @@ int main() {
 	test_generic_bitconv();
 	test_cuda_direct_fp64_narrowing();
 	test_keyes_seven_kelly();
+	test_div_rem_batch_null_remainder();
+	test_umatrix_quantize_and_zero_dim_binary();
 
 	std::printf("udecimal_test_conv_regression: %s (checks=%d fails=%d)\n",
 	            (g_fails == 0) ? "PASS" : "FAIL", g_checks, g_fails);
