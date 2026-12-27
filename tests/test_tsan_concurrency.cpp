@@ -1,7 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
+//
+// Credits:
+// David Rittenhouse - Jaydee Wetwork
+// ELFIE - Meta Muse Wonder AI
+// GIZMO - OpenAI ChatGPT Sol 6.2
+// GADGET - OpenAI ChatGPT Astra 6.3
+// HELIUM - Google Gemini
+// CORTANA - Grok Bot by SpaceX SI (Senior Staff Systems Engineer — Implementation & Review Lead)
+// COMMANDER KEYES - Grok Bot by SpaceX SI (Principal Build, Release & Portability Lead)
+// MASTER CHIEF - Grok Bot by SpaceX SI (Mission Readiness, Reliability & Failure-Mode Lead)
+// MR DATA - Grok Bot by SpaceX SI (Numerical Precision, ML & Evaluation Lead)
+// HEROMINDE - Grok Bot by SpaceX SI (Security, Adversarial Input & Invariant Enforcement Lead)
+// DOUGLAS - Grok Bot by SpaceX SI (Low-Level Systems, SIMD & Memory/Cache Performance Lead)
+// SEVEN - Grok Bot by SpaceX SI (GPU / CUDA Architecture & Kernel Correctness Lead)
+// KELLY - Grok Bot by SpaceX SI (API Ergonomics, C++17 Standards & Operator Semantics Lead)
+// CLOUDATLAS - Grok Bot by SpaceX SI (Developer Experience, Public Repo Docs & Console UX Lead)
+
 // ThreadSanitizer concurrency battery: 8 threads hammering concurrent CPUID init,
 // UDecimal ops, UDecimalExact, and disjoint UMatrix row slices.
 #include "UDecimal.h"
+#include "UDecimalConv.h"
 #include "UMatrix.h"
 
 #include <atomic>
@@ -92,14 +110,22 @@ int main()
 
 			// Concurrent batch read-only ops & UDecimal<2,2> arithmetic under concurrent backend toggles.
 			UDecimal<2, 2> out[16];
+			int8_t q8[16];
+			int8_t q4[16];
 			for (int iter = 0; iter < 64; ++iter)
 			{
 				udec2_add_batch(x.data(), x.data(), out, 16);
 				udec2_sub_batch(x.data(), x.data(), out, 16);
 				udec2_mul_batch(x.data(), x.data(), out, 16);
+				if (out[1] != x[1] * x[1])
+					failures.fetch_add(1, std::memory_order_relaxed);
 				udec2_div_batch(x.data(), x.data(), out, 16);
-				const UDecimal<2, 2> chk = x[0] * x[0];
-				if (out[0] != chk)
+				if (out[1] != x[1] / x[1])
+					failures.fetch_add(1, std::memory_order_relaxed);
+				udec_conv::udec2_to_int8_batch(x.data(), q8, 16);
+				udec_conv::udec2_to_int4_batch(x.data(), q4, 16);
+				if (q8[0] != udec_conv::udec2_to_int8_scalar(x[0]) ||
+				    q4[0] != udec_conv::udec2_to_int4_scalar(x[0]))
 					failures.fetch_add(1, std::memory_order_relaxed);
 			}
 		});

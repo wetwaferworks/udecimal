@@ -176,32 +176,68 @@ __device__ __forceinline__ uint16_t tick_to_fp16_bits_ptx(int32_t tick) noexcept
 	return fp64_bits_to_fp16_bits_direct(tick_to_fp64_bits_ptx(tick));
 }
 
-// Inline PTX: FP64 bits (uint64_t) -> clamped signed UDecimal<2,2> tick
+// Pure-integer exact dyadic unpacker: FP64 bits (uint64_t) -> clamped signed UDecimal<2,2> tick.
+// Matches udec_conv::detail::dyadic_to_udec2_tick bit-for-bit with ZERO double-rounding
+// (e.g., 0x3f30624dd2f1a9fc -> exact tick 3, never double-rounded to 2).
 __device__ __forceinline__ int32_t fp64_bits_to_tick_ptx(uint64_t bits) noexcept {
+	const bool neg = ((bits >> 63) & 1u) != 0u;
 	const uint32_t expField = static_cast<uint32_t>((bits >> 52) & 0x7FFu);
 	const uint64_t mant = bits & ((uint64_t{1} << 52) - 1u);
 	if (expField == 0x7FFu) {
 		if (mant != 0u) return 0; // NaN -> 0
-		return ((bits >> 63) & 1u) ? UDEC2_MIN_TICK : UDEC2_MAX_TICK;
+		return neg ? UDEC2_MIN_TICK : UDEC2_MAX_TICK;
 	}
-	int32_t outTick = 0;
-	asm("{\n\t"
-	    ".reg .f64 d_in, d_10k, d_sc, d_min, d_max;\n\t"
-	    "mov.b64        d_in, %1;\n\t"
-	    "mov.f64        d_10k, 0d40c3880000000000;\n\t" // 10000.0
-	    "mov.f64        d_max, 0d4197d783fc000000;\n\t" // 99999999.0
-	    "mov.f64        d_min, 0dc197d783fc000000;\n\t" // -99999999.0
-	    "mul.rn.f64     d_sc, d_in, d_10k;\n\t"
-	    "min.f64        d_sc, d_sc, d_max;\n\t"
-	    "max.f64        d_sc, d_sc, d_min;\n\t"
-	    "cvt.rni.s32.f64 %0, d_sc;\n\t"
-	    "}"
-	    : "=r"(outTick)
-	    : "l"(bits));
-	return outTick;
+	if (expField == 0u && mant == 0u) return 0;
+
+	const uint64_t sig = (expField == 0u) ? mant : ((uint64_t{1} << 52) | mant);
+	const int exp2 = (expField == 0u) ? (1 - 1023 - 52) : (static_cast<int>(expField) - 1023 - 52);
+
+	// Exact 128-bit product: prod = sig * 10000 (< 2^67, fits in 128 bits).
+	const uint64_t prodLo = sig * 10000ULL;
+	const uint64_t prodHi = __umul64hi(sig, 10000ULL);
+	const int pBits = (prodHi != 0ULL) ? (127 - __clzll(static_cast<long long>(prodHi)))
+	                                   : (63 - __clzll(static_cast<long long>(prodLo)));
+
+	if (pBits + exp2 >= 27) return neg ? UDEC2_MIN_TICK : UDEC2_MAX_TICK;
+	if (pBits + exp2 < -2) return 0;
+
+	uint64_t mag = 0ULL;
+	if (exp2 >= 0) {
+		// pBits + exp2 < 27 guarantees prodLo << exp2 fits in 64 bits with prodHi == 0.
+		mag = prodLo << exp2;
+	} else {
+		const int rsh = -exp2;
+		if (rsh >= 127) return 0;
+		uint64_t remHi = 0ULL, remLo = 0ULL;
+		uint64_t halfHi = 0ULL, halfLo = 0ULL;
+		if (rsh < 64) {
+			mag = (prodLo >> rsh) | (prodHi << (64 - rsh));
+			remLo = prodLo & ((uint64_t{1} << rsh) - 1ULL);
+			halfLo = uint64_t{1} << (rsh - 1);
+		} else if (rsh == 64) {
+			mag = prodHi;
+			remLo = prodLo;
+			halfLo = uint64_t{1} << 63;
+		} else {
+			const int hiShift = rsh - 64;
+			mag = prodHi >> hiShift;
+			remLo = prodLo;
+			remHi = prodHi & ((uint64_t{1} << hiShift) - 1ULL);
+			halfHi = uint64_t{1} << (hiShift - 1);
+		}
+		const bool gtHalf = (remHi > halfHi) || (remHi == halfHi && remLo > halfLo);
+		const bool eqHalf = (remHi == halfHi && remLo == halfLo);
+		if (gtHalf || (eqHalf && (mag & 1ULL) != 0ULL)) ++mag;
+	}
+
+	if (mag > static_cast<uint64_t>(UDEC2_MAX_TICK)) {
+		return neg ? UDEC2_MIN_TICK : UDEC2_MAX_TICK;
+	}
+	const int32_t t = static_cast<int32_t>(mag);
+	return neg ? -t : t;
 }
 
-__global__ void udec2_conv_batch_kernel(
+static __global__ void udec2_conv_batch_kernel(
 	const UDecimal<2, 2>* __restrict__ in,
 	uint64_t* __restrict__ outFp64,
 	uint32_t* __restrict__ outFp32,
@@ -209,13 +245,16 @@ __global__ void udec2_conv_batch_kernel(
 	uint16_t* __restrict__ outFp16,
 	size_t n)
 {
-	const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (idx >= n) return;
-	const int32_t t = udec2_to_tick_dev(in[idx]);
-	if (outFp64) outFp64[idx] = tick_to_fp64_bits_ptx(t);
-	if (outFp32) outFp32[idx] = tick_to_fp32_bits_ptx(t);
-	if (outBf16) outBf16[idx] = tick_to_bf16_bits_ptx(t);
-	if (outFp16) outFp16[idx] = tick_to_fp16_bits_ptx(t);
+	const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	     idx < n;
+	     idx += stride) {
+		const int32_t t = udec2_to_tick_dev(in[idx]);
+		if (outFp64) outFp64[idx] = tick_to_fp64_bits_ptx(t);
+		if (outFp32) outFp32[idx] = tick_to_fp32_bits_ptx(t);
+		if (outBf16) outBf16[idx] = tick_to_bf16_bits_ptx(t);
+		if (outFp16) outFp16[idx] = tick_to_fp16_bits_ptx(t);
+	}
 }
 
 #endif // __CUDACC__

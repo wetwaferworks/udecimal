@@ -15,14 +15,14 @@ CMake builds enable **AVX-512** (`UDEC_AVX512=ON`), **AVX2** (`UDEC_AVX2=ON`), a
 - `LICENSE` - Apache License 2.0.
 - `include/UMatrix.h` - Flat row-major `UMatrix<L, R>` container with zero-allocation `*Into()` ops, operators, and wide accumulators.
 - `src/udecimal_captcha_demo.cpp` - Standalone `UMatrix<4, 8>` noisy CAPTCHA learner demo.
-- `include/UDecimal.h` - Single self-contained header containing core `UDecimal<L, R>` (`uint8_t` limbs, `sizeof == L + R + 1`, trivially copyable), host-only `UDecimalExact`, runtime CPUID+XGETBV selector (`Auto`, `Scalar`, `Avx512`, `Avx2`, `Neon`), and opt-in (`UDEC_ENABLE_AVX512`) x86-64 AT&T inline-assembly ZMM kernels (GCC/Clang, no `-mavx512*` needed) plus matching `__declspec(noinline)` `_mm512_*` intrinsics (MSVC x64, no global `/arch:AVX512` needed) with safe scalar fallback.
+- `include/UDecimal.h` - Single self-contained header containing core `UDecimal<L, R>` (`uint8_t` limbs, `sizeof == L + R + 1`, trivially copyable), host-only `UDecimalExact`, runtime CPUID+XGETBV selector (`Auto`, `Scalar`, `Avx512`, `Avx2`, `Neon`), and runtime-gated (`UDEC_ENABLE_AVX512` / `UDEC_ENABLE_AVX2`, enabled by default in CMake) x86-64 AT&T inline-assembly ZMM/YMM kernels (GCC/Clang, no `-mavx512*` needed) plus matching `__declspec(noinline)` `_mm512_*` intrinsics (MSVC x64, no global `/arch:AVX512` needed) with safe scalar fallback.
 - `include/UDecimalConv.h` - Unified zero-cast bit-exact LLM format converter combining `udec_conv` (10 bidirectional `UDecimal<2, 2>` formats with pure-integer 128-bit scalar core, MSVC-portable `u128` fallback, AVX-512 `{rn-sae}` & pure-integer `vpmuludq` INT8/INT4, and MXCSR-guarded AVX2) and `udec_bitconv` (generic `UDecimal<L, R>` up to `L + R <= 64`, host & CUDA safe).
 - `include/UDecimalConv_cuda.cuh` - CUDA inline PTX converter using direct 64-bit integer `FP64 -> BF16` / `FP64 -> FP16` RNE (zero FP32 intermediate, zero double-rounding).
 - `src/udecimal_conv_suite.cpp` - Exhaustive bit-pattern sweeps, 1M-element SIMD parity checks, and throughput benchmark across all 10 LLM formats.
 - `tests/test_conv_regression.cpp` - Permanent regression suite locking all 6 categorized BF16 fixtures, `fesetround` 4-mode independence, `UDecimalExact` rational oracle checks, 0-ULP `toDouble()` vs `strtod`, CUDA direct FP64 narrowing, Seven `U128Acc` wide cancellation, and Kelly adaptive CUDA tile sizing.
 - `tests/test_adversarial_formats.cpp` - Adversarial `.umat` checkpoint, overlap, extreme-value, and exhaustive bit-exact format torture tests.
 - `tests/test_eval_suite.cpp` - 100k micro-update conservation, 30-epoch softmax determinism hash, and 16,384-weight SQNR quantization drift evaluation suite.
-- `include/UDecimal_cuda.cuh` - Opt-in (`UDEC_ENABLE_CUDA`) CUDA kernels executing `UDecimal<2>` natively on GPU via `UDEC_HD`.
+- `include/UDecimal_cuda.cuh` - Runtime-gated (`UDEC_ENABLE_CUDA`, enabled by default in CMake when a CUDA toolkit is present) CUDA kernels executing `UDecimal<L, R>` natively on GPU via `UDEC_HD`.
 - `src/udecimal_battery.cpp` - Portable console adversarial & fuzz test battery (1,502,819+ checks, 288,000 fuzz ops, portable pure-C++ 128-bit oracle, SHA-256 verification).
 - `cuda/udecimal_cuda_parity.cu` - Live GPU vs. CPU bit-exact parity harness (16,384 cases across 6 kernels, 98,304 checks).
 - `tools/run_parity.ps1` - Cross-compiler parity runner (MinGW `g++`, MSVC `cl.exe`, Clang, WSL `g++`, CUDA `nvcc`).
@@ -56,15 +56,15 @@ cmake -B build && cmake --build build && ctest --test-dir build --output-on-fail
 cmake --preset gcc-release && cmake --build --preset gcc-release
 ./build/gcc-release/udecimal_battery
 
-# Opt-in AVX-512 inline assembly (runtime CPUID+XGETBV gated; safe on AVX2 CPUs)
+# AVX-512 inline assembly (default ON in CMake; runtime CPUID+XGETBV gated; safe on AVX2 CPUs)
 cmake --preset gcc-avx512 && cmake --build --preset gcc-avx512
 ./build/gcc-avx512/udecimal_battery --backend avx512
 
-# Clang (scalar or opt-in AVX-512)
+# Clang (scalar or AVX-512)
 cmake --preset clang-release && cmake --build --preset clang-release
 cmake --preset clang-avx512 && cmake --build --preset clang-avx512
 
-# MSVC (scalar, opt-in AVX-512 intrinsics without global /arch:AVX512, or CUDA)
+# MSVC (scalar, AVX-512 intrinsics without global /arch:AVX512, or CUDA)
 cmake --preset msvc-release && cmake --build --preset msvc-release
 cmake --preset msvc-avx512 && cmake --build --preset msvc-avx512
 cmake --preset msvc-cuda && cmake --build --preset msvc-cuda
@@ -108,13 +108,13 @@ As documented in Helium's senior C/C++ review:
 
 - **Where `UDecimal` shines:** Deterministic financial/accounting ledgers, exact decimal accumulation, compiler-independent golden-reference arithmetic, and residual-conserving verification baselines where exact base-10 behavior matters more than raw bit density.
 - **Where it does not fit directly:** Production LLM weight storage or inner-loop GEMV/GEMM. Each `uint8_t` base-100 limb stores `log2(100) ~= 6.64` bits instead of `8` (~17% bit-density loss), `sizeof(UDecimal<2>) == 5` is non-power-of-two aligned, uniform fixed-point resolution spends equal budget near `9999` and near `0.0001`, and `UDecimalExact` allocates on the heap.
-- **How opt-in AVX-512 & CUDA help:** Batch conversion and arithmetic kernels (`udec2_add_batch`, `sub`, `mul`, `div`, `to_ticks`, `from_ticks`) amortize overhead across 16-wide ZMM lanes or thousands of GPU threads when batch base-100 processing is needed, while live LLM weights should stay in packed power-of-two formats (such as NanoTensor/int4/int8 with block scales).
+- **How runtime-gated AVX-512, AVX2 & CUDA help:** Batch conversion and arithmetic kernels (`udec2_add_batch`, `sub`, `mul`, `div`, `to_ticks`, `from_ticks`) amortize overhead across 16-wide ZMM lanes or thousands of GPU threads when batch base-100 processing is needed, while live LLM weights should stay in packed power-of-two formats (such as NanoTensor/int4/int8 with block scales).
 
 ## Code Style & Static Analysis
 
 - `.clang-format` - Google C++17 style baseline (`BasedOnStyle: Google`, `ColumnLimit: 100`, `PointerAlignment: Left`, sorted includes), with `// clang-format off/on` around raw x86-64 AT&T `__asm__` kernels.
 - `.clang-tidy` - Enables `google-*`, `bugprone-*`, `performance-*`, `modernize-*`, and `clang-analyzer-*` (excluding noisy/breaking rules for public API names, fixed-size arrays, and inline-asm/CUDA idioms).
-- Header guards follow Google style (`UDECIMAL_INCLUDE_UDECIMAL_H_`, `UDECIMAL_INCLUDE_UMATRIX_H_`, `UDECIMAL_INCLUDE_UDECIMAL_CUDA_CUH_`), includes are ordered per Google style, and all code compiles cleanly with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wimplicit-fallthrough -Wcast-qual -Wold-style-cast` (GCC/Clang) and `/W4` (MSVC).
+- Header guards follow Google style (`UDECIMAL_INCLUDE_UDECIMAL_H_`, `UDECIMAL_INCLUDE_UMATRIX_H_`, `UDECIMAL_INCLUDE_UDECIMAL_CONV_H_`, `UDECIMAL_INCLUDE_UDECIMAL_CUDA_CUH_`, `UDECIMAL_INCLUDE_UDECIMAL_CONV_CUDA_CUH_`), includes are ordered per Google style, and all code compiles cleanly with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wimplicit-fallthrough -Wcast-qual -Wold-style-cast` (GCC/Clang) and `/W4` (MSVC).
 
 
 ## Asymmetric Widths (`UDecimal<L, R>`) & `UMatrix<L, R>`

@@ -249,6 +249,83 @@ void test_fesetround_independence() {
 		check(std::fegetround() == m, "fesetround mode preserved after AVX2/AVX-512 batch calls");
 	}
 
+
+	// Wide (L + R > 64) exact binary64 RNE & direct binary32 toFloat() checks across all 4 modes:
+	//   - Exact binary64 tie (2^53 + 1) * 2^-54 = 0.500000000000000055511151231257827021181583404541015625
+	//     -> 0x3fe0000000000000 (ties to even!)
+	//   - DBL_MIN (2^-1022) in UDecimal<1, 200> -> 0x0010000000000000 (0 ULP)
+	//   - DBL_TRUE_MIN (2^-1074) in UDecimal<1, 200> -> 0x0000000000000001 (0 ULP)
+	//   - DBL_MAX in UDecimal<160, 1> -> 0x7fefffffffffffff (NOT +Inf)
+	//   - UDecimal<40, 40>("1.1").toDouble() -> 0x3ff199999999999a in all 4 modes
+	//   - Direct binary32 toFloat() on 1.000000059604644775390625000000001 -> 0x3f800001 (no double-rounding!)
+	const UDecimal<40, 40> tie64("0.500000000000000055511151231257827021181583404541015625");
+	const UDecimal<40, 40> onePointOne40("1.1");
+	const UDecimal<1, 200> dblMinDec(
+		"0."
+		"00000000000000000000000000000000000000000000000000"
+		"00000000000000000000000000000000000000000000000000"
+		"00000000000000000000000000000000000000000000000000"
+		"00000000000000000000000000000000000000000000000000"
+		"00000000000000000000000000000000000000000000000000"
+		"00000000000000000000000000000000000000000000000000"
+		"00000002225073858507201383090232717332404064219215"
+		"98046233183055332741688720443481391819585428315901");
+	const UDecimal<1, 200> dblTrueMinDec(
+		"0."
+		"00000000000000000000000000000000000000000000000000"
+		"00000000000000000000000000000000000000000000000000"
+		"00000000000000000000000000000000000000000000000000"
+		"00000000000000000000000000000000000000000000000000"
+		"00000000000000000000000000000000000000000000000000"
+		"00000000000000000000000000000000000000000000000000"
+		"00000000000000000000000494065645841246544176568792"
+		"86822137236505980261432476442558568250067550727020");
+	const UDecimal<160, 1> dblMaxDec(
+		"17976931348623157081452742373170435679807056752584"
+		"49965989174768031572607800285387605895586327668781"
+		"71540458953514382464234321326889464182768467546703"
+		"53751698604991057655128207624549009038932894407586"
+		"85084551339423045832369032229481658085593321233482"
+		"74797826204144723168738177180919299881250404026184"
+		"124858368.0");
+	const UDecimal<1, 20> f32Tie("1.000000059604644775390625000000001");
+	const UDecimal<2, 2> onePointOne2("1.1000");
+
+	auto dBits = [](double v) noexcept -> uint64_t {
+		uint64_t b = 0;
+		std::memcpy(&b, &v, 8);
+		return b;
+	};
+	auto fBits = [](float v) noexcept -> uint32_t {
+		uint32_t b = 0;
+		std::memcpy(&b, &v, 4);
+		return b;
+	};
+
+	for (int m : modes) {
+		std::fesetround(m);
+		check(dBits(tie64.toDouble()) == 0x3fe0000000000000ULL,
+		      "L+R>64 toDouble() exact tie (2^53+1)*2^-54 -> 0x3fe0000000000000");
+		check(dBits(onePointOne40.toDouble()) == 0x3ff199999999999aULL,
+		      "L+R>64 toDouble(1.1) fesetround-independent");
+		check(dBits(dblMinDec.toDouble()) == 0x0010000000000000ULL,
+		      "L+R>64 toDouble(DBL_MIN) 0-ULP");
+		check(dBits(dblTrueMinDec.toDouble()) == 0x0000000000000001ULL,
+		      "L+R>64 toDouble(DBL_TRUE_MIN) 0-ULP");
+		check(dBits(dblMaxDec.toDouble()) == 0x7fefffffffffffffULL,
+		      "L+R>64 toDouble(DBL_MAX) 0-ULP (not +Inf)");
+		check(fBits(f32Tie.toFloat()) == 0x3f800001u,
+		      "toFloat() direct RNE without FP64 double-rounding -> 0x3f800001");
+		check(fBits(onePointOne2.toFloat()) == 0x3f8ccccdu,
+		      "toFloat(1.1000) fesetround-independent");
+		check(UDecimal<2, 2>::fromDouble(1.1) == onePointOne2,
+		      "fromDouble(1.1) fesetround-independent");
+		check(udec_bitconv::toBF16Bits(UDecimal<2, 2>("1995.9999")) == 0x44F9u,
+		      "udec_bitconv::toBF16Bits fesetround-independent");
+		check(udec_bitconv::toFP32Bits(onePointOne2) == 0x3f8ccccdu,
+		      "udec_bitconv::toFP32Bits fesetround-independent");
+	}
+
 	std::fesetround(origMode);
 	udec_set_backend(prevBackend);
 }
@@ -317,6 +394,52 @@ void test_generic_bitconv() {
 			check(udec_bitconv::toFP4E2M1Bits(v) == nib, "FP4 E2M1 round-trip exact");
 		}
 	}
+
+	// Exhaustive FP8 E4M3 (256), FP8 E5M2 (256), FP16 (65,536), BF16 (65,536) bitconv round-trip sweeps
+	int e4Fails = 0;
+	for (uint32_t b = 0; b < 256; ++b) {
+		const uint8_t bits = static_cast<uint8_t>(b);
+		if (bits == 0x7Fu || bits == 0xFFu) continue; // NaN
+		const auto v = udec_bitconv::fromFP8E4M3Bits<4, 8>(bits);
+		const uint8_t rt = udec_bitconv::toFP8E4M3Bits(v);
+		if (bits == 0x80u) { if (rt != 0x00u) ++e4Fails; }
+		else if (rt != bits) ++e4Fails;
+	}
+	check(e4Fails == 0, "udec_bitconv exhaustive FP8 E4M3 (256) round-trip exact");
+
+	int e5Fails = 0;
+	for (uint32_t b = 0; b < 256; ++b) {
+		const uint8_t bits = static_cast<uint8_t>(b);
+		if ((bits & 0x7Cu) == 0x7Cu) continue; // Inf/NaN
+		const auto v = udec_bitconv::fromFP8E5M2Bits<6, 12>(bits);
+		const uint8_t rt = udec_bitconv::toFP8E5M2Bits(v);
+		if (bits == 0x80u) { if (rt != 0x00u) ++e5Fails; }
+		else if (rt != bits) ++e5Fails;
+	}
+	check(e5Fails == 0, "udec_bitconv exhaustive FP8 E5M2 (256) round-trip exact");
+
+	int fp16Fails = 0;
+	for (uint32_t b = 0; b < 65536; ++b) {
+		const uint16_t bits = static_cast<uint16_t>(b);
+		if ((bits & 0x7C00u) == 0x7C00u) continue; // Inf/NaN
+		const auto v = udec_bitconv::fromFP16Bits<4, 14>(bits);
+		const uint16_t rt = udec_bitconv::toFP16Bits(v);
+		if (bits == 0x8000u) { if (rt != 0x0000u) ++fp16Fails; }
+		else if (rt != bits) ++fp16Fails;
+	}
+	check(fp16Fails == 0, "udec_bitconv exhaustive FP16 (65,536) round-trip exact");
+
+	int bf16Fails = 0;
+	for (uint32_t b = 0; b < 65536; ++b) {
+		const uint16_t bits = static_cast<uint16_t>(b);
+		if ((bits & 0x7F80u) == 0x7F80u) continue; // Inf/NaN
+		const auto v = udec_bitconv::fromBF16Bits<22, 42>(bits);
+		const uint16_t rt = udec_bitconv::toBF16Bits(v);
+		if (bits == 0x8000u) { if (rt != 0x0000u) ++bf16Fails; }
+		else if (rt != bits) ++bf16Fails;
+	}
+	check(bf16Fails == 0, "udec_bitconv exhaustive BF16 (65,536) round-trip exact");
+
 	uint8_t lo = 0, hi = 0;
 	udec_bitconv::unpackTwo4Bit(udec_bitconv::packTwo4Bit(0x0Au, 0x05u), lo, hi);
 	check(lo == 0x0Au && hi == 0x05u, "packTwo4Bit/unpackTwo4Bit exact");

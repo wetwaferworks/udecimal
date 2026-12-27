@@ -5,10 +5,14 @@
 //                   pure-integer 128-bit scalar reference + x86-64 AT&T inline-asm
 //                   AVX-512 ({rn-sae} + pure-integer vpmuludq INT8/INT4) and
 //                   MXCSR-guarded AVX2 batch kernels (100% fesetround-independent).
+//                   INT8/INT4 use symmetric LLM quantization ([-127, +127] /
+//                   [-7, +7], returning signed int8_t).
 //   - udec_bitconv: Generic zero-cast UDecimal<L, R> (L + R <= 64) bit-level
 //                   converters for FP64, FP32, BF16, FP16, FP8 (E4M3FN & E5M2),
 //                   FP4 (OCP MX E2M1), INT8, INT4, and 1.58-bit Ternary.
 //                   Host & CUDA (__CUDA_ARCH__) safe; reuses udec_detail::BigUInt.
+//                   INT8/INT4 use asymmetric two's-complement quantization
+//                   ([-128, +127] / [-8, +7], with toInt4 returning raw low-nibble uint8_t).
 //
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -54,6 +58,7 @@
 #  define UDEC_CONV_HD
 #endif
 
+#if !defined(__CUDA_ARCH__)
 namespace udec_conv {
 
 using udec_detail::UDEC2_MAX_TICK;
@@ -193,11 +198,14 @@ inline u128 u128_mul_u64(uint64_t a, uint64_t b) noexcept {
 }
 inline u128 u128_shl(u128 x, int s) noexcept { return x << s; }
 inline u128 u128_shr(u128 x, int s) noexcept { return x >> s; }
+// Portable 128-bit unsigned divmod. Handles d >= 2^127 directly (avoiding r << 1 overflow
+// in the restoring loop, which requires d < 2^127).
 inline void u128_divmod(u128 n, u128 d, u128& q, u128& r) noexcept {
 	q = u128{0, 0};
 	r = u128{0, 0};
 	if (u128_is_zero(d)) return;
 	if (n < d) { r = n; return; }
+	if ((d.hi >> 63) != 0ULL) { q = u128{0, 1}; r = n - d; return; }
 	const int top = ilog2_u128(n);
 	for (int i = top; i >= 0; --i) {
 		r = r << 1;
@@ -454,21 +462,21 @@ inline UDecimal<2, 2> tick_to_udec2(int32_t t) noexcept {
 // ============================================================================
 
 // --- 1) FP64 (IEEE-754 binary64) ---
-inline uint64_t udec2_to_fp64_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline uint64_t udec2_to_fp64_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
 	const int32_t t = detail::udec2_to_tick(v);
 	const bool neg = (t < 0);
 	const uint64_t mag = neg ? static_cast<uint64_t>(-static_cast<int64_t>(t)) : static_cast<uint64_t>(t);
 	return detail::rational_to_ieee_bits<11, 52, 1023, true, 2046, (uint64_t{1} << 52) - 1>(neg, mag, 10000ULL, st);
 }
 
-inline double udec2_to_double_exact(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline double udec2_to_double_exact(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
 	const uint64_t bits = udec2_to_fp64_bits_scalar(v, st);
 	double d = 0.0;
 	std::memcpy(&d, &bits, sizeof(double));
 	return d;
 }
 
-inline UDecimal<2, 2> fp64_bits_to_udec2_scalar(uint64_t bits, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline UDecimal<2, 2> fp64_bits_to_udec2_scalar(uint64_t bits, ConvStatus* st = nullptr) noexcept {
 	const bool neg = ((bits >> 63) & 1u) != 0;
 	const uint32_t expField = static_cast<uint32_t>((bits >> 52) & 0x7FFu);
 	const uint64_t mant = bits & ((uint64_t{1} << 52) - 1);
@@ -489,14 +497,14 @@ inline UDecimal<2, 2> fp64_bits_to_udec2_scalar(uint64_t bits, ConvStatus* st = 
 	return detail::tick_to_udec2(detail::dyadic_to_udec2_tick(neg, sig, exp2, st));
 }
 
-inline UDecimal<2, 2> double_to_udec2_exact(double d, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline UDecimal<2, 2> double_to_udec2_exact(double d, ConvStatus* st = nullptr) noexcept {
 	uint64_t bits = 0;
 	std::memcpy(&bits, &d, sizeof(double));
 	return fp64_bits_to_udec2_scalar(bits, st);
 }
 
 // --- 2) FP32 (IEEE-754 binary32) ---
-inline uint32_t udec2_to_fp32_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline uint32_t udec2_to_fp32_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
 	const int32_t t = detail::udec2_to_tick(v);
 	const bool neg = (t < 0);
 	const uint64_t mag = neg ? static_cast<uint64_t>(-static_cast<int64_t>(t)) : static_cast<uint64_t>(t);
@@ -504,14 +512,14 @@ inline uint32_t udec2_to_fp32_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* s
 		detail::rational_to_ieee_bits<8, 23, 127, true, 254, (uint64_t{1} << 23) - 1>(neg, mag, 10000ULL, st));
 }
 
-inline float udec2_to_float_exact(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline float udec2_to_float_exact(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
 	const uint32_t bits = udec2_to_fp32_bits_scalar(v, st);
 	float f = 0.0f;
 	std::memcpy(&f, &bits, sizeof(float));
 	return f;
 }
 
-inline UDecimal<2, 2> fp32_bits_to_udec2_scalar(uint32_t bits, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline UDecimal<2, 2> fp32_bits_to_udec2_scalar(uint32_t bits, ConvStatus* st = nullptr) noexcept {
 	const bool neg = ((bits >> 31) & 1u) != 0;
 	const uint32_t expField = (bits >> 23) & 0xFFu;
 	const uint32_t mant = bits & 0x7FFFFFu;
@@ -532,14 +540,14 @@ inline UDecimal<2, 2> fp32_bits_to_udec2_scalar(uint32_t bits, ConvStatus* st = 
 	return detail::tick_to_udec2(detail::dyadic_to_udec2_tick(neg, sig, exp2, st));
 }
 
-inline UDecimal<2, 2> float_to_udec2_exact(float f, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline UDecimal<2, 2> float_to_udec2_exact(float f, ConvStatus* st = nullptr) noexcept {
 	uint32_t bits = 0;
 	std::memcpy(&bits, &f, sizeof(float));
 	return fp32_bits_to_udec2_scalar(bits, st);
 }
 
 // --- 3) BF16 (1 sign, 8 exp bias 127, 7 mantissa — single-rounded RNE) ---
-inline uint16_t udec2_to_bf16_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline uint16_t udec2_to_bf16_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
 	const int32_t t = detail::udec2_to_tick(v);
 	const bool neg = (t < 0);
 	const uint64_t mag = neg ? static_cast<uint64_t>(-static_cast<int64_t>(t)) : static_cast<uint64_t>(t);
@@ -547,13 +555,13 @@ inline uint16_t udec2_to_bf16_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* s
 		detail::rational_to_ieee_bits<8, 7, 127, true, 254, 0x7Fu>(neg, mag, 10000ULL, st));
 }
 
-inline UDecimal<2, 2> bf16_bits_to_udec2_scalar(uint16_t bits, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline UDecimal<2, 2> bf16_bits_to_udec2_scalar(uint16_t bits, ConvStatus* st = nullptr) noexcept {
 	const uint32_t f32 = static_cast<uint32_t>(bits) << 16;
 	return fp32_bits_to_udec2_scalar(f32, st);
 }
 
 // --- 4) FP16 (IEEE-754 binary16: 1 sign, 5 exp bias 15, 10 mantissa) ---
-inline uint16_t udec2_to_fp16_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline uint16_t udec2_to_fp16_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
 	const int32_t t = detail::udec2_to_tick(v);
 	const bool neg = (t < 0);
 	const uint64_t mag = neg ? static_cast<uint64_t>(-static_cast<int64_t>(t)) : static_cast<uint64_t>(t);
@@ -561,7 +569,7 @@ inline uint16_t udec2_to_fp16_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* s
 		detail::rational_to_ieee_bits<5, 10, 15, true, 30, 0x3FFu>(neg, mag, 10000ULL, st));
 }
 
-inline UDecimal<2, 2> fp16_bits_to_udec2_scalar(uint16_t bits, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline UDecimal<2, 2> fp16_bits_to_udec2_scalar(uint16_t bits, ConvStatus* st = nullptr) noexcept {
 	const bool neg = ((bits >> 15) & 1u) != 0;
 	const uint32_t expField = (bits >> 10) & 0x1Fu;
 	const uint32_t mant = bits & 0x3FFu;
@@ -583,7 +591,7 @@ inline UDecimal<2, 2> fp16_bits_to_udec2_scalar(uint16_t bits, ConvStatus* st = 
 }
 
 // --- 5) FP8 E4M3 (OCP E4M3FN: 1 sign, 4 exp bias 7, 3 mantissa, max +/-448, no Inf) ---
-inline uint8_t udec2_to_fp8_e4m3_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline uint8_t udec2_to_fp8_e4m3_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
 	const int32_t t = detail::udec2_to_tick(v);
 	const bool neg = (t < 0);
 	const uint64_t mag = neg ? static_cast<uint64_t>(-static_cast<int64_t>(t)) : static_cast<uint64_t>(t);
@@ -592,7 +600,7 @@ inline uint8_t udec2_to_fp8_e4m3_bits_scalar(const UDecimal<2, 2>& v, ConvStatus
 		detail::rational_to_ieee_bits<4, 3, 7, false, 15, 6>(neg, mag, 10000ULL, st));
 }
 
-inline UDecimal<2, 2> fp8_e4m3_bits_to_udec2_scalar(uint8_t bits, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline UDecimal<2, 2> fp8_e4m3_bits_to_udec2_scalar(uint8_t bits, ConvStatus* st = nullptr) noexcept {
 	const bool neg = ((bits >> 7) & 1u) != 0;
 	const uint32_t expField = (bits >> 3) & 0x0Fu;
 	const uint32_t mant = bits & 0x07u;
@@ -610,7 +618,7 @@ inline UDecimal<2, 2> fp8_e4m3_bits_to_udec2_scalar(uint8_t bits, ConvStatus* st
 }
 
 // --- 6) FP8 E5M2 (OCP E5M2: 1 sign, 5 exp bias 15, 2 mantissa, max +/-57344, Inf 0x7C/0xFC) ---
-inline uint8_t udec2_to_fp8_e5m2_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline uint8_t udec2_to_fp8_e5m2_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
 	const int32_t t = detail::udec2_to_tick(v);
 	const bool neg = (t < 0);
 	const uint64_t mag = neg ? static_cast<uint64_t>(-static_cast<int64_t>(t)) : static_cast<uint64_t>(t);
@@ -618,7 +626,7 @@ inline uint8_t udec2_to_fp8_e5m2_bits_scalar(const UDecimal<2, 2>& v, ConvStatus
 		detail::rational_to_ieee_bits<5, 2, 15, true, 30, 3>(neg, mag, 10000ULL, st));
 }
 
-inline UDecimal<2, 2> fp8_e5m2_bits_to_udec2_scalar(uint8_t bits, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline UDecimal<2, 2> fp8_e5m2_bits_to_udec2_scalar(uint8_t bits, ConvStatus* st = nullptr) noexcept {
 	const bool neg = ((bits >> 7) & 1u) != 0;
 	const uint32_t expField = (bits >> 2) & 0x1Fu;
 	const uint32_t mant = bits & 0x03u;
@@ -640,7 +648,7 @@ inline UDecimal<2, 2> fp8_e5m2_bits_to_udec2_scalar(uint8_t bits, ConvStatus* st
 }
 
 // --- 7) FP4 E2M1 (OCP MXFP4: 1 sign, 2 exp bias 1, 1 mantissa, finite +/-{0,0.5,1,1.5,2,3,4,6}) ---
-inline uint8_t udec2_to_fp4_e2m1_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline uint8_t udec2_to_fp4_e2m1_bits_scalar(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
 	const int32_t t = detail::udec2_to_tick(v);
 	const bool neg = (t < 0);
 	const uint64_t mag = neg ? static_cast<uint64_t>(-static_cast<int64_t>(t)) : static_cast<uint64_t>(t);
@@ -648,7 +656,7 @@ inline uint8_t udec2_to_fp4_e2m1_bits_scalar(const UDecimal<2, 2>& v, ConvStatus
 		detail::rational_to_ieee_bits<2, 1, 1, false, 3, 1>(neg, mag, 10000ULL, st));
 }
 
-inline UDecimal<2, 2> fp4_e2m1_bits_to_udec2_scalar(uint8_t nibble, ConvStatus* st = nullptr) noexcept {
+[[nodiscard]] inline UDecimal<2, 2> fp4_e2m1_bits_to_udec2_scalar(uint8_t nibble, ConvStatus* st = nullptr) noexcept {
 	static constexpr int32_t kE2M1Ticks[8] = {
 		0, 5000, 10000, 15000, 20000, 30000, 40000, 60000
 	};
@@ -659,13 +667,14 @@ inline UDecimal<2, 2> fp4_e2m1_bits_to_udec2_scalar(uint8_t nibble, ConvStatus* 
 	return detail::tick_to_udec2(neg ? -t : t);
 }
 
-inline uint8_t pack_fp4_pair(uint8_t lo, uint8_t hi) noexcept {
+[[nodiscard]] inline uint8_t pack_fp4_pair(uint8_t lo, uint8_t hi) noexcept {
 	return static_cast<uint8_t>((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
 }
 
 // --- 8) INT8 (symmetric [-127, 127], exact RNE with integer scale numerator/denom, default 1/1) ---
 // Quantizes v / scale = (tick * scaleDen) / (10000 * scaleNum) with exact RNE.
-inline int8_t udec2_to_int8_scalar(const UDecimal<2, 2>& v, uint32_t scaleNum = 1, uint32_t scaleDen = 1) noexcept {
+// Symmetric LLM INT8 quantization: rounds RNE and clamps symmetrically to [-127, +127].
+[[nodiscard]] inline int8_t udec2_to_int8_scalar(const UDecimal<2, 2>& v, uint32_t scaleNum = 1, uint32_t scaleDen = 1) noexcept {
 	if (scaleNum == 0) scaleNum = 1;
 	const int32_t t = detail::udec2_to_tick(v);
 	const bool neg = (t < 0);
@@ -681,7 +690,7 @@ inline int8_t udec2_to_int8_scalar(const UDecimal<2, 2>& v, uint32_t scaleNum = 
 	return static_cast<int8_t>(neg ? -s : s);
 }
 
-inline UDecimal<2, 2> int8_to_udec2_scalar(int8_t q, uint32_t scaleNum = 1, uint32_t scaleDen = 1) noexcept {
+[[nodiscard]] inline UDecimal<2, 2> int8_to_udec2_scalar(int8_t q, uint32_t scaleNum = 1, uint32_t scaleDen = 1) noexcept {
 	if (scaleDen == 0) scaleDen = 1;
 	const bool neg = (q < 0);
 	const uint64_t mag = neg ? static_cast<uint64_t>(-static_cast<int32_t>(q)) : static_cast<uint64_t>(q);
@@ -696,35 +705,36 @@ inline UDecimal<2, 2> int8_to_udec2_scalar(int8_t q, uint32_t scaleNum = 1, uint
 }
 
 // --- 9) INT4 (symmetric [-7, +7], exact RNE + packed 2-per-byte helper) ---
-inline int8_t udec2_to_int4_scalar(const UDecimal<2, 2>& v, uint32_t scaleNum = 1, uint32_t scaleDen = 1) noexcept {
+// Symmetric LLM INT4 quantization: rounds RNE and clamps symmetrically to [-7, +7] (signed int8_t).
+[[nodiscard]] inline int8_t udec2_to_int4_scalar(const UDecimal<2, 2>& v, uint32_t scaleNum = 1, uint32_t scaleDen = 1) noexcept {
 	int8_t q = udec2_to_int8_scalar(v, scaleNum, scaleDen);
 	if (q > 7) q = 7;
 	if (q < -7) q = -7;
 	return q;
 }
 
-inline UDecimal<2, 2> int4_to_udec2_scalar(int8_t q, uint32_t scaleNum = 1, uint32_t scaleDen = 1) noexcept {
+[[nodiscard]] inline UDecimal<2, 2> int4_to_udec2_scalar(int8_t q, uint32_t scaleNum = 1, uint32_t scaleDen = 1) noexcept {
 	if (q > 7) q = 7;
 	if (q < -7) q = -7;
 	return int8_to_udec2_scalar(q, scaleNum, scaleDen);
 }
 
-inline uint8_t pack_int4_pair(int8_t lo, int8_t hi) noexcept {
+[[nodiscard]] inline uint8_t pack_int4_pair(int8_t lo, int8_t hi) noexcept {
 	return static_cast<uint8_t>((static_cast<uint8_t>(lo) & 0x0Fu) | ((static_cast<uint8_t>(hi) & 0x0Fu) << 4));
 }
 
-inline int8_t unpack_int4_lo(uint8_t b) noexcept {
+[[nodiscard]] inline int8_t unpack_int4_lo(uint8_t b) noexcept {
 	uint8_t n = b & 0x0Fu;
 	return static_cast<int8_t>((n & 0x08u) ? (n | 0xF0u) : n);
 }
 
-inline int8_t unpack_int4_hi(uint8_t b) noexcept {
+[[nodiscard]] inline int8_t unpack_int4_hi(uint8_t b) noexcept {
 	uint8_t n = (b >> 4) & 0x0Fu;
 	return static_cast<int8_t>((n & 0x08u) ? (n | 0xF0u) : n);
 }
 
 // --- 10) 1.58-bit Ternary {-1, 0, +1} (BitNet threshold in ticks, default 5000 = 0.5000) ---
-inline int8_t udec2_to_ternary_scalar(const UDecimal<2, 2>& v, int32_t thresholdTicks = 5000) noexcept {
+[[nodiscard]] inline int8_t udec2_to_ternary_scalar(const UDecimal<2, 2>& v, int32_t thresholdTicks = 5000) noexcept {
 	if (thresholdTicks < 0) thresholdTicks = 0;
 	if (thresholdTicks > UDEC2_MAX_TICK) thresholdTicks = UDEC2_MAX_TICK;
 	const int32_t t = detail::udec2_to_tick(v);
@@ -734,7 +744,7 @@ inline int8_t udec2_to_ternary_scalar(const UDecimal<2, 2>& v, int32_t threshold
 	return int8_t{0};
 }
 
-inline UDecimal<2, 2> ternary_to_udec2_scalar(int8_t trit, int32_t scaleTicks = 10000) noexcept {
+[[nodiscard]] inline UDecimal<2, 2> ternary_to_udec2_scalar(int8_t trit, int32_t scaleTicks = 10000) noexcept {
 	if (scaleTicks > UDEC2_MAX_TICK) scaleTicks = UDEC2_MAX_TICK;
 	if (scaleTicks < UDEC2_MIN_TICK) scaleTicks = UDEC2_MIN_TICK;
 	if (trit > 0) return detail::tick_to_udec2(scaleTicks);
@@ -743,7 +753,7 @@ inline UDecimal<2, 2> ternary_to_udec2_scalar(int8_t trit, int32_t scaleTicks = 
 }
 
 // Pack 4 trits {-1, 0, +1} -> 1 byte (2 bits per trit: 00=0, 01=+1, 11=-1)
-inline uint8_t pack_ternary4(int8_t t0, int8_t t1, int8_t t2, int8_t t3) noexcept {
+[[nodiscard]] inline uint8_t pack_ternary4(int8_t t0, int8_t t1, int8_t t2, int8_t t3) noexcept {
 	auto enc = [](int8_t t) -> uint8_t { return (t > 0) ? 1u : ((t < 0) ? 3u : 0u); };
 	return static_cast<uint8_t>(enc(t0) | (enc(t1) << 2) | (enc(t2) << 4) | (enc(t3) << 6));
 }
@@ -762,7 +772,8 @@ inline uint8_t pack_ternary4(int8_t t0, int8_t t1, int8_t t2, int8_t t3) noexcep
 //      exact FP64 quotient produces ZERO double-rounding and is 100%
 //      bit-for-bit identical to the pure-integer rational_to_ieee_bits!
 // ============================================================================
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 
 #define UDEC_CONV_AVX512_TARGET __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq")))
 #define UDEC_CONV_AVX2_TARGET   __attribute__((target("avx2")))
@@ -791,6 +802,7 @@ struct MxcsrRneGuard {
 	MxcsrRneGuard& operator=(const MxcsrRneGuard&) = delete;
 };
 
+#if defined(UDEC_ENABLE_AVX512)
 // ----------------------------------------------------------------------------
 //  AVX-512 Inline Assembly (16-lane ZMM)
 // ----------------------------------------------------------------------------
@@ -945,7 +957,7 @@ inline void fp64_bits16_to_ticks16_avx512(const uint64_t in[16], int32_t out[16]
 		// Low 8 lanes
 		"vmovdqu64    (%[in]), %%zmm0\n\t"
 		"vcmppd       $3, %%zmm0, %%zmm0, %%k1\n\t"  // k1 = NaN (UNORD)
-		"vmulpd       %%zmm4, %%zmm0, %%zmm0\n\t"
+		"vmulpd       %{rn-sae%}, %%zmm4, %%zmm0, %%zmm0\n\t"
 		"vminpd       %%zmm5, %%zmm0, %%zmm0\n\t"
 		"vmaxpd       %%zmm6, %%zmm0, %%zmm0\n\t"
 		"vmovapd      %%zmm7, %%zmm0 %{%%k1%}\n\t"   // zero out NaN lanes
@@ -953,7 +965,7 @@ inline void fp64_bits16_to_ticks16_avx512(const uint64_t in[16], int32_t out[16]
 		// High 8 lanes
 		"vmovdqu64    64(%[in]), %%zmm1\n\t"
 		"vcmppd       $3, %%zmm1, %%zmm1, %%k2\n\t"  // k2 = NaN (UNORD)
-		"vmulpd       %%zmm4, %%zmm1, %%zmm1\n\t"
+		"vmulpd       %{rn-sae%}, %%zmm4, %%zmm1, %%zmm1\n\t"
 		"vminpd       %%zmm5, %%zmm1, %%zmm1\n\t"
 		"vmaxpd       %%zmm6, %%zmm1, %%zmm1\n\t"
 		"vmovapd      %%zmm7, %%zmm1 %{%%k2%}\n\t"
@@ -982,7 +994,7 @@ inline void fp32_bits16_to_ticks16_avx512(const uint32_t in[16], int32_t out[16]
 		// Low 8 lanes: FP32 -> FP64 (exact) -> *10000 -> clamp -> RNE int32
 		"vcvtps2pd    (%[in]), %%zmm0\n\t"
 		"vcmppd       $3, %%zmm0, %%zmm0, %%k1\n\t"
-		"vmulpd       %%zmm4, %%zmm0, %%zmm0\n\t"
+		"vmulpd       %{rn-sae%}, %%zmm4, %%zmm0, %%zmm0\n\t"
 		"vminpd       %%zmm5, %%zmm0, %%zmm0\n\t"
 		"vmaxpd       %%zmm6, %%zmm0, %%zmm0\n\t"
 		"vmovapd      %%zmm7, %%zmm0 %{%%k1%}\n\t"
@@ -990,7 +1002,7 @@ inline void fp32_bits16_to_ticks16_avx512(const uint32_t in[16], int32_t out[16]
 		// High 8 lanes
 		"vcvtps2pd    32(%[in]), %%zmm1\n\t"
 		"vcmppd       $3, %%zmm1, %%zmm1, %%k2\n\t"
-		"vmulpd       %%zmm4, %%zmm1, %%zmm1\n\t"
+		"vmulpd       %{rn-sae%}, %%zmm4, %%zmm1, %%zmm1\n\t"
 		"vminpd       %%zmm5, %%zmm1, %%zmm1\n\t"
 		"vmaxpd       %%zmm6, %%zmm1, %%zmm1\n\t"
 		"vmovapd      %%zmm7, %%zmm1 %{%%k2%}\n\t"
@@ -1124,14 +1136,23 @@ inline void ticks16_to_int4_16_avx512(const int32_t in[16], int8_t out[16]) noex
 	);
 }
 
+#endif // UDEC_ENABLE_AVX512
+
+#if defined(UDEC_ENABLE_AVX2)
 // ----------------------------------------------------------------------------
 //  AVX2 Inline Assembly (8-lane YMM / 4-lane FP64 YMM)
 // ----------------------------------------------------------------------------
 
 // 8 ticks -> 8 FP64 bit patterns via YMM inline asm
 UDEC_CONV_AVX2_TARGET
+inline void ticks8_to_fp64_bits_avx2_unguarded(const int32_t in[8], uint64_t out[8]) noexcept;
+UDEC_CONV_AVX2_TARGET
 inline void ticks8_to_fp64_bits_avx2(const int32_t in[8], uint64_t out[8]) noexcept {
 	const MxcsrRneGuard mxcsrGuard;
+	ticks8_to_fp64_bits_avx2_unguarded(in, out);
+}
+UDEC_CONV_AVX2_TARGET
+inline void ticks8_to_fp64_bits_avx2_unguarded(const int32_t in[8], uint64_t out[8]) noexcept {
 	const double d10k = 10000.0;
 	__asm__ volatile(
 		"vbroadcastsd %[d10k], %%ymm4\n\t"
@@ -1149,8 +1170,14 @@ inline void ticks8_to_fp64_bits_avx2(const int32_t in[8], uint64_t out[8]) noexc
 
 // 8 ticks -> 8 FP32 bit patterns via YMM inline asm
 UDEC_CONV_AVX2_TARGET
+inline void ticks8_to_fp32_bits_avx2_unguarded(const int32_t in[8], uint32_t out[8]) noexcept;
+UDEC_CONV_AVX2_TARGET
 inline void ticks8_to_fp32_bits_avx2(const int32_t in[8], uint32_t out[8]) noexcept {
 	const MxcsrRneGuard mxcsrGuard;
+	ticks8_to_fp32_bits_avx2_unguarded(in, out);
+}
+UDEC_CONV_AVX2_TARGET
+inline void ticks8_to_fp32_bits_avx2_unguarded(const int32_t in[8], uint32_t out[8]) noexcept {
 	const double d10k = 10000.0;
 	__asm__ volatile(
 		"vbroadcastsd %[d10k], %%ymm4\n\t"
@@ -1170,8 +1197,14 @@ inline void ticks8_to_fp32_bits_avx2(const int32_t in[8], uint32_t out[8]) noexc
 
 // 8 ticks -> 8 BF16 bits directly from FP64 bits (ZERO FP32 double-rounding!)
 UDEC_CONV_AVX2_TARGET
+inline void ticks8_to_bf16_bits_avx2_unguarded(const int32_t in[8], uint16_t out[8]) noexcept;
+UDEC_CONV_AVX2_TARGET
 inline void ticks8_to_bf16_bits_avx2(const int32_t in[8], uint16_t out[8]) noexcept {
 	const MxcsrRneGuard mxcsrGuard;
+	ticks8_to_bf16_bits_avx2_unguarded(in, out);
+}
+UDEC_CONV_AVX2_TARGET
+inline void ticks8_to_bf16_bits_avx2_unguarded(const int32_t in[8], uint16_t out[8]) noexcept {
 	const double   d10k   = 10000.0;
 	const uint64_t c_abs  = 0x7FFFFFFFFFFFFFFFULL;
 	const uint64_t c_sgn  = 0x8000000000000000ULL;
@@ -1269,8 +1302,14 @@ inline void fp32_bits8_to_bf16_bits_avx2(const uint32_t in[8], uint16_t out[8]) 
 
 // 8 FP64 bit patterns -> 8 ticks via YMM inline asm
 UDEC_CONV_AVX2_TARGET
+inline void fp64_bits8_to_ticks8_avx2_unguarded(const uint64_t in[8], int32_t out[8]) noexcept;
+UDEC_CONV_AVX2_TARGET
 inline void fp64_bits8_to_ticks8_avx2(const uint64_t in[8], int32_t out[8]) noexcept {
 	const MxcsrRneGuard mxcsrGuard;
+	fp64_bits8_to_ticks8_avx2_unguarded(in, out);
+}
+UDEC_CONV_AVX2_TARGET
+inline void fp64_bits8_to_ticks8_avx2_unguarded(const uint64_t in[8], int32_t out[8]) noexcept {
 	const double d10k = 10000.0;
 	const double dmax = static_cast<double>(UDEC2_MAX_TICK);
 	const double dmin = static_cast<double>(UDEC2_MIN_TICK);
@@ -1339,8 +1378,14 @@ inline void ticks8_to_ternary8_avx2(const int32_t in[8], int32_t thresh, int8_t 
 
 // 8 ticks -> 8 symmetric INT8 [-127, 127] via YMM inline asm
 UDEC_CONV_AVX2_TARGET
+inline void ticks8_to_int8_8_avx2_unguarded(const int32_t in[8], int8_t out[8]) noexcept;
+UDEC_CONV_AVX2_TARGET
 inline void ticks8_to_int8_8_avx2(const int32_t in[8], int8_t out[8]) noexcept {
 	const MxcsrRneGuard mxcsrGuard;
+	ticks8_to_int8_8_avx2_unguarded(in, out);
+}
+UDEC_CONV_AVX2_TARGET
+inline void ticks8_to_int8_8_avx2_unguarded(const int32_t in[8], int8_t out[8]) noexcept {
 	const double d10k = 10000.0;
 	const int32_t c_max = 127;
 	const int32_t c_min = -127;
@@ -1370,8 +1415,14 @@ inline void ticks8_to_int8_8_avx2(const int32_t in[8], int8_t out[8]) noexcept {
 
 // 8 ticks -> 8 symmetric INT4 [-7, +7] via YMM inline asm
 UDEC_CONV_AVX2_TARGET
+inline void ticks8_to_int4_8_avx2_unguarded(const int32_t in[8], int8_t out[8]) noexcept;
+UDEC_CONV_AVX2_TARGET
 inline void ticks8_to_int4_8_avx2(const int32_t in[8], int8_t out[8]) noexcept {
 	const MxcsrRneGuard mxcsrGuard;
+	ticks8_to_int4_8_avx2_unguarded(in, out);
+}
+UDEC_CONV_AVX2_TARGET
+inline void ticks8_to_int4_8_avx2_unguarded(const int32_t in[8], int8_t out[8]) noexcept {
 	const double d10k = 10000.0;
 	const int32_t c_max = 7;
 	const int32_t c_min = -7;
@@ -1399,8 +1450,9 @@ inline void ticks8_to_int4_8_avx2(const int32_t in[8], int8_t out[8]) noexcept {
 	);
 }
 
+#endif // UDEC_ENABLE_AVX2
 } // namespace asm_kernels
-#endif // __x86_64__ && (GNUC || clang)
+#endif // __x86_64__ && (GNUC || clang) && (UDEC_ENABLE_AVX512 || UDEC_ENABLE_AVX2)
 
 // ============================================================================
 //  4. Dispatched Batch APIs (Auto-selects AVX-512 / AVX2 / Scalar)
@@ -1418,22 +1470,28 @@ inline void pack_udec2_16(const int32_t ticks[16], UDecimal<2, 2>* dst) noexcept
 inline void udec2_to_fp64_bits_batch(const UDecimal<2, 2>* in, uint64_t* out, size_t n) noexcept {
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 	const UDecBackend eff = udec_effective_backend();
+#if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
 		alignas(64) int32_t tbuf[16];
 		for (; i + 16 <= n; i += 16) {
 			batch_detail::unpack_udec2_16(in + i, tbuf);
 			asm_kernels::ticks16_to_fp64_bits_avx512(tbuf, out + i);
 		}
-	} else if (eff == UDecBackend::Avx2) {
+	}
+#endif
+#if defined(UDEC_ENABLE_AVX2)
+	if (eff == UDecBackend::Avx2) {
 		const asm_kernels::MxcsrRneGuard mxcsrGuard;
 		alignas(32) int32_t tbuf[8];
 		for (; i + 8 <= n; i += 8) {
 			for (size_t k = 0; k < 8; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
-			asm_kernels::ticks8_to_fp64_bits_avx2(tbuf, out + i);
+			asm_kernels::ticks8_to_fp64_bits_avx2_unguarded(tbuf, out + i);
 		}
 	}
+#endif
 #endif
 	for (; i < n; ++i) out[i] = udec2_to_fp64_bits_scalar(in[i]);
 }
@@ -1451,22 +1509,28 @@ inline void fp64_bits_to_udec2_batch(const uint64_t* in, UDecimal<2, 2>* out, si
 inline void udec2_to_fp32_bits_batch(const UDecimal<2, 2>* in, uint32_t* out, size_t n) noexcept {
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 	const UDecBackend eff = udec_effective_backend();
+#if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
 		alignas(64) int32_t tbuf[16];
 		for (; i + 16 <= n; i += 16) {
 			batch_detail::unpack_udec2_16(in + i, tbuf);
 			asm_kernels::ticks16_to_fp32_bits_avx512(tbuf, out + i);
 		}
-	} else if (eff == UDecBackend::Avx2) {
+	}
+#endif
+#if defined(UDEC_ENABLE_AVX2)
+	if (eff == UDecBackend::Avx2) {
 		const asm_kernels::MxcsrRneGuard mxcsrGuard;
 		alignas(32) int32_t tbuf[8];
 		for (; i + 8 <= n; i += 8) {
 			for (size_t k = 0; k < 8; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
-			asm_kernels::ticks8_to_fp32_bits_avx2(tbuf, out + i);
+			asm_kernels::ticks8_to_fp32_bits_avx2_unguarded(tbuf, out + i);
 		}
 	}
+#endif
 #endif
 	for (; i < n; ++i) out[i] = udec2_to_fp32_bits_scalar(in[i]);
 }
@@ -1475,7 +1539,7 @@ inline void udec2_to_fp32_bits_batch(const UDecimal<2, 2>* in, uint32_t* out, si
 inline void fp32_bits_to_udec2_batch(const uint32_t* in, UDecimal<2, 2>* out, size_t n) noexcept {
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && defined(UDEC_ENABLE_AVX512)
 	const UDecBackend eff = udec_effective_backend();
 	if (eff == UDecBackend::Avx512) {
 		alignas(64) int32_t tbuf[16];
@@ -1492,25 +1556,30 @@ inline void fp32_bits_to_udec2_batch(const uint32_t* in, UDecimal<2, 2>* out, si
 inline void udec2_to_bf16_bits_batch(const UDecimal<2, 2>* in, uint16_t* out, size_t n) noexcept {
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 	const UDecBackend eff = udec_effective_backend();
+#if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
 		alignas(64) int32_t tbuf[16];
-		
 		for (; i + 16 <= n; i += 16) {
 			batch_detail::unpack_udec2_16(in + i, tbuf);
 			// direct FP64->BF16 (zero FP32 double-rounding)
 			asm_kernels::ticks16_to_bf16_bits_avx512(tbuf, out + i);
 		}
-	} else if (eff == UDecBackend::Avx2) {
+	}
+#endif
+#if defined(UDEC_ENABLE_AVX2)
+	if (eff == UDecBackend::Avx2) {
 		const asm_kernels::MxcsrRneGuard mxcsrGuard;
 		alignas(32) int32_t tbuf[8];
 		for (; i + 8 <= n; i += 8) {
 			for (size_t k = 0; k < 8; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
 			// direct FP64->BF16 (zero FP32 double-rounding)
-			asm_kernels::ticks8_to_bf16_bits_avx2(tbuf, out + i);
+			asm_kernels::ticks8_to_bf16_bits_avx2_unguarded(tbuf, out + i);
 		}
 	}
+#endif
 #endif
 	for (; i < n; ++i) out[i] = udec2_to_bf16_bits_scalar(in[i]);
 }
@@ -1519,22 +1588,28 @@ inline void udec2_to_bf16_bits_batch(const UDecimal<2, 2>* in, uint16_t* out, si
 inline void udec2_to_int8_batch(const UDecimal<2, 2>* in, int8_t* out, size_t n) noexcept {
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 	const UDecBackend eff = udec_effective_backend();
+#if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
 		alignas(64) int32_t tbuf[16];
 		for (; i + 16 <= n; i += 16) {
 			batch_detail::unpack_udec2_16(in + i, tbuf);
 			asm_kernels::ticks16_to_int8_16_avx512(tbuf, out + i);
 		}
-	} else if (eff == UDecBackend::Avx2) {
+	}
+#endif
+#if defined(UDEC_ENABLE_AVX2)
+	if (eff == UDecBackend::Avx2) {
 		const asm_kernels::MxcsrRneGuard mxcsrGuard;
 		alignas(32) int32_t tbuf[8];
 		for (; i + 8 <= n; i += 8) {
 			for (size_t k = 0; k < 8; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
-			asm_kernels::ticks8_to_int8_8_avx2(tbuf, out + i);
+			asm_kernels::ticks8_to_int8_8_avx2_unguarded(tbuf, out + i);
 		}
 	}
+#endif
 #endif
 	for (; i < n; ++i) out[i] = udec2_to_int8_scalar(in[i]);
 }
@@ -1543,22 +1618,28 @@ inline void udec2_to_int8_batch(const UDecimal<2, 2>* in, int8_t* out, size_t n)
 inline void udec2_to_int4_batch(const UDecimal<2, 2>* in, int8_t* out, size_t n) noexcept {
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 	const UDecBackend eff = udec_effective_backend();
+#if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
 		alignas(64) int32_t tbuf[16];
 		for (; i + 16 <= n; i += 16) {
 			batch_detail::unpack_udec2_16(in + i, tbuf);
 			asm_kernels::ticks16_to_int4_16_avx512(tbuf, out + i);
 		}
-	} else if (eff == UDecBackend::Avx2) {
+	}
+#endif
+#if defined(UDEC_ENABLE_AVX2)
+	if (eff == UDecBackend::Avx2) {
 		const asm_kernels::MxcsrRneGuard mxcsrGuard;
 		alignas(32) int32_t tbuf[8];
 		for (; i + 8 <= n; i += 8) {
 			for (size_t k = 0; k < 8; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
-			asm_kernels::ticks8_to_int4_8_avx2(tbuf, out + i);
+			asm_kernels::ticks8_to_int4_8_avx2_unguarded(tbuf, out + i);
 		}
 	}
+#endif
 #endif
 	for (; i < n; ++i) out[i] = udec2_to_int4_scalar(in[i]);
 }
@@ -1571,21 +1652,27 @@ inline void udec2_to_ternary_batch(
 	if (threshTicks < 0) threshTicks = 0;
 	if (threshTicks > UDEC2_MAX_TICK) threshTicks = UDEC2_MAX_TICK;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 	const UDecBackend eff = (threshTicks == 0) ? UDecBackend::Scalar : udec_effective_backend();
+#if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
 		alignas(64) int32_t tbuf[16];
 		for (; i + 16 <= n; i += 16) {
 			batch_detail::unpack_udec2_16(in + i, tbuf);
 			asm_kernels::ticks16_to_ternary16_avx512(tbuf, threshTicks, out + i);
 		}
-	} else if (eff == UDecBackend::Avx2) {
+	}
+#endif
+#if defined(UDEC_ENABLE_AVX2)
+	if (eff == UDecBackend::Avx2) {
 		alignas(32) int32_t tbuf[8];
 		for (; i + 8 <= n; i += 8) {
 			for (size_t k = 0; k < 8; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
 			asm_kernels::ticks8_to_ternary8_avx2(tbuf, threshTicks, out + i);
 		}
 	}
+#endif
 #endif
 	for (; i < n; ++i) out[i] = udec2_to_ternary_scalar(in[i], threshTicks);
 }
@@ -1609,6 +1696,7 @@ inline void udec2_to_fp4_e2m1_bits_batch(const UDecimal<2, 2>* in, uint8_t* out,
 }
 
 } // namespace udec_conv
+#endif // !__CUDA_ARCH__
 
 // ============================================================================
 //  5. Generic UDecimal<L, R> Bit-Exact Converters (L + R <= 64, Host + CUDA)
@@ -1701,6 +1789,7 @@ UDEC_CONV_HD inline uint32_t bfe32(uint32_t x, uint32_t start, uint32_t len) noe
 	asm("bfe.u32 %0, %1, %2, %3;" : "=r"(out) : "r"(x), "r"(start), "r"(len));
 	return out;
 #else
+	if (start >= 32u || len == 0u) return 0u;
 	if (len >= 32u) return x >> start;
 	return (x >> start) & ((uint32_t{1} << len) - uint32_t{1});
 #endif
@@ -1818,17 +1907,20 @@ UDEC_CONV_HD inline uint64_t toBinaryFloatBits(const UDecimal<L, R>& v) noexcept
 	den.setU64(1u);
 	(void)den.mulPow5(2u * R);
 
+	// Single scratch BigUInt<48> reused across cmpScaled, division, and remainder rounding
+	// (mutates num/den in place as rem/div to keep CUDA device stack frame ~600 B).
+	BigUInt<48> tmp;
 	int e = num.bitLength() - den.bitLength() - 2 * static_cast<int>(R);
 	auto cmpScaled = [&](int candE) noexcept -> int {
 		const int s = candE + 2 * static_cast<int>(R);
 		if (s >= 0) {
-			BigUInt<48> rhs = den;
-			if (!rhs.shl(s)) return -1;
-			return BigUInt<48>::cmp(num, rhs);
+			tmp = den;
+			if (!tmp.shl(s)) return -1;
+			return BigUInt<48>::cmp(num, tmp);
 		}
-		BigUInt<48> lhs = num;
-		if (!lhs.shl(-s)) return 1;
-		return BigUInt<48>::cmp(lhs, den);
+		tmp = num;
+		if (!tmp.shl(-s)) return 1;
+		return BigUInt<48>::cmp(tmp, den);
 	};
 
 	while (cmpScaled(e) < 0) --e;
@@ -1859,30 +1951,27 @@ UDEC_CONV_HD inline uint64_t toBinaryFloatBits(const UDecimal<L, R>& v) noexcept
 	const int baseE = isSub ? eMin : e;
 	const int shift = Spec::fracBits - baseE - 2 * static_cast<int>(R);
 
-	BigUInt<48> rem = num;
-	BigUInt<48> div = den;
 	if (shift >= 0) {
-		if (!rem.shl(shift)) return makeOverflow();
+		if (!num.shl(shift)) return makeOverflow();
 	} else {
-		if (!div.shl(-shift)) return signBit;
+		if (!den.shl(-shift)) return signBit;
 	}
 
 	uint64_t q = 0;
 	const int topBit = (pBits > 0) ? (pBits - 1) : 0;
 	for (int bit = topBit; bit >= 0; --bit) {
-		BigUInt<48> trial = div;
+		tmp = den;
 		if (bit > 0) {
-			if (!trial.shl(bit)) continue;
+			if (!tmp.shl(bit)) continue;
 		}
-		if (BigUInt<48>::cmp(rem, trial) >= 0) {
-			rem.subInPlace(trial);
+		if (BigUInt<48>::cmp(num, tmp) >= 0) {
+			num.subInPlace(tmp);
 			q |= (uint64_t{1} << bit);
 		}
 	}
 
-	BigUInt<48> rem2 = rem;
-	(void)rem2.shl(1);
-	const int rcmp = BigUInt<48>::cmp(rem2, div);
+	(void)num.shl(1);
+	const int rcmp = BigUInt<48>::cmp(num, den);
 	if (rcmp > 0 || (rcmp == 0 && (q & 1u) != 0u)) ++q;
 
 	if (isSub) {
@@ -1905,42 +1994,42 @@ UDEC_CONV_HD inline uint64_t toBinaryFloatBits(const UDecimal<L, R>& v) noexcept
 }
 
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline UDecimal<L, R> fromFP64Bits(uint64_t bits) noexcept { return fromBinaryFloatBits<FP64Spec, L, R>(bits); }
+[[nodiscard]] UDEC_CONV_HD inline UDecimal<L, R> fromFP64Bits(uint64_t bits) noexcept { return fromBinaryFloatBits<FP64Spec, L, R>(bits); }
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline uint64_t toFP64Bits(const UDecimal<L, R>& v) noexcept { return toBinaryFloatBits<FP64Spec, L, R>(v); }
+[[nodiscard]] UDEC_CONV_HD inline uint64_t toFP64Bits(const UDecimal<L, R>& v) noexcept { return toBinaryFloatBits<FP64Spec, L, R>(v); }
 
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline UDecimal<L, R> fromFP32Bits(uint32_t bits) noexcept { return fromBinaryFloatBits<FP32Spec, L, R>(bits); }
+[[nodiscard]] UDEC_CONV_HD inline UDecimal<L, R> fromFP32Bits(uint32_t bits) noexcept { return fromBinaryFloatBits<FP32Spec, L, R>(bits); }
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline uint32_t toFP32Bits(const UDecimal<L, R>& v) noexcept { return static_cast<uint32_t>(toBinaryFloatBits<FP32Spec, L, R>(v)); }
+[[nodiscard]] UDEC_CONV_HD inline uint32_t toFP32Bits(const UDecimal<L, R>& v) noexcept { return static_cast<uint32_t>(toBinaryFloatBits<FP32Spec, L, R>(v)); }
 
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline UDecimal<L, R> fromBF16Bits(uint16_t bits) noexcept { return fromBinaryFloatBits<BF16Spec, L, R>(bits); }
+[[nodiscard]] UDEC_CONV_HD inline UDecimal<L, R> fromBF16Bits(uint16_t bits) noexcept { return fromBinaryFloatBits<BF16Spec, L, R>(bits); }
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline uint16_t toBF16Bits(const UDecimal<L, R>& v) noexcept { return static_cast<uint16_t>(toBinaryFloatBits<BF16Spec, L, R>(v)); }
+[[nodiscard]] UDEC_CONV_HD inline uint16_t toBF16Bits(const UDecimal<L, R>& v) noexcept { return static_cast<uint16_t>(toBinaryFloatBits<BF16Spec, L, R>(v)); }
 
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline UDecimal<L, R> fromFP16Bits(uint16_t bits) noexcept { return fromBinaryFloatBits<FP16Spec, L, R>(bits); }
+[[nodiscard]] UDEC_CONV_HD inline UDecimal<L, R> fromFP16Bits(uint16_t bits) noexcept { return fromBinaryFloatBits<FP16Spec, L, R>(bits); }
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline uint16_t toFP16Bits(const UDecimal<L, R>& v) noexcept { return static_cast<uint16_t>(toBinaryFloatBits<FP16Spec, L, R>(v)); }
+[[nodiscard]] UDEC_CONV_HD inline uint16_t toFP16Bits(const UDecimal<L, R>& v) noexcept { return static_cast<uint16_t>(toBinaryFloatBits<FP16Spec, L, R>(v)); }
 
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline UDecimal<L, R> fromFP8E4M3Bits(uint8_t bits) noexcept { return fromBinaryFloatBits<FP8E4M3Spec, L, R>(bits); }
+[[nodiscard]] UDEC_CONV_HD inline UDecimal<L, R> fromFP8E4M3Bits(uint8_t bits) noexcept { return fromBinaryFloatBits<FP8E4M3Spec, L, R>(bits); }
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline uint8_t toFP8E4M3Bits(const UDecimal<L, R>& v) noexcept { return static_cast<uint8_t>(toBinaryFloatBits<FP8E4M3Spec, L, R>(v)); }
+[[nodiscard]] UDEC_CONV_HD inline uint8_t toFP8E4M3Bits(const UDecimal<L, R>& v) noexcept { return static_cast<uint8_t>(toBinaryFloatBits<FP8E4M3Spec, L, R>(v)); }
 
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline UDecimal<L, R> fromFP8E5M2Bits(uint8_t bits) noexcept { return fromBinaryFloatBits<FP8E5M2Spec, L, R>(bits); }
+[[nodiscard]] UDEC_CONV_HD inline UDecimal<L, R> fromFP8E5M2Bits(uint8_t bits) noexcept { return fromBinaryFloatBits<FP8E5M2Spec, L, R>(bits); }
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline uint8_t toFP8E5M2Bits(const UDecimal<L, R>& v) noexcept { return static_cast<uint8_t>(toBinaryFloatBits<FP8E5M2Spec, L, R>(v)); }
+[[nodiscard]] UDEC_CONV_HD inline uint8_t toFP8E5M2Bits(const UDecimal<L, R>& v) noexcept { return static_cast<uint8_t>(toBinaryFloatBits<FP8E5M2Spec, L, R>(v)); }
 
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline UDecimal<L, R> fromFP4E2M1Bits(uint8_t nibble) noexcept { return fromBinaryFloatBits<FP4E2M1Spec, L, R>(static_cast<uint64_t>(nibble & 0x0Fu)); }
+[[nodiscard]] UDEC_CONV_HD inline UDecimal<L, R> fromFP4E2M1Bits(uint8_t nibble) noexcept { return fromBinaryFloatBits<FP4E2M1Spec, L, R>(static_cast<uint64_t>(nibble & 0x0Fu)); }
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline uint8_t toFP4E2M1Bits(const UDecimal<L, R>& v) noexcept { return static_cast<uint8_t>(toBinaryFloatBits<FP4E2M1Spec, L, R>(v) & 0x0Fu); }
+[[nodiscard]] UDEC_CONV_HD inline uint8_t toFP4E2M1Bits(const UDecimal<L, R>& v) noexcept { return static_cast<uint8_t>(toBinaryFloatBits<FP4E2M1Spec, L, R>(v) & 0x0Fu); }
 
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline UDecimal<L, R> fromInt8(int8_t x) noexcept {
+[[nodiscard]] UDEC_CONV_HD inline UDecimal<L, R> fromInt8(int8_t x) noexcept {
 	UDecimal<L, R> out{};
 	if (x == 0) return out;
 	const bool neg = (x < 0);
@@ -1954,8 +2043,9 @@ UDEC_CONV_HD inline UDecimal<L, R> fromInt8(int8_t x) noexcept {
 	return out;
 }
 
+// Asymmetric two's-complement INT8 quantization: rounds RNE and clamps to [-128, +127].
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline int8_t toInt8(const UDecimal<L, R>& v) noexcept {
+[[nodiscard]] UDEC_CONV_HD inline int8_t toInt8(const UDecimal<L, R>& v) noexcept {
 	if (v.isZero()) return 0;
 	uint32_t mag = 0;
 	bool overflow = false;
@@ -1978,14 +2068,15 @@ UDEC_CONV_HD inline int8_t toInt8(const UDecimal<L, R>& v) noexcept {
 }
 
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline UDecimal<L, R> fromInt4(uint8_t nibble) noexcept {
+[[nodiscard]] UDEC_CONV_HD inline UDecimal<L, R> fromInt4(uint8_t nibble) noexcept {
 	const uint8_t n = static_cast<uint8_t>(nibble & 0x0Fu);
 	const int8_t signedVal = (n & 0x08u) ? static_cast<int8_t>(n | 0xF0u) : static_cast<int8_t>(n);
 	return fromInt8<L, R>(signedVal);
 }
 
+// Asymmetric two's-complement INT4 quantization: rounds RNE, clamps to [-8, +7], returns raw low-nibble uint8_t.
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline uint8_t toInt4(const UDecimal<L, R>& v) noexcept {
+[[nodiscard]] UDEC_CONV_HD inline uint8_t toInt4(const UDecimal<L, R>& v) noexcept {
 	int32_t x = static_cast<int32_t>(toInt8<L, R>(v));
 	if (x > 7) x = 7;
 	if (x < -8) x = -8;
@@ -1993,7 +2084,7 @@ UDEC_CONV_HD inline uint8_t toInt4(const UDecimal<L, R>& v) noexcept {
 }
 
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline int8_t toTernary(const UDecimal<L, R>& v, uint8_t thresholdRight0 = 50u) noexcept {
+[[nodiscard]] UDEC_CONV_HD inline int8_t toTernary(const UDecimal<L, R>& v, uint8_t thresholdRight0 = 50u) noexcept {
 	if (v.isZero()) return 0;
 	bool geThresh = false;
 	for (size_t i = 0; i < L; ++i) {
@@ -2005,13 +2096,13 @@ UDEC_CONV_HD inline int8_t toTernary(const UDecimal<L, R>& v, uint8_t thresholdR
 }
 
 template <size_t L, size_t R = L>
-UDEC_CONV_HD inline UDecimal<L, R> fromTernary(int8_t trit) noexcept {
+[[nodiscard]] UDEC_CONV_HD inline UDecimal<L, R> fromTernary(int8_t trit) noexcept {
 	if (trit > 0) return fromInt8<L, R>(1);
 	if (trit < 0) return fromInt8<L, R>(-1);
 	return UDecimal<L, R>{};
 }
 
-UDEC_CONV_HD inline uint8_t packTwo4Bit(uint8_t lo, uint8_t hi) noexcept {
+[[nodiscard]] UDEC_CONV_HD inline uint8_t packTwo4Bit(uint8_t lo, uint8_t hi) noexcept {
 	return static_cast<uint8_t>((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
 }
 

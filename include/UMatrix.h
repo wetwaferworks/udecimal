@@ -36,6 +36,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -49,6 +50,406 @@
 #  endif
 #  include <windows.h>
 #endif
+
+#ifndef __CUDA_ARCH__
+namespace umat_detail {
+
+// Local target attributes (always noinline to guarantee 0 EVEX/VEX leakage).
+#if defined(UDEC_ENABLE_AVX512) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#  define UMAT_HAS_AVX512 1
+#  define UMAT_AVX512_ATTR __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"), noinline))
+#else
+#  define UMAT_HAS_AVX512 0
+#endif
+
+#if (defined(UDEC_ENABLE_AVX2) || defined(UDEC_ENABLE_AVX512)) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#  define UMAT_HAS_AVX2 1
+#  define UMAT_AVX2_ATTR __attribute__((target("avx2"), noinline))
+#else
+#  define UMAT_HAS_AVX2 0
+#endif
+
+// 64-byte-aligned RAII buffer for contiguous tick panels (C++17 aligned new/delete).
+struct AlignedInt32Buf
+{
+	int32_t* ptr{nullptr};
+	size_t count{0};
+
+	AlignedInt32Buf() = default;
+	explicit AlignedInt32Buf(size_t n) : count(n)
+	{
+		if (n == 0) return;
+		if (n > std::numeric_limits<size_t>::max() / sizeof(int32_t))
+			throw std::length_error("UMatrix: aligned tick panel size overflows size_t");
+		ptr = static_cast<int32_t*>(::operator new(n * sizeof(int32_t), std::align_val_t{64}));
+	}
+	~AlignedInt32Buf() noexcept
+	{
+		if (ptr != nullptr)
+			::operator delete(ptr, std::align_val_t{64});
+	}
+	AlignedInt32Buf(const AlignedInt32Buf&) = delete;
+	AlignedInt32Buf& operator=(const AlignedInt32Buf&) = delete;
+	AlignedInt32Buf(AlignedInt32Buf&& o) noexcept : ptr(o.ptr), count(o.count)
+	{
+		o.ptr = nullptr;
+		o.count = 0;
+	}
+	AlignedInt32Buf& operator=(AlignedInt32Buf&& o) noexcept
+	{
+		if (this != &o)
+		{
+			if (ptr != nullptr) ::operator delete(ptr, std::align_val_t{64});
+			ptr = o.ptr;
+			count = o.count;
+			o.ptr = nullptr;
+			o.count = 0;
+		}
+		return *this;
+	}
+	int32_t* data() noexcept { return ptr; }
+	const int32_t* data() const noexcept { return ptr; }
+};
+
+inline int32_t udec2_to_tick32_scalar(const UDecimal<2, 2>& v) noexcept
+{
+	const int32_t mag = ((static_cast<int32_t>(v.leftPair(0)) * 100
+		+ static_cast<int32_t>(v.leftPair(1))) * 100
+		+ static_cast<int32_t>(v.rightPair(0))) * 100
+		+ static_cast<int32_t>(v.rightPair(1));
+	return v.getSign() ? -mag : mag;
+}
+
+#if UMAT_HAS_AVX512
+UMAT_AVX512_ATTR
+inline void umat_udec2_to_ticks_16_avx512_hw(
+	const uint8_t l0[16], const uint8_t l1[16],
+	const uint8_t r0[16], const uint8_t r1[16],
+	const uint8_t sg[16], int32_t out[16]) noexcept
+{
+	const int32_t c100 = 100;
+	__asm__ volatile(
+		"vpmovzxbd    (%[l0]), %%zmm0\n\t"
+		"vpmovzxbd    (%[l1]), %%zmm1\n\t"
+		"vpmovzxbd    (%[r0]), %%zmm2\n\t"
+		"vpmovzxbd    (%[r1]), %%zmm3\n\t"
+		"vpbroadcastd %[c100], %%zmm4\n\t"
+		"vpmulld      %%zmm4, %%zmm0, %%zmm0\n\t"
+		"vpaddd       %%zmm1, %%zmm0, %%zmm0\n\t"
+		"vpmulld      %%zmm4, %%zmm0, %%zmm0\n\t"
+		"vpaddd       %%zmm2, %%zmm0, %%zmm0\n\t"
+		"vpmulld      %%zmm4, %%zmm0, %%zmm0\n\t"
+		"vpaddd       %%zmm3, %%zmm0, %%zmm0\n\t"
+		"vmovdqu8     (%[sg]), %%xmm5\n\t"
+		"vptestmb     %%xmm5, %%xmm5, %%k1\n\t"
+		"vpxord       %%zmm6, %%zmm6, %%zmm6\n\t"
+		"vpsubd       %%zmm0, %%zmm6, %%zmm0 %{%%k1%}\n\t"
+		"vmovdqu32    %%zmm0, (%[out])\n\t"
+		:
+		: [l0]"r"(l0), [l1]"r"(l1), [r0]"r"(r0), [r1]"r"(r1),
+		  [sg]"r"(sg), [out]"r"(out), [c100]"m"(c100)
+		: "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "k1", "memory"
+	);
+}
+
+inline void umat_unpack_udec2_avx512(const UDecimal<2, 2>* src, int32_t* dst, size_t n) noexcept
+{
+	alignas(64) uint8_t l0[16], l1[16], r0[16], r1[16], sg[16];
+	size_t i = 0;
+	for (; i + 16 <= n; i += 16)
+	{
+		for (size_t k = 0; k < 16; ++k)
+		{
+			const UDecimal<2, 2>& v = src[i + k];
+			l0[k] = v.leftPair(0);
+			l1[k] = v.leftPair(1);
+			r0[k] = v.rightPair(0);
+			r1[k] = v.rightPair(1);
+			sg[k] = v.getSign() ? 1u : 0u;
+		}
+		umat_udec2_to_ticks_16_avx512_hw(l0, l1, r0, r1, sg, dst + i);
+	}
+	for (; i < n; ++i)
+		dst[i] = udec2_to_tick32_scalar(src[i]);
+}
+
+// 4 rows x 16 cols exact int64 dot-product panel kernel (AVX-512 inline asm).
+// Precondition: kLen <= 512 (guaranteed no int64 overflow for |tick| <= 99,999,999),
+// bPanel is 64-byte aligned with stride 16 int32_t per k, accEven/accOdd are 64-byte aligned.
+// Lane mapping: accEven[r][m] = col (2*m), accOdd[r][m] = col (2*m + 1).
+UMAT_AVX512_ATTR
+inline void umat_panel_dot_4x16_avx512_hw(
+	const int32_t* a0, const int32_t* a1, const int32_t* a2, const int32_t* a3,
+	const int32_t* bPanel, size_t kLen,
+	int64_t accEven[4][8], int64_t accOdd[4][8]) noexcept
+{
+	__asm__ volatile(
+		"vpxorq %%zmm8,  %%zmm8,  %%zmm8\n\t"
+		"vpxorq %%zmm9,  %%zmm9,  %%zmm9\n\t"
+		"vpxorq %%zmm10, %%zmm10, %%zmm10\n\t"
+		"vpxorq %%zmm11, %%zmm11, %%zmm11\n\t"
+		"vpxorq %%zmm12, %%zmm12, %%zmm12\n\t"
+		"vpxorq %%zmm13, %%zmm13, %%zmm13\n\t"
+		"vpxorq %%zmm14, %%zmm14, %%zmm14\n\t"
+		"vpxorq %%zmm15, %%zmm15, %%zmm15\n\t"
+		"cmp $2, %[n]\n\t"
+		"jb 2f\n\t"
+		".p2align 4\n\t"
+		"1:\n\t"
+		// k + 0
+		"vmovdqa64    0(%[bp]), %%zmm0\n\t"
+		"vpsrlq       $32, %%zmm0, %%zmm1\n\t"
+		"vpbroadcastd 0(%[a0]), %%zmm2\n\t"
+		"vpbroadcastd 0(%[a1]), %%zmm3\n\t"
+		"vpbroadcastd 0(%[a2]), %%zmm4\n\t"
+		"vpbroadcastd 0(%[a3]), %%zmm5\n\t"
+		"vpmuldq      %%zmm0, %%zmm2, %%zmm6\n\t"
+		"vpmuldq      %%zmm1, %%zmm2, %%zmm7\n\t"
+		"vpmuldq      %%zmm0, %%zmm3, %%zmm16\n\t"
+		"vpmuldq      %%zmm1, %%zmm3, %%zmm17\n\t"
+		"vpaddq       %%zmm6,  %%zmm8,  %%zmm8\n\t"
+		"vpaddq       %%zmm7,  %%zmm12, %%zmm12\n\t"
+		"vpaddq       %%zmm16, %%zmm9,  %%zmm9\n\t"
+		"vpaddq       %%zmm17, %%zmm13, %%zmm13\n\t"
+		"vpmuldq      %%zmm0, %%zmm4, %%zmm6\n\t"
+		"vpmuldq      %%zmm1, %%zmm4, %%zmm7\n\t"
+		"vpmuldq      %%zmm0, %%zmm5, %%zmm16\n\t"
+		"vpmuldq      %%zmm1, %%zmm5, %%zmm17\n\t"
+		"vpaddq       %%zmm6,  %%zmm10, %%zmm10\n\t"
+		"vpaddq       %%zmm7,  %%zmm14, %%zmm14\n\t"
+		"vpaddq       %%zmm16, %%zmm11, %%zmm11\n\t"
+		"vpaddq       %%zmm17, %%zmm15, %%zmm15\n\t"
+		// k + 1
+		"vmovdqa64    64(%[bp]), %%zmm0\n\t"
+		"vpsrlq       $32, %%zmm0, %%zmm1\n\t"
+		"vpbroadcastd 4(%[a0]), %%zmm2\n\t"
+		"vpbroadcastd 4(%[a1]), %%zmm3\n\t"
+		"vpbroadcastd 4(%[a2]), %%zmm4\n\t"
+		"vpbroadcastd 4(%[a3]), %%zmm5\n\t"
+		"vpmuldq      %%zmm0, %%zmm2, %%zmm6\n\t"
+		"vpmuldq      %%zmm1, %%zmm2, %%zmm7\n\t"
+		"vpmuldq      %%zmm0, %%zmm3, %%zmm16\n\t"
+		"vpmuldq      %%zmm1, %%zmm3, %%zmm17\n\t"
+		"vpaddq       %%zmm6,  %%zmm8,  %%zmm8\n\t"
+		"vpaddq       %%zmm7,  %%zmm12, %%zmm12\n\t"
+		"vpaddq       %%zmm16, %%zmm9,  %%zmm9\n\t"
+		"vpaddq       %%zmm17, %%zmm13, %%zmm13\n\t"
+		"vpmuldq      %%zmm0, %%zmm4, %%zmm6\n\t"
+		"vpmuldq      %%zmm1, %%zmm4, %%zmm7\n\t"
+		"vpmuldq      %%zmm0, %%zmm5, %%zmm16\n\t"
+		"vpmuldq      %%zmm1, %%zmm5, %%zmm17\n\t"
+		"vpaddq       %%zmm6,  %%zmm10, %%zmm10\n\t"
+		"vpaddq       %%zmm7,  %%zmm14, %%zmm14\n\t"
+		"vpaddq       %%zmm16, %%zmm11, %%zmm11\n\t"
+		"vpaddq       %%zmm17, %%zmm15, %%zmm15\n\t"
+		"add $128, %[bp]\n\t"
+		"add $8, %[a0]\n\t"
+		"add $8, %[a1]\n\t"
+		"add $8, %[a2]\n\t"
+		"add $8, %[a3]\n\t"
+		"sub $2, %[n]\n\t"
+		"cmp $2, %[n]\n\t"
+		"jae 1b\n\t"
+		"2:\n\t"
+		"test %[n], %[n]\n\t"
+		"jz 3f\n\t"
+		"vmovdqa64    0(%[bp]), %%zmm0\n\t"
+		"vpsrlq       $32, %%zmm0, %%zmm1\n\t"
+		"vpbroadcastd 0(%[a0]), %%zmm2\n\t"
+		"vpbroadcastd 0(%[a1]), %%zmm3\n\t"
+		"vpbroadcastd 0(%[a2]), %%zmm4\n\t"
+		"vpbroadcastd 0(%[a3]), %%zmm5\n\t"
+		"vpmuldq      %%zmm0, %%zmm2, %%zmm6\n\t"
+		"vpmuldq      %%zmm1, %%zmm2, %%zmm7\n\t"
+		"vpmuldq      %%zmm0, %%zmm3, %%zmm16\n\t"
+		"vpmuldq      %%zmm1, %%zmm3, %%zmm17\n\t"
+		"vpaddq       %%zmm6,  %%zmm8,  %%zmm8\n\t"
+		"vpaddq       %%zmm7,  %%zmm12, %%zmm12\n\t"
+		"vpaddq       %%zmm16, %%zmm9,  %%zmm9\n\t"
+		"vpaddq       %%zmm17, %%zmm13, %%zmm13\n\t"
+		"vpmuldq      %%zmm0, %%zmm4, %%zmm6\n\t"
+		"vpmuldq      %%zmm1, %%zmm4, %%zmm7\n\t"
+		"vpmuldq      %%zmm0, %%zmm5, %%zmm16\n\t"
+		"vpmuldq      %%zmm1, %%zmm5, %%zmm17\n\t"
+		"vpaddq       %%zmm6,  %%zmm10, %%zmm10\n\t"
+		"vpaddq       %%zmm7,  %%zmm14, %%zmm14\n\t"
+		"vpaddq       %%zmm16, %%zmm11, %%zmm11\n\t"
+		"vpaddq       %%zmm17, %%zmm15, %%zmm15\n\t"
+		"3:\n\t"
+		"vmovdqa64 %%zmm8,    0(%[ae])\n\t"
+		"vmovdqa64 %%zmm9,   64(%[ae])\n\t"
+		"vmovdqa64 %%zmm10, 128(%[ae])\n\t"
+		"vmovdqa64 %%zmm11, 192(%[ae])\n\t"
+		"vmovdqa64 %%zmm12,   0(%[ao])\n\t"
+		"vmovdqa64 %%zmm13,  64(%[ao])\n\t"
+		"vmovdqa64 %%zmm14, 128(%[ao])\n\t"
+		"vmovdqa64 %%zmm15, 192(%[ao])\n\t"
+		: [a0]"+r"(a0), [a1]"+r"(a1), [a2]"+r"(a2), [a3]"+r"(a3),
+		  [bp]"+r"(bPanel), [n]"+r"(kLen)
+		: [ae]"r"(accEven), [ao]"r"(accOdd)
+		: "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7",
+		  "zmm8", "zmm9", "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15",
+		  "zmm16", "zmm17", "cc", "memory"
+	);
+}
+
+UMAT_AVX512_ATTR
+inline void umat_panel_dot_1x16_avx512_hw(
+	const int32_t* a0, const int32_t* bPanel, size_t kLen,
+	int64_t accEven[8], int64_t accOdd[8]) noexcept
+{
+	__asm__ volatile(
+		"vpxorq %%zmm8,  %%zmm8,  %%zmm8\n\t"
+		"vpxorq %%zmm12, %%zmm12, %%zmm12\n\t"
+		"cmp $2, %[n]\n\t"
+		"jb 2f\n\t"
+		".p2align 4\n\t"
+		"1:\n\t"
+		"vmovdqa64    0(%[bp]), %%zmm0\n\t"
+		"vpsrlq       $32, %%zmm0, %%zmm1\n\t"
+		"vpbroadcastd 0(%[a0]), %%zmm2\n\t"
+		"vpmuldq      %%zmm0, %%zmm2, %%zmm6\n\t"
+		"vpmuldq      %%zmm1, %%zmm2, %%zmm7\n\t"
+		"vpaddq       %%zmm6, %%zmm8,  %%zmm8\n\t"
+		"vpaddq       %%zmm7, %%zmm12, %%zmm12\n\t"
+		"vmovdqa64    64(%[bp]), %%zmm0\n\t"
+		"vpsrlq       $32, %%zmm0, %%zmm1\n\t"
+		"vpbroadcastd 4(%[a0]), %%zmm2\n\t"
+		"vpmuldq      %%zmm0, %%zmm2, %%zmm6\n\t"
+		"vpmuldq      %%zmm1, %%zmm2, %%zmm7\n\t"
+		"vpaddq       %%zmm6, %%zmm8,  %%zmm8\n\t"
+		"vpaddq       %%zmm7, %%zmm12, %%zmm12\n\t"
+		"add $128, %[bp]\n\t"
+		"add $8, %[a0]\n\t"
+		"sub $2, %[n]\n\t"
+		"cmp $2, %[n]\n\t"
+		"jae 1b\n\t"
+		"2:\n\t"
+		"test %[n], %[n]\n\t"
+		"jz 3f\n\t"
+		"vmovdqa64    0(%[bp]), %%zmm0\n\t"
+		"vpsrlq       $32, %%zmm0, %%zmm1\n\t"
+		"vpbroadcastd 0(%[a0]), %%zmm2\n\t"
+		"vpmuldq      %%zmm0, %%zmm2, %%zmm6\n\t"
+		"vpmuldq      %%zmm1, %%zmm2, %%zmm7\n\t"
+		"vpaddq       %%zmm6, %%zmm8,  %%zmm8\n\t"
+		"vpaddq       %%zmm7, %%zmm12, %%zmm12\n\t"
+		"3:\n\t"
+		"vmovdqa64 %%zmm8,  0(%[ae])\n\t"
+		"vmovdqa64 %%zmm12, 0(%[ao])\n\t"
+		: [a0]"+r"(a0), [bp]"+r"(bPanel), [n]"+r"(kLen)
+		: [ae]"r"(accEven), [ao]"r"(accOdd)
+		: "zmm0", "zmm1", "zmm2", "zmm6", "zmm7", "zmm8", "zmm12", "cc", "memory"
+	);
+}
+#endif  // UMAT_HAS_AVX512
+
+#if UMAT_HAS_AVX2
+// 4 rows x 8 cols exact int64 dot-product panel kernel (AVX2 inline asm).
+// Precondition: kLen <= 512, bPanel is 32-byte aligned with stride 8 int32_t per k,
+// accEven/accOdd are 32-byte aligned.
+// Lane mapping: accEven[r][m] = col (2*m), accOdd[r][m] = col (2*m + 1).
+UMAT_AVX2_ATTR
+inline void umat_panel_dot_4x8_avx2_hw(
+	const int32_t* a0, const int32_t* a1, const int32_t* a2, const int32_t* a3,
+	const int32_t* bPanel, size_t kLen,
+	int64_t accEven[4][4], int64_t accOdd[4][4]) noexcept
+{
+	__asm__ volatile(
+		"vpxor %%ymm8,  %%ymm8,  %%ymm8\n\t"
+		"vpxor %%ymm9,  %%ymm9,  %%ymm9\n\t"
+		"vpxor %%ymm10, %%ymm10, %%ymm10\n\t"
+		"vpxor %%ymm11, %%ymm11, %%ymm11\n\t"
+		"vpxor %%ymm12, %%ymm12, %%ymm12\n\t"
+		"vpxor %%ymm13, %%ymm13, %%ymm13\n\t"
+		"vpxor %%ymm14, %%ymm14, %%ymm14\n\t"
+		"vpxor %%ymm15, %%ymm15, %%ymm15\n\t"
+		"test %[n], %[n]\n\t"
+		"jz 2f\n\t"
+		".p2align 4\n\t"
+		"1:\n\t"
+		"vmovdqa      0(%[bp]), %%ymm0\n\t"
+		"vpsrlq       $32, %%ymm0, %%ymm1\n\t"
+		"vpbroadcastd 0(%[a0]), %%ymm2\n\t"
+		"vpbroadcastd 0(%[a1]), %%ymm3\n\t"
+		"vpbroadcastd 0(%[a2]), %%ymm4\n\t"
+		"vpbroadcastd 0(%[a3]), %%ymm5\n\t"
+		"vpmuldq      %%ymm0, %%ymm2, %%ymm6\n\t"
+		"vpmuldq      %%ymm1, %%ymm2, %%ymm7\n\t"
+		"vpaddq       %%ymm6, %%ymm8,  %%ymm8\n\t"
+		"vpaddq       %%ymm7, %%ymm12, %%ymm12\n\t"
+		"vpmuldq      %%ymm0, %%ymm3, %%ymm6\n\t"
+		"vpmuldq      %%ymm1, %%ymm3, %%ymm7\n\t"
+		"vpaddq       %%ymm6, %%ymm9,  %%ymm9\n\t"
+		"vpaddq       %%ymm7, %%ymm13, %%ymm13\n\t"
+		"vpmuldq      %%ymm0, %%ymm4, %%ymm6\n\t"
+		"vpmuldq      %%ymm1, %%ymm4, %%ymm7\n\t"
+		"vpaddq       %%ymm6, %%ymm10, %%ymm10\n\t"
+		"vpaddq       %%ymm7, %%ymm14, %%ymm14\n\t"
+		"vpmuldq      %%ymm0, %%ymm5, %%ymm6\n\t"
+		"vpmuldq      %%ymm1, %%ymm5, %%ymm7\n\t"
+		"vpaddq       %%ymm6, %%ymm11, %%ymm11\n\t"
+		"vpaddq       %%ymm7, %%ymm15, %%ymm15\n\t"
+		"add $32, %[bp]\n\t"
+		"add $4, %[a0]\n\t"
+		"add $4, %[a1]\n\t"
+		"add $4, %[a2]\n\t"
+		"add $4, %[a3]\n\t"
+		"dec %[n]\n\t"
+		"jnz 1b\n\t"
+		"2:\n\t"
+		"vmovdqa %%ymm8,   0(%[ae])\n\t"
+		"vmovdqa %%ymm9,  32(%[ae])\n\t"
+		"vmovdqa %%ymm10, 64(%[ae])\n\t"
+		"vmovdqa %%ymm11, 96(%[ae])\n\t"
+		"vmovdqa %%ymm12,  0(%[ao])\n\t"
+		"vmovdqa %%ymm13, 32(%[ao])\n\t"
+		"vmovdqa %%ymm14, 64(%[ao])\n\t"
+		"vmovdqa %%ymm15, 96(%[ao])\n\t"
+		: [a0]"+r"(a0), [a1]"+r"(a1), [a2]"+r"(a2), [a3]"+r"(a3),
+		  [bp]"+r"(bPanel), [n]"+r"(kLen)
+		: [ae]"r"(accEven), [ao]"r"(accOdd)
+		: "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7",
+		  "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15",
+		  "cc", "memory"
+	);
+}
+
+UMAT_AVX2_ATTR
+inline void umat_panel_dot_1x8_avx2_hw(
+	const int32_t* a0, const int32_t* bPanel, size_t kLen,
+	int64_t accEven[4], int64_t accOdd[4]) noexcept
+{
+	__asm__ volatile(
+		"vpxor %%ymm8,  %%ymm8,  %%ymm8\n\t"
+		"vpxor %%ymm12, %%ymm12, %%ymm12\n\t"
+		"test %[n], %[n]\n\t"
+		"jz 2f\n\t"
+		".p2align 4\n\t"
+		"1:\n\t"
+		"vmovdqa      0(%[bp]), %%ymm0\n\t"
+		"vpsrlq       $32, %%ymm0, %%ymm1\n\t"
+		"vpbroadcastd 0(%[a0]), %%ymm2\n\t"
+		"vpmuldq      %%ymm0, %%ymm2, %%ymm6\n\t"
+		"vpmuldq      %%ymm1, %%ymm2, %%ymm7\n\t"
+		"vpaddq       %%ymm6, %%ymm8,  %%ymm8\n\t"
+		"vpaddq       %%ymm7, %%ymm12, %%ymm12\n\t"
+		"add $32, %[bp]\n\t"
+		"add $4, %[a0]\n\t"
+		"dec %[n]\n\t"
+		"jnz 1b\n\t"
+		"2:\n\t"
+		"vmovdqa %%ymm8,  0(%[ae])\n\t"
+		"vmovdqa %%ymm12, 0(%[ao])\n\t"
+		: [a0]"+r"(a0), [bp]"+r"(bPanel), [n]"+r"(kLen)
+		: [ae]"r"(accEven), [ao]"r"(accOdd)
+		: "ymm0", "ymm1", "ymm2", "ymm6", "ymm7", "ymm8", "ymm12", "cc", "memory"
+	);
+}
+#endif  // UMAT_HAS_AVX2
+
+} // namespace umat_detail
+#endif  // !__CUDA_ARCH__
 
 template <size_t L, size_t R = L>
 class UMatrix
@@ -109,6 +510,26 @@ private:
 		}
 		UDecimal<6, 4> out;
 		if (hi == 0 && lo == 0) return out;
+		if (hi == 0)
+		{
+			uint8_t limbs[10]{};
+			for (int p = 0; p < 10; ++p)
+			{
+				limbs[p] = static_cast<uint8_t>(lo % 100ULL);
+				lo /= 100ULL;
+			}
+			if (lo != 0)
+			{
+				for (size_t i = 0; i < 6; ++i) out.setLeftPair(i, 99);
+				for (size_t i = 0; i < 4; ++i) out.setRightPair(i, 99);
+				out.setSignRaw(neg);
+				return out;
+			}
+			for (size_t i = 0; i < 4; ++i) out.setRightPair(3 - i, limbs[i]);
+			for (size_t i = 0; i < 6; ++i) out.setLeftPair(5 - i, limbs[4 + i]);
+			out.setSignRaw(neg);
+			return out;
+		}
 		uint8_t limbs[10]{};
 		for (int p = 0; p < 10; ++p)
 		{
@@ -488,71 +909,287 @@ public:
 #if !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
-			const UDecBackend eff = udec_effective_backend();
+			const size_t M = rows_;
+			const size_t K = cols_;
+			const size_t N = rhs.cols_;
 			WideScalar* outData = out.data();
-			const size_t nCols = rhs.cols_;
-			if (eff != UDecBackend::Scalar)
+			if (M == 0 || N == 0) return;
+			if (K == 0)
 			{
-				// Pre-pack transposed rhs columns once for contiguous SIMD loads.
-				std::vector<Scalar> bT(checkedProduct(nCols, cols_));
-				for (size_t k = 0; k < cols_; ++k)
+				const WideScalar zero{};
+				std::fill(outData, outData + checkedProduct(M, N), zero);
+				return;
+			}
+
+			const UDecBackend eff = udec_effective_backend();
+			constexpr size_t kFold = 512;  // 512 * (99,999,999)^2 = 5.12e18 < INT64_MAX (9.22e18)
+
+#if UMAT_HAS_AVX512
+			if (eff == UDecBackend::Avx512)
+			{
+				constexpr size_t PW = 16;
+				const size_t nPanels = (N + PW - 1) / PW;
+				const size_t aSize = checkedProduct(M, K);
+				const size_t bPanelStride = checkedProduct(K, PW);
+				const size_t bSize = checkedProduct(nPanels, bPanelStride);
+
+				umat_detail::AlignedInt32Buf aTicks(aSize);
+				umat_detail::AlignedInt32Buf bPanels(bSize);
+				umat_detail::AlignedInt32Buf bRow(N);
+
+				// Pre-unpack LHS once into contiguous 64B-aligned row-major int32_t ticks.
+				umat_detail::umat_unpack_udec2_avx512(data_.data(), aTicks.data(), aSize);
+
+				// Pre-unpack RHS once and panel-pack into contiguous [panel][k][0..15] (zero-padded tail).
+				for (size_t k = 0; k < K; ++k)
 				{
-					const size_t rhsBase = k * nCols;
-					for (size_t j = 0; j < nCols; ++j)
-						bT[j * cols_ + k] = rhs.data_[rhsBase + j];
-				}
-				alignas(64) int64_t prod16[16]{};
-				for (size_t i = 0; i < rows_; ++i)
-				{
-					const size_t aBase = i * cols_;
-					const size_t cBase = i * nCols;
-					for (size_t j = 0; j < nCols; ++j)
+					umat_detail::umat_unpack_udec2_avx512(rhs.data_.data() + k * N, bRow.data(), N);
+					const int32_t* br = bRow.data();
+					for (size_t p = 0; p < nPanels; ++p)
 					{
-						const Scalar* colPtr = bT.data() + j * cols_;
-						uint64_t posHi = 0, posLo = 0, negHi = 0, negLo = 0;
-						size_t k = 0;
-						while (k < cols_)
+						const size_t j0 = p * PW;
+						const size_t valid = (N - j0 < PW) ? (N - j0) : PW;
+						int32_t* dst = bPanels.data() + p * bPanelStride + k * PW;
+						std::memcpy(dst, br + j0, valid * sizeof(int32_t));
+						if (valid < PW)
+							std::memset(dst + valid, 0, (PW - valid) * sizeof(int32_t));
+					}
+				}
+
+				const int32_t* aPtr = aTicks.data();
+				const int32_t* bpBase = bPanels.data();
+				alignas(64) int64_t accEven4[4][8];
+				alignas(64) int64_t accOdd4[4][8];
+				alignas(64) int64_t accEven1[8];
+				alignas(64) int64_t accOdd1[8];
+				uint64_t posHi[4][PW], posLo[4][PW], negHi[4][PW], negLo[4][PW];
+
+				for (size_t p = 0; p < nPanels; ++p)
+				{
+					const size_t j0 = p * PW;
+					const size_t validC = (N - j0 < PW) ? (N - j0) : PW;
+					const int32_t* bpPanel = bpBase + p * bPanelStride;
+					size_t i = 0;
+					for (; i + 4 <= M; i += 4)
+					{
+						std::memset(posHi, 0, sizeof(posHi));
+						std::memset(posLo, 0, sizeof(posLo));
+						std::memset(negHi, 0, sizeof(negHi));
+						std::memset(negLo, 0, sizeof(negLo));
+						for (size_t k0 = 0; k0 < K; k0 += kFold)
 						{
-							const size_t chunk = (cols_ - k >= 16) ? 16 : (cols_ - k);
-							udec2_mul_ticks64_chunk16_with_backend(
-								data_.data() + aBase + k, colPtr + k, prod16, chunk, eff);
-							for (size_t t = 0; t < chunk; ++t)
+							const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
+							umat_detail::umat_panel_dot_4x16_avx512_hw(
+								aPtr + (i + 0) * K + k0,
+								aPtr + (i + 1) * K + k0,
+								aPtr + (i + 2) * K + k0,
+								aPtr + (i + 3) * K + k0,
+								bpPanel + k0 * PW, kLen,
+								accEven4, accOdd4);
+							for (size_t r = 0; r < 4; ++r)
 							{
-								const int64_t pk = prod16[t];
-								if (pk > 0) addU128(posHi, posLo, static_cast<uint64_t>(pk));
-								else if (pk < 0) addU128(negHi, negLo, 0ULL - static_cast<uint64_t>(pk));
+								for (size_t m = 0; m < 8; ++m)
+								{
+									const size_t cEven = 2 * m;
+									const int64_t se = accEven4[r][m];
+									if (se > 0) addU128(posHi[r][cEven], posLo[r][cEven], static_cast<uint64_t>(se));
+									else if (se < 0) addU128(negHi[r][cEven], negLo[r][cEven], 0ULL - static_cast<uint64_t>(se));
+									const size_t cOdd = cEven + 1;
+									const int64_t so = accOdd4[r][m];
+									if (so > 0) addU128(posHi[r][cOdd], posLo[r][cOdd], static_cast<uint64_t>(so));
+									else if (so < 0) addU128(negHi[r][cOdd], negLo[r][cOdd], 0ULL - static_cast<uint64_t>(so));
+								}
 							}
-							k += chunk;
 						}
-						outData[cBase + j] = u128SignedToWide64(posHi, posLo, negHi, negLo);
+						for (size_t r = 0; r < 4; ++r)
+						{
+							WideScalar* dstRow = outData + (i + r) * N + j0;
+							for (size_t c = 0; c < validC; ++c)
+								dstRow[c] = u128SignedToWide64(posHi[r][c], posLo[r][c], negHi[r][c], negLo[r][c]);
+						}
+					}
+					for (; i < M; ++i)
+					{
+						uint64_t pHi[PW]{}, pLo[PW]{}, nHi[PW]{}, nLo[PW]{};
+						for (size_t k0 = 0; k0 < K; k0 += kFold)
+						{
+							const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
+							umat_detail::umat_panel_dot_1x16_avx512_hw(
+								aPtr + i * K + k0, bpPanel + k0 * PW, kLen, accEven1, accOdd1);
+							for (size_t m = 0; m < 8; ++m)
+							{
+								const size_t cEven = 2 * m;
+								const int64_t se = accEven1[m];
+								if (se > 0) addU128(pHi[cEven], pLo[cEven], static_cast<uint64_t>(se));
+								else if (se < 0) addU128(nHi[cEven], nLo[cEven], 0ULL - static_cast<uint64_t>(se));
+								const size_t cOdd = cEven + 1;
+								const int64_t so = accOdd1[m];
+								if (so > 0) addU128(pHi[cOdd], pLo[cOdd], static_cast<uint64_t>(so));
+								else if (so < 0) addU128(nHi[cOdd], nLo[cOdd], 0ULL - static_cast<uint64_t>(so));
+							}
+						}
+						WideScalar* dstRow = outData + i * N + j0;
+						for (size_t c = 0; c < validC; ++c)
+							dstRow[c] = u128SignedToWide64(pHi[c], pLo[c], nHi[c], nLo[c]);
 					}
 				}
 				return;
 			}
-			// Pre-unpack transposed rhs ticks once for contiguous cache-friendly scalar dot products.
-			std::vector<int64_t> bTicksT(checkedProduct(nCols, cols_));
-			for (size_t k = 0; k < cols_; ++k)
+#endif  // UMAT_HAS_AVX512
+
+#if UMAT_HAS_AVX2
+			if (eff == UDecBackend::Avx2)
 			{
-				const size_t rhsBase = k * nCols;
-				for (size_t j = 0; j < nCols; ++j)
-					bTicksT[j * cols_ + k] = udec2ToTick64(rhs.data_[rhsBase + j]);
-			}
-			for (size_t i = 0; i < rows_; ++i)
-			{
-				const size_t aBase = i * cols_;
-				const size_t cBase = i * nCols;
-				for (size_t j = 0; j < nCols; ++j)
+				constexpr size_t PW = 8;
+				const size_t nPanels = (N + PW - 1) / PW;
+				const size_t aSize = checkedProduct(M, K);
+				const size_t bPanelStride = checkedProduct(K, PW);
+				const size_t bSize = checkedProduct(nPanels, bPanelStride);
+
+				umat_detail::AlignedInt32Buf aTicks(aSize);
+				umat_detail::AlignedInt32Buf bPanels(bSize);
+
+				int32_t* aPtrMut = aTicks.data();
+				for (size_t idx = 0; idx < aSize; ++idx)
+					aPtrMut[idx] = umat_detail::udec2_to_tick32_scalar(data_[idx]);
+
+				for (size_t k = 0; k < K; ++k)
 				{
-					const int64_t* colTicks = bTicksT.data() + j * cols_;
-					uint64_t posHi = 0, posLo = 0, negHi = 0, negLo = 0;
-					for (size_t k = 0; k < cols_; ++k)
+					const Scalar* srcRow = rhs.data_.data() + k * N;
+					for (size_t p = 0; p < nPanels; ++p)
 					{
-						const int64_t pk = udec2ToTick64(data_[aBase + k]) * colTicks[k];
-						if (pk > 0) addU128(posHi, posLo, static_cast<uint64_t>(pk));
-						else if (pk < 0) addU128(negHi, negLo, 0ULL - static_cast<uint64_t>(pk));
+						const size_t j0 = p * PW;
+						const size_t valid = (N - j0 < PW) ? (N - j0) : PW;
+						int32_t* dst = bPanels.data() + p * bPanelStride + k * PW;
+						for (size_t c = 0; c < valid; ++c)
+							dst[c] = umat_detail::udec2_to_tick32_scalar(srcRow[j0 + c]);
+						for (size_t c = valid; c < PW; ++c)
+							dst[c] = 0;
 					}
-					outData[cBase + j] = u128SignedToWide64(posHi, posLo, negHi, negLo);
 				}
+
+				const int32_t* aPtr = aTicks.data();
+				const int32_t* bpBase = bPanels.data();
+				alignas(32) int64_t accEven4[4][4];
+				alignas(32) int64_t accOdd4[4][4];
+				alignas(32) int64_t accEven1[4];
+				alignas(32) int64_t accOdd1[4];
+				uint64_t posHi[4][PW], posLo[4][PW], negHi[4][PW], negLo[4][PW];
+
+				for (size_t p = 0; p < nPanels; ++p)
+				{
+					const size_t j0 = p * PW;
+					const size_t validC = (N - j0 < PW) ? (N - j0) : PW;
+					const int32_t* bpPanel = bpBase + p * bPanelStride;
+					size_t i = 0;
+					for (; i + 4 <= M; i += 4)
+					{
+						std::memset(posHi, 0, sizeof(posHi));
+						std::memset(posLo, 0, sizeof(posLo));
+						std::memset(negHi, 0, sizeof(negHi));
+						std::memset(negLo, 0, sizeof(negLo));
+						for (size_t k0 = 0; k0 < K; k0 += kFold)
+						{
+							const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
+							umat_detail::umat_panel_dot_4x8_avx2_hw(
+								aPtr + (i + 0) * K + k0,
+								aPtr + (i + 1) * K + k0,
+								aPtr + (i + 2) * K + k0,
+								aPtr + (i + 3) * K + k0,
+								bpPanel + k0 * PW, kLen,
+								accEven4, accOdd4);
+							for (size_t r = 0; r < 4; ++r)
+							{
+								for (size_t m = 0; m < 4; ++m)
+								{
+									const size_t cEven = 2 * m;
+									const int64_t se = accEven4[r][m];
+									if (se > 0) addU128(posHi[r][cEven], posLo[r][cEven], static_cast<uint64_t>(se));
+									else if (se < 0) addU128(negHi[r][cEven], negLo[r][cEven], 0ULL - static_cast<uint64_t>(se));
+									const size_t cOdd = cEven + 1;
+									const int64_t so = accOdd4[r][m];
+									if (so > 0) addU128(posHi[r][cOdd], posLo[r][cOdd], static_cast<uint64_t>(so));
+									else if (so < 0) addU128(negHi[r][cOdd], negLo[r][cOdd], 0ULL - static_cast<uint64_t>(so));
+								}
+							}
+						}
+						for (size_t r = 0; r < 4; ++r)
+						{
+							WideScalar* dstRow = outData + (i + r) * N + j0;
+							for (size_t c = 0; c < validC; ++c)
+								dstRow[c] = u128SignedToWide64(posHi[r][c], posLo[r][c], negHi[r][c], negLo[r][c]);
+						}
+					}
+					for (; i < M; ++i)
+					{
+						uint64_t pHi[PW]{}, pLo[PW]{}, nHi[PW]{}, nLo[PW]{};
+						for (size_t k0 = 0; k0 < K; k0 += kFold)
+						{
+							const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
+							umat_detail::umat_panel_dot_1x8_avx2_hw(
+								aPtr + i * K + k0, bpPanel + k0 * PW, kLen, accEven1, accOdd1);
+							for (size_t m = 0; m < 4; ++m)
+							{
+								const size_t cEven = 2 * m;
+								const int64_t se = accEven1[m];
+								if (se > 0) addU128(pHi[cEven], pLo[cEven], static_cast<uint64_t>(se));
+								else if (se < 0) addU128(nHi[cEven], nLo[cEven], 0ULL - static_cast<uint64_t>(se));
+								const size_t cOdd = cEven + 1;
+								const int64_t so = accOdd1[m];
+								if (so > 0) addU128(pHi[cOdd], pLo[cOdd], static_cast<uint64_t>(so));
+								else if (so < 0) addU128(nHi[cOdd], nLo[cOdd], 0ULL - static_cast<uint64_t>(so));
+							}
+						}
+						WideScalar* dstRow = outData + i * N + j0;
+						for (size_t c = 0; c < validC; ++c)
+							dstRow[c] = u128SignedToWide64(pHi[c], pLo[c], nHi[c], nLo[c]);
+					}
+				}
+				return;
+			}
+#endif  // UMAT_HAS_AVX2
+
+			// Pre-unpacked contiguous tick fallback for Scalar / NEON.
+			(void)eff;
+			const size_t aSize = checkedProduct(M, K);
+			const size_t bSize = checkedProduct(K, N);
+			std::vector<int32_t> aTicks(aSize);
+			std::vector<int32_t> bTicks(bSize);
+			for (size_t idx = 0; idx < aSize; ++idx)
+				aTicks[idx] = umat_detail::udec2_to_tick32_scalar(data_[idx]);
+			for (size_t idx = 0; idx < bSize; ++idx)
+				bTicks[idx] = umat_detail::udec2_to_tick32_scalar(rhs.data_[idx]);
+			std::vector<uint64_t> rowPosHi(N), rowPosLo(N), rowNegHi(N), rowNegLo(N);
+			std::vector<int64_t> rowAcc(N);
+			for (size_t i = 0; i < M; ++i)
+			{
+				std::fill(rowPosHi.begin(), rowPosHi.end(), 0ULL);
+				std::fill(rowPosLo.begin(), rowPosLo.end(), 0ULL);
+				std::fill(rowNegHi.begin(), rowNegHi.end(), 0ULL);
+				std::fill(rowNegLo.begin(), rowNegLo.end(), 0ULL);
+				const int32_t* aRow = aTicks.data() + i * K;
+				for (size_t k0 = 0; k0 < K; k0 += kFold)
+				{
+					const size_t kEnd = (k0 + kFold < K) ? (k0 + kFold) : K;
+					std::fill(rowAcc.begin(), rowAcc.end(), 0LL);
+					for (size_t k = k0; k < kEnd; ++k)
+					{
+						const int64_t aik = aRow[k];
+						if (aik == 0) continue;
+						const int32_t* bRow = bTicks.data() + k * N;
+						for (size_t j = 0; j < N; ++j)
+							rowAcc[j] += aik * static_cast<int64_t>(bRow[j]);
+					}
+					for (size_t j = 0; j < N; ++j)
+					{
+						const int64_t s = rowAcc[j];
+						if (s > 0) addU128(rowPosHi[j], rowPosLo[j], static_cast<uint64_t>(s));
+						else if (s < 0) addU128(rowNegHi[j], rowNegLo[j], 0ULL - static_cast<uint64_t>(s));
+					}
+				}
+				WideScalar* dstRow = outData + i * N;
+				for (size_t j = 0; j < N; ++j)
+					dstRow[j] = u128SignedToWide64(rowPosHi[j], rowPosLo[j], rowNegHi[j], rowNegLo[j]);
 			}
 			return;
 		}
@@ -1042,5 +1679,18 @@ public:
 	}
 #endif  // __CUDA_ARCH__
 };
+
+#ifdef UMAT_HAS_AVX512
+#  undef UMAT_HAS_AVX512
+#endif
+#ifdef UMAT_AVX512_ATTR
+#  undef UMAT_AVX512_ATTR
+#endif
+#ifdef UMAT_HAS_AVX2
+#  undef UMAT_HAS_AVX2
+#endif
+#ifdef UMAT_AVX2_ATTR
+#  undef UMAT_AVX2_ATTR
+#endif
 
 #endif  // UDECIMAL_INCLUDE_UMATRIX_H_

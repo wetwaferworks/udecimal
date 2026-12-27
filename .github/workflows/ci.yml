@@ -75,7 +75,7 @@ jobs:
             return (a + b == UDecimal<2, 2>("4.00") && bf == 0x44F9u) ? 0 : 1;
           }
           EOF
-          cmake -S consumer_src -B consumer_build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/install_prefix" -DCMAKE_CXX_COMPILER=${{ matrix.cc }}
+          cmake -S consumer_src -B consumer_build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/install_prefix" -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           cmake --build consumer_build --parallel
           ./consumer_build/consumer
       - name: Test ASan+UBSan

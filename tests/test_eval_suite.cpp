@@ -1672,6 +1672,36 @@ SuiteCResult runSuiteC(size_t benchIters)
     }
 
     // INT8 (per-channel symmetric, 128 channels x 128 dims)
+    // Pure-integer IEEE-754 binary64 -> RNE int64_t (independent of host fegetround()).
+    auto roundFp64RneClamped = [](double v, int64_t lo, int64_t hi) noexcept -> int64_t {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        const bool neg = ((bits >> 63) & 1u) != 0u;
+        const uint32_t expField = static_cast<uint32_t>((bits >> 52) & 0x7FFu);
+        const uint64_t mant = bits & ((uint64_t{1} << 52) - 1u);
+        if (expField == 0x7FFu) {
+            if (mant != 0u) return 0;
+            return neg ? lo : hi;
+        }
+        if (expField == 0u && mant == 0u) return 0;
+        const int exp = (expField == 0u) ? (1 - 1023) : (static_cast<int>(expField) - 1023);
+        const uint64_t sig = (expField == 0u) ? mant : ((uint64_t{1} << 52) | mant);
+        if (exp < -1) return 0;
+        if (exp >= 62) return neg ? lo : hi;
+        uint64_t mag = 0;
+        if (exp >= 52) {
+            mag = sig << (exp - 52);
+        } else {
+            const int rsh = 52 - exp;
+            mag = sig >> rsh;
+            const uint64_t rem = sig & ((uint64_t{1} << rsh) - 1u);
+            const uint64_t half = uint64_t{1} << (rsh - 1);
+            if (rem > half || (rem == half && (mag & 1u) != 0u)) ++mag;
+        }
+        const int64_t signedVal = neg ? -static_cast<int64_t>(mag) : static_cast<int64_t>(mag);
+        return std::max<int64_t>(lo, std::min<int64_t>(hi, signedVal));
+    };
+
     {
         std::vector<UDecimal<4, 8>> rt(N);
         size_t sat = 0;
@@ -1684,7 +1714,7 @@ SuiteCResult runSuiteC(size_t benchIters)
             for (size_t j = 0; j < kDim; ++j)
             {
                 const size_t idx = ch * kDim + j;
-                const int64_t q = std::max<int64_t>(-127, std::min<int64_t>(127, static_cast<int64_t>(std::llrint(origD[idx] / scale))));
+                const int64_t q = roundFp64RneClamped(origD[idx] / scale, -127, 127);
                 const uint64_t reconBits = doubleToFp64BitsDisplay(static_cast<double>(q) * scale);
                 rt[idx] = binaryBitsToUDecimal<4, 8>(reconBits, kFP64);
                 if (q == 127 || q == -127) ++sat;
@@ -1706,7 +1736,7 @@ SuiteCResult runSuiteC(size_t benchIters)
             for (size_t j = 0; j < kGroup; ++j)
             {
                 const size_t idx = g + j;
-                const int64_t q = std::max<int64_t>(-7, std::min<int64_t>(7, static_cast<int64_t>(std::llrint(origD[idx] / scale))));
+                const int64_t q = roundFp64RneClamped(origD[idx] / scale, -7, 7);
                 const uint64_t reconBits = doubleToFp64BitsDisplay(static_cast<double>(q) * scale);
                 rt[idx] = binaryBitsToUDecimal<4, 8>(reconBits, kFP64);
                 if (q == 7 || q == -7) ++sat;
@@ -1727,7 +1757,7 @@ SuiteCResult runSuiteC(size_t benchIters)
             for (size_t j = 0; j < kDim; ++j)
             {
                 const size_t idx = ch * kDim + j;
-                const int64_t q = std::max<int64_t>(-1, std::min<int64_t>(1, static_cast<int64_t>(std::llrint(origD[idx] / gamma))));
+                const int64_t q = roundFp64RneClamped(origD[idx] / gamma, -1, 1);
                 const uint64_t reconBits = doubleToFp64BitsDisplay(static_cast<double>(q) * gamma);
                 rt[idx] = binaryBitsToUDecimal<4, 8>(reconBits, kFP64);
             }
@@ -1949,10 +1979,10 @@ int main(int argc, char** argv)
               << " AVX512(F/BW/VL)=" << (suiteC.hasAvx512 ? "yes" : "no") << "\n";
     std::cout << "InlineAsm AVX2 parity:   LLM=" << suiteC.llmAvx2Mismatches << "/16384"
               << " Edge=" << suiteC.edgeAvx2Mismatches << "/" << suiteC.edgeCount
-              << " Status=" << (avx2Ok ? "PASS" : "FAIL") << "\n";
+              << " Status=" << (!suiteC.hasAvx2 ? "SKIP" : (avx2Ok ? "PASS" : "FAIL")) << "\n";
     std::cout << "InlineAsm AVX512 parity: LLM=" << suiteC.llmAvx512Mismatches << "/16384"
               << " Edge=" << suiteC.edgeAvx512Mismatches << "/" << suiteC.edgeCount
-              << " Status=" << (avx512Ok ? "PASS" : "FAIL") << "\n";
+              << " Status=" << (!suiteC.hasAvx512 ? "SKIP" : (avx512Ok ? "PASS" : "FAIL")) << "\n";
     std::cout << std::fixed << std::setprecision(2)
               << "Throughput (FP32->BF16 RNE, " << benchIters << "x16384): "
               << "ScalarPure=" << suiteC.scalarPureMvalsPerSec << " Mval/s, "

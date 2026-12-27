@@ -493,7 +493,8 @@ constexpr size_t adaptive_shared_bytes(size_t sharedBudgetBytes = kStaticSharedB
 
 template <size_t L, size_t R>
 constexpr size_t estimated_thread_stack_bytes() noexcept {
-	return 8u * (L + R) + 4u * sizeof(UDecimal<L, R>) + 128u;
+	// Includes 512 B headroom for debug/non-optimized frame and PTX spill overhead.
+	return 8u * (L + R) + 4u * sizeof(UDecimal<L, R>) + 512u;
 }
 
 template <size_t L, size_t R>
@@ -501,12 +502,23 @@ constexpr bool needs_stack_limit_raise() noexcept {
 	return estimated_thread_stack_bytes<L, R>() > kDefaultDeviceStackBytes;
 }
 
+inline bool safe_mul3_size(size_t a, size_t b, size_t c, size_t& out) noexcept {
+	if (a == 0u || b == 0u || c == 0u) { out = 0u; return true; }
+	constexpr size_t kMaxSize = ~size_t{0};
+	if (a > kMaxSize / b) return false;
+	const size_t ab = a * b;
+	if (ab > kMaxSize / c) return false;
+	out = ab * c;
+	return true;
+}
+
+// Wraparound-safe byte-range overlap check (no uintptr_t addition overflow).
 inline bool pointers_overlap(
 	const void* p1, size_t n1Bytes, const void* p2, size_t n2Bytes) noexcept {
-	if (n1Bytes == 0 || n2Bytes == 0) return false;
+	if (n1Bytes == 0u || n2Bytes == 0u) return false;
 	const uintptr_t a0 = reinterpret_cast<uintptr_t>(p1);
 	const uintptr_t b0 = reinterpret_cast<uintptr_t>(p2);
-	return (a0 < b0 + n2Bytes) && (b0 < a0 + n1Bytes);
+	return (a0 <= b0) ? ((b0 - a0) < n1Bytes) : ((a0 - b0) < n2Bytes);
 }
 
 #if defined(__CUDACC__)
@@ -519,6 +531,7 @@ static __global__ void umatrix_matmul_wide_tiled_u128_kernel(
 	UDecimal<6, 4>* __restrict__ c,
 	size_t rows, size_t inner, size_t cols)
 {
+	static_assert(TILE > 0, "umatrix_matmul_wide_tiled_u128_kernel requires TILE > 0");
 	__shared__ int32_t sA[TILE][TILE + 1];
 	__shared__ int32_t sB[TILE][TILE + 1];
 
@@ -548,16 +561,18 @@ static __global__ void umatrix_matmul_wide_tiled_u128_kernel(
 }
 
 // 32-lane warp-reduced wide matVec with PTX u128 deferred saturation.
+// Requires warp-aligned 1D launch: blockDim.x >= 32 and (blockDim.x % 32) == 0.
 static __global__ void umatrix_matvec_wide_warp_u128_kernel(
 	const UDecimal<2, 2>* __restrict__ w,
 	const UDecimal<2, 2>* __restrict__ x,
 	UDecimal<6, 4>* __restrict__ y,
 	size_t rows, size_t cols)
 {
-	const size_t globalThread = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	const size_t warpId = globalThread >> 5;
-	const unsigned lane = static_cast<unsigned>(threadIdx.x & 31);
-	const size_t totalWarps = (static_cast<size_t>(gridDim.x) * blockDim.x) >> 5;
+	if (blockDim.x < 32u || (blockDim.x & 31u) != 0u) return;
+	const uint32_t warpsPerBlock = blockDim.x >> 5;
+	const size_t warpId = static_cast<size_t>(blockIdx.x) * warpsPerBlock + (threadIdx.x >> 5);
+	const unsigned lane = static_cast<unsigned>(threadIdx.x & 31u);
+	const size_t totalWarps = static_cast<size_t>(gridDim.x) * warpsPerBlock;
 
 	for (size_t r = warpId; r < rows; r += totalWarps) {
 		const size_t base = r * cols;
@@ -584,7 +599,84 @@ static __global__ void umatrix_matvec_wide_warp_u128_kernel(
 	}
 }
 
+// Host launcher for [TILE][TILE+1] bank-conflict-free wide UDecimal<2,2> -> UDecimal<6,4> matMul.
+template <int TILE = 16>
+inline cudaError_t launch_matmul_wide_tiled_u128(
+	const UDecimal<2, 2>* d_a,
+	const UDecimal<2, 2>* d_b,
+	UDecimal<6, 4>* d_c,
+	size_t rows,
+	size_t inner,
+	size_t cols,
+	cudaStream_t stream = nullptr)
+{
+	static_assert(TILE > 0, "launch_matmul_wide_tiled_u128 requires TILE > 0");
+	if (rows == 0u || cols == 0u) return cudaSuccess;
+	if (d_c == nullptr) return cudaErrorInvalidValue;
+	if (inner > 0u && (d_a == nullptr || d_b == nullptr)) return cudaErrorInvalidValue;
+
+	size_t cBytes = 0u, aBytes = 0u, bBytes = 0u;
+	if (!safe_mul3_size(rows, cols, sizeof(UDecimal<6, 4>), cBytes) ||
+	    !safe_mul3_size(rows, inner, sizeof(UDecimal<2, 2>), aBytes) ||
+	    !safe_mul3_size(inner, cols, sizeof(UDecimal<2, 2>), bBytes))
+	{
+		return cudaErrorInvalidValue;
+	}
+	if (pointers_overlap(d_c, cBytes, d_a, aBytes) ||
+	    pointers_overlap(d_c, cBytes, d_b, bBytes))
+	{
+		return cudaErrorInvalidValue;
+	}
+
+	const size_t gy = (rows + static_cast<size_t>(TILE) - 1u) / static_cast<size_t>(TILE);
+	const size_t gx = (cols + static_cast<size_t>(TILE) - 1u) / static_cast<size_t>(TILE);
+	if (gy > kMaxGridDimY || gx > 0x7fffffffu) return cudaErrorInvalidConfiguration;
+	dim3 block(static_cast<unsigned>(TILE), static_cast<unsigned>(TILE));
+	dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy));
+	umatrix_matmul_wide_tiled_u128_kernel<TILE><<<grid, block, 0, stream>>>(
+		d_a, d_b, d_c, rows, inner, cols);
+	return cudaGetLastError();
+}
+
+// Host launcher for warp-reduced wide UDecimal<2,2> -> UDecimal<6,4> matVec.
+inline cudaError_t launch_matvec_wide_warp_u128(
+	const UDecimal<2, 2>* d_w,
+	const UDecimal<2, 2>* d_x,
+	UDecimal<6, 4>* d_y,
+	size_t rows,
+	size_t cols,
+	cudaStream_t stream = nullptr,
+	unsigned blockThreads = 256u)
+{
+	if (rows == 0u) return cudaSuccess;
+	if (d_y == nullptr) return cudaErrorInvalidValue;
+	if (cols > 0u && (d_w == nullptr || d_x == nullptr)) return cudaErrorInvalidValue;
+	if (blockThreads < 32u || (blockThreads & 31u) != 0u) return cudaErrorInvalidConfiguration;
+
+	size_t yBytes = 0u, wBytes = 0u, xBytes = 0u;
+	if (!safe_mul3_size(rows, 1u, sizeof(UDecimal<6, 4>), yBytes) ||
+	    !safe_mul3_size(rows, cols, sizeof(UDecimal<2, 2>), wBytes) ||
+	    !safe_mul3_size(cols, 1u, sizeof(UDecimal<2, 2>), xBytes))
+	{
+		return cudaErrorInvalidValue;
+	}
+	if (pointers_overlap(d_y, yBytes, d_w, wBytes) ||
+	    pointers_overlap(d_y, yBytes, d_x, xBytes))
+	{
+		return cudaErrorInvalidValue;
+	}
+
+	const unsigned warpsPerBlock = blockThreads >> 5;
+	const size_t blocks = (rows + warpsPerBlock - 1u) / warpsPerBlock;
+	const unsigned gridX = static_cast<unsigned>(blocks > 65535u ? 65535u : blocks);
+	umatrix_matvec_wide_warp_u128_kernel<<<gridX, blockThreads, 0, stream>>>(
+		d_w, d_x, d_y, rows, cols);
+	return cudaGetLastError();
+}
+
 // Aliasing-checked adaptive host launcher with automatic cudaLimitStackSize adjustment.
+// Note: when needs_stack_limit_raise<L, R>() is true, cudaDeviceSetLimit(cudaLimitStackSize, ...)
+// is a device-global setting that requires the device to be idle (no concurrent kernels in flight).
 template <size_t L, size_t R>
 inline cudaError_t launch_matmul_adaptive(
 	const UDecimal<L, R>* d_a,
@@ -597,11 +689,20 @@ inline cudaError_t launch_matmul_adaptive(
 {
 	static_assert(L + R <= udec_detail::UDEC_STACK_LIMIT_TOTAL,
 		"CUDA kernel requires L + R <= UDEC_STACK_LIMIT_TOTAL");
-	if (rows == 0 || cols == 0) return cudaSuccess;
+	if (rows == 0u || cols == 0u) return cudaSuccess;
+	if (d_c == nullptr) return cudaErrorInvalidValue;
+	if (inner > 0u && (d_a == nullptr || d_b == nullptr)) return cudaErrorInvalidValue;
 
 	const size_t elemBytes = sizeof(UDecimal<L, R>);
-	if (pointers_overlap(d_c, rows * cols * elemBytes, d_a, rows * inner * elemBytes) ||
-		pointers_overlap(d_c, rows * cols * elemBytes, d_b, inner * cols * elemBytes))
+	size_t cBytes = 0u, aBytes = 0u, bBytes = 0u;
+	if (!safe_mul3_size(rows, cols, elemBytes, cBytes) ||
+	    !safe_mul3_size(rows, inner, elemBytes, aBytes) ||
+	    !safe_mul3_size(inner, cols, elemBytes, bBytes))
+	{
+		return cudaErrorInvalidValue;
+	}
+	if (pointers_overlap(d_c, cBytes, d_a, aBytes) ||
+		pointers_overlap(d_c, cBytes, d_b, bBytes))
 	{
 		return cudaErrorInvalidValue;
 	}
