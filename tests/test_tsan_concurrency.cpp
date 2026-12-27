@@ -12,6 +12,7 @@
 int main()
 {
 	constexpr size_t kThreads = 8;
+	constexpr size_t kWriters = 2;
 	constexpr size_t kRows = 128;
 	constexpr size_t kCols = 64;
 
@@ -29,8 +30,27 @@ int main()
 	A.matVecInto(x, yRef);
 
 	std::atomic<int> failures{0};
+	std::atomic<bool> stopWriters{false};
 	std::vector<std::thread> threads;
 	threads.reserve(kThreads);
+	std::vector<std::thread> writers;
+	writers.reserve(kWriters);
+	const UDecBackend kModes[4] = {
+		UDecBackend::Auto, UDecBackend::Scalar, UDecBackend::Avx2, UDecBackend::Avx512
+	};
+	for (size_t wid = 0; wid < kWriters; ++wid)
+	{
+		writers.emplace_back([&, wid]() {
+			size_t step = wid;
+			while (!stopWriters.load(std::memory_order_relaxed))
+			{
+				udec_set_backend(kModes[step & 3u]);
+				(void)udec_avx512_hook_calls();
+				if ((step & 15u) == 0u) udec_reset_avx512_hook_calls();
+				++step;
+			}
+		});
+	}
 
 	for (size_t tid = 0; tid < kThreads; ++tid)
 	{
@@ -70,15 +90,25 @@ int main()
 				failures.fetch_add(1, std::memory_order_relaxed);
 			}
 
-			// Concurrent batch read-only ops on shared inputs into thread-local outputs.
+			// Concurrent batch read-only ops & UDecimal<2,2> arithmetic under concurrent backend toggles.
 			UDecimal<2, 2> out[16];
-			udec2_mul_batch(x.data(), x.data(), out, 16);
-			if (out[0] != x[0] * x[0])
-				failures.fetch_add(1, std::memory_order_relaxed);
+			for (int iter = 0; iter < 64; ++iter)
+			{
+				udec2_add_batch(x.data(), x.data(), out, 16);
+				udec2_sub_batch(x.data(), x.data(), out, 16);
+				udec2_mul_batch(x.data(), x.data(), out, 16);
+				udec2_div_batch(x.data(), x.data(), out, 16);
+				const UDecimal<2, 2> chk = x[0] * x[0];
+				if (out[0] != chk)
+					failures.fetch_add(1, std::memory_order_relaxed);
+			}
 		});
 	}
 
 	for (auto& th : threads) th.join();
+	stopWriters.store(true, std::memory_order_relaxed);
+	for (auto& w : writers) w.join();
+	udec_set_backend(UDecBackend::Auto);
 
 	for (size_t r = 0; r < kRows; ++r)
 	{

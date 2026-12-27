@@ -56,13 +56,14 @@
 #define UDECIMAL_INCLUDE_UDECIMAL_H_
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
 #if !defined(__CUDA_ARCH__)
 #include <atomic>
-#include <cmath>
+#include <functional>
 #include <istream>
 #include <ostream>
 #include <stdexcept>
@@ -104,7 +105,7 @@ namespace udec_detail {
 // on a 1 MB Windows default thread stack). Widths <= 1024 stay stack-only and
 // noexcept with zero heap allocation (and full CUDA device compatibility).
 namespace udec_detail {
-	static constexpr size_t UDEC_STACK_LIMIT_TOTAL = 2048;
+	inline constexpr size_t UDEC_STACK_LIMIT_TOTAL = 2048;
 }
 
 template <size_t L, size_t R = L> class UDecimal;
@@ -508,7 +509,8 @@ struct UDecimalQuantizationStatus
 	bool rounded{false};   // fractional grid count discarded by RNE
 	bool saturated{false}; // exact magnitude exceeded the fixed-width range
 	bool underflow{false}; // nonzero exact result narrowed to zero
-	[[nodiscard]] constexpr bool exact() const noexcept { return !rounded && !saturated; }
+	bool invalid{false};   // non-numeric input (e.g., NaN) converted to canonical zero
+	[[nodiscard]] constexpr bool exact() const noexcept { return !invalid && !rounded && !saturated && !underflow; }
 };
 
 namespace udec_detail {
@@ -909,6 +911,7 @@ private:
 		const std::size_t fraction = i;
 		while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
 		if (i != s.size() || (start == point && i == fraction)) return false;
+		setZero();
 
 		i = point;
 		for (int pos = FRAC; pos < PAIRS && i > start; ++pos)
@@ -1341,6 +1344,13 @@ public:
 					if (sticky || (lsb % 2u != 0u)) up = true;
 				}
 			}
+			if (!ovf && discardedAny)
+			{
+				bool preMax = true;
+				for (size_t k = 0; k < L2; ++k) if (out.leftPair(k) != 99u) { preMax = false; break; }
+				for (size_t k = 0; preMax && k < R2; ++k) if (out.rightPair(k) != 99u) { preMax = false; break; }
+				if (preMax) ovf = true;
+			}
 			if (up && !ovf)
 			{
 				uint8_t carry = 1u;
@@ -1429,7 +1439,13 @@ public:
 					if (sv >= 100u) { out.left[i] = 0u; carry = 1u; }
 					else { out.left[i] = sv; carry = 0u; }
 				}
-				if (carry != 0u) out.setMaxMag();
+				if (carry != 0u)
+				{
+					for (size_t i = 0; i < L; ++i) out.left[i] = 99u;
+					for (size_t i = 0; i < keepPairs; ++i) out.right[i] = 99u;
+					out.right[keepPairs] = 90u;
+					for (size_t i = keepPairs + 1; i < R; ++i) out.right[i] = 0u;
+				}
 			}
 		}
 		else
@@ -1456,7 +1472,12 @@ public:
 					if (sv >= 100u) { out.left[i] = 0u; carry = 1u; }
 					else { out.left[i] = sv; carry = 0u; }
 				}
-				if (carry != 0u) out.setMaxMag();
+				if (carry != 0u)
+				{
+					for (size_t i = 0; i < L; ++i) out.left[i] = 99u;
+					for (size_t i = 0; i < keepPairs; ++i) out.right[i] = 99u;
+					for (size_t i = keepPairs; i < R; ++i) out.right[i] = 0u;
+				}
 			}
 		}
 		if (out.isZeroMag()) out.bSign = false;
@@ -1496,9 +1517,16 @@ public:
 	{
 		QuantizationStatus st{};
 		UDecimal out;
-		if (!std::isfinite(v))
+#ifdef __CUDA_ARCH__
+		const bool isFin = (::isfinite(v) != 0);
+		const bool isInfV = (::isinf(v) != 0);
+#else
+		const bool isFin = std::isfinite(v);
+		const bool isInfV = std::isinf(v);
+#endif
+		if (!isFin)
 		{
-			if (std::isinf(v))
+			if (isInfV)
 			{
 				out.setMaxMag();
 				out.setSignRaw(v < 0.0);
@@ -1506,7 +1534,7 @@ public:
 			}
 			else
 			{
-				st.rounded = true;
+				st.invalid = true;
 			}
 			if (status != nullptr) *status = st;
 			return out;
@@ -1516,72 +1544,195 @@ public:
 			if (status != nullptr) *status = st;
 			return out;
 		}
+		// Exact IEEE-754 binary64 decomposition: |v| == mant * 2^e (zero heap allocation, CUDA-safe).
 		const bool neg = (v < 0.0);
-		double a = neg ? -v : v;
-		double intPart = std::floor(a);
-		double fracPart = a - intPart;
-		// Check overflow against 100^L - 1.
-		double maxInt = 1.0;
-		for (size_t i = 0; i < L; ++i) maxInt *= 100.0;
-		if (intPart >= maxInt)
+		const double a = neg ? -v : v;
+		int exp2 = 0;
+#ifdef __CUDA_ARCH__
+		const double frac = ::frexp(a, &exp2);
+		uint64_t mant = static_cast<uint64_t>(::ldexp(frac, 53));
+#else
+		const double frac = std::frexp(a, &exp2);
+		uint64_t mant = static_cast<uint64_t>(std::ldexp(frac, 53));
+#endif
+		int e = exp2 - 53;
+		while (mant != 0ULL && (mant & 1ULL) == 0ULL)
+		{
+			mant >>= 1;
+			++e;
+		}
+		if (e >= 0)
+		{
+			// Exact integer value: mant * 2^e fits in at most 158 base-100 limbs (max binary64 < 2^1024).
+			if (static_cast<uint64_t>(e) >= 7ULL * static_cast<uint64_t>(L))
+			{
+				out.setMaxMag();
+				out.setSignRaw(neg);
+				st.saturated = true;
+				if (status != nullptr) *status = st;
+				return out;
+			}
+			uint8_t digits[165]{};
+			size_t len = 0;
+			uint64_t tmp = mant;
+			while (tmp != 0ULL)
+			{
+				digits[len++] = static_cast<uint8_t>(tmp % 100ULL);
+				tmp /= 100ULL;
+			}
+			int remE = e;
+			while (remE > 0)
+			{
+				const int step = (remE > 30) ? 30 : remE;
+				const uint64_t mul = (1ULL << step);
+				uint64_t carry = 0ULL;
+				for (size_t i = 0; i < len; ++i)
+				{
+					const uint64_t cur = static_cast<uint64_t>(digits[i]) * mul + carry;
+					digits[i] = static_cast<uint8_t>(cur % 100ULL);
+					carry = cur / 100ULL;
+				}
+				while (carry != 0ULL && len < 165)
+				{
+					digits[len++] = static_cast<uint8_t>(carry % 100ULL);
+					carry /= 100ULL;
+				}
+				remE -= step;
+			}
+			if (len > L)
+			{
+				out.setMaxMag();
+				out.setSignRaw(neg);
+				st.saturated = true;
+				if (status != nullptr) *status = st;
+				return out;
+			}
+			for (size_t i = 0; i < len; ++i) out.left[L - 1 - i] = digits[i];
+			out.setSignRaw(neg);
+			if (status != nullptr) *status = st;
+			return out;
+		}
+		// Fractional case: |v| = mant / 2^p where 1 <= p <= 1074 (after stripping trailing zeros).
+		const int pInit = -e;
+		const uint64_t intVal = (pInit >= 53) ? 0ULL : (mant >> pInit);
+		const uint64_t fracMant = (pInit >= 53) ? mant : (mant & ((1ULL << pInit) - 1ULL));
+		uint8_t intDigits[12]{};
+		size_t intLen = 0;
+		uint64_t tmpI = intVal;
+		while (tmpI != 0ULL)
+		{
+			intDigits[intLen++] = static_cast<uint8_t>(tmpI % 100ULL);
+			tmpI /= 100ULL;
+		}
+		if (intLen > L)
 		{
 			out.setMaxMag();
 			out.setSignRaw(neg);
 			st.saturated = true;
+			st.rounded = (fracMant != 0ULL);
 			if (status != nullptr) *status = st;
 			return out;
 		}
-		// Extract integer base-100 pairs from LSB to MSB.
-		double tmpInt = intPart;
-		for (size_t i = L; i-- > 0;)
+		for (size_t i = 0; i < intLen; ++i) out.left[L - 1 - i] = intDigits[i];
+
+		// Exact base-2^32 remainder in [0, 2^p), p <= 1074 -> at most 34 words (+1 carry word).
+		uint32_t rem[36]{};
+		rem[0] = static_cast<uint32_t>(fracMant & 0xFFFFFFFFULL);
+		rem[1] = static_cast<uint32_t>(fracMant >> 32);
+		int p = pInit;
+		bool remZero = (fracMant == 0ULL);
+		for (size_t i = 0; i < R && !remZero; ++i)
 		{
-			const double q = std::floor(tmpInt * 0.01);
-			const double rem = tmpInt - q * 100.0;
-			int pv = static_cast<int>(rem + 0.5);
-			if (pv < 0) pv = 0;
-			if (pv > 99) pv = 99;
-			out.left[i] = static_cast<uint8_t>(pv);
-			tmpInt = q;
-		}
-		// Extract fractional base-100 pairs from MSB to LSB.
-		double remFrac = fracPart;
-		for (size_t i = 0; i < R; ++i)
-		{
-			remFrac *= 100.0;
-			double d = std::floor(remFrac);
-			if (d < 0.0) d = 0.0;
-			if (d > 99.0) d = 99.0;
-			out.right[i] = static_cast<uint8_t>(static_cast<int>(d));
-			remFrac -= d;
-		}
-		// RNE on remaining fraction in [0, 1).
-		bool up = false;
-		if (remFrac > 0.5) up = true;
-		else if (remFrac == 0.5)
-		{
-			const uint8_t lsb = (R > 0) ? out.right[R - 1] : out.left[L - 1];
-			if ((lsb & 1u) != 0u) up = true;
-		}
-		if (remFrac != 0.0) st.rounded = true;
-		if (up)
-		{
-			uint8_t carry = 1u;
-			for (size_t i = R; i-- > 0 && carry != 0u;)
+			if (p == 1)
 			{
-				uint8_t s = static_cast<uint8_t>(out.right[i] + carry);
-				if (s >= 100u) { out.right[i] = 0u; carry = 1u; }
-				else { out.right[i] = s; carry = 0u; }
+				out.right[i] = static_cast<uint8_t>(rem[0] != 0u ? 50u : 0u);
+				rem[0] = 0u;
+				p = 0;
+				remZero = true;
+				break;
 			}
-			for (size_t i = L; i-- > 0 && carry != 0u;)
+			const size_t nWords = static_cast<size_t>((p + 31) / 32);
+			uint64_t carry = 0ULL;
+			for (size_t w = 0; w < nWords; ++w)
 			{
-				uint8_t s = static_cast<uint8_t>(out.left[i] + carry);
-				if (s >= 100u) { out.left[i] = 0u; carry = 1u; }
-				else { out.left[i] = s; carry = 0u; }
+				const uint64_t cur = static_cast<uint64_t>(rem[w]) * 25ULL + carry;
+				rem[w] = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+				carry = cur >> 32;
 			}
-			if (carry != 0u)
+			rem[nWords] = static_cast<uint32_t>(carry);
+			const int newP = p - 2;
+			const size_t qWord = static_cast<size_t>(newP / 32);
+			const unsigned qBit = static_cast<unsigned>(newP % 32);
+			uint32_t d = 0u;
+			if (qBit == 0u)
 			{
-				out.setMaxMag();
+				d = rem[qWord];
+				for (size_t w = qWord; w <= nWords; ++w) rem[w] = 0u;
+			}
+			else
+			{
+				d = (rem[qWord] >> qBit) | (rem[qWord + 1] << (32u - qBit));
+				rem[qWord] &= ((1u << qBit) - 1u);
+				for (size_t w = qWord + 1; w <= nWords; ++w) rem[w] = 0u;
+			}
+			out.right[i] = static_cast<uint8_t>(d);
+			p = newP;
+			if (p == 0)
+			{
+				remZero = true;
+				break;
+			}
+			remZero = true;
+			const size_t chkWords = static_cast<size_t>((p + 31) / 32);
+			for (size_t w = 0; w < chkWords; ++w)
+				if (rem[w] != 0u) { remZero = false; break; }
+		}
+		if (!remZero && p > 0)
+		{
+			st.rounded = true;
+			// Match quantizeExact contract: |exact| > maxMag sets saturated=true even if < maxMag + 0.5 ulp.
+			bool preMax = true;
+			for (size_t i = 0; i < L; ++i) if (out.left[i] != 99u) { preMax = false; break; }
+			for (size_t i = 0; preMax && i < R; ++i) if (out.right[i] != 99u) { preMax = false; break; }
+			if (preMax)
+			{
 				st.saturated = true;
+			}
+			else
+			{
+				const size_t msbWord = static_cast<size_t>((p - 1) / 32);
+				const unsigned msbBit = static_cast<unsigned>((p - 1) % 32);
+				const bool geHalf = ((rem[msbWord] & (1u << msbBit)) != 0u);
+				bool up = false;
+				if (geHalf)
+				{
+					bool hasLower = ((rem[msbWord] & ((1u << msbBit) - 1u)) != 0u);
+					for (size_t w = 0; !hasLower && w < msbWord; ++w)
+						if (rem[w] != 0u) hasLower = true;
+					const uint8_t lsb = (R > 0) ? out.right[R - 1] : out.left[L - 1];
+					up = hasLower || ((lsb & 1u) != 0u);
+				}
+				if (up)
+				{
+					uint8_t carry = 1u;
+					for (size_t i = R; i-- > 0 && carry != 0u;)
+					{
+						const uint8_t s = static_cast<uint8_t>(out.right[i] + carry);
+						if (s >= 100u) { out.right[i] = 0u; carry = 1u; }
+						else { out.right[i] = s; carry = 0u; }
+					}
+					for (size_t i = L; i-- > 0 && carry != 0u;)
+					{
+						const uint8_t s = static_cast<uint8_t>(out.left[i] + carry);
+						if (s >= 100u) { out.left[i] = 0u; carry = 1u; }
+						else { out.left[i] = s; carry = 0u; }
+					}
+					if (carry != 0u)
+					{
+						out.setMaxMag();
+						st.saturated = true;
+					}
+				}
 			}
 		}
 		out.setSignRaw(neg);
@@ -1915,7 +2066,7 @@ public:
 	}
 	friend std::istream& operator>>(std::istream& is, UDecimal& v)
 	{
-		constexpr size_t kMaxTokenLen = 4096;
+		constexpr size_t kMaxTokenLen = (2 * (L + R) + 64 > 4096) ? (2 * (L + R) + 64) : 4096;
 		std::istream::sentry sen(is);
 		if (!sen) return is;
 		std::string s;
@@ -1933,7 +2084,6 @@ public:
 			}
 			if (!((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+'))
 			{
-				is.get();
 				is.setstate(std::ios_base::failbit);
 				return is;
 			}
@@ -1982,8 +2132,8 @@ struct UDecCpuInfo
 
 namespace udec_detail {
 
-static constexpr int32_t UDEC2_MAX_TICK = 99999999;
-static constexpr int32_t UDEC2_MIN_TICK = -99999999;
+inline constexpr int32_t UDEC2_MAX_TICK = 99999999;
+inline constexpr int32_t UDEC2_MIN_TICK = -99999999;
 
 inline std::atomic<int>& backend_state() noexcept
 {
@@ -2271,7 +2421,7 @@ inline void ticks_to_udec2_16_hw(
 	);
 }
 
-// 16-wide saturating add in ZMM.
+// 16-wide saturating add in ZMM. Precondition: |a[i]|, |b[i]| <= 99,999,999.
 UDEC_AVX512_TARGET
 inline void udec2_add_16_hw(const int32_t a[16], const int32_t b[16], int32_t out[16]) noexcept
 {
@@ -2291,7 +2441,7 @@ inline void udec2_add_16_hw(const int32_t a[16], const int32_t b[16], int32_t ou
 	);
 }
 
-// 16-wide saturating subtract in ZMM.
+// 16-wide saturating subtract in ZMM. Precondition: |a[i]|, |b[i]| <= 99,999,999.
 UDEC_AVX512_TARGET
 inline void udec2_sub_16_hw(const int32_t a[16], const int32_t b[16], int32_t out[16]) noexcept
 {
@@ -2776,6 +2926,7 @@ __declspec(noinline) inline void ticks_to_udec2_16_hw(
 	_mm512_mask_cvtepi32_storeu_epi8(l0, 0xFFFFu, q);
 }
 
+// Precondition: |a[i]|, |b[i]| <= 99,999,999.
 __declspec(noinline) inline void udec2_add_16_hw(const int32_t a[16], const int32_t b[16], int32_t out[16]) noexcept
 {
 	__m512i s = _mm512_add_epi32(_mm512_loadu_si512(a), _mm512_loadu_si512(b));
@@ -2784,6 +2935,7 @@ __declspec(noinline) inline void udec2_add_16_hw(const int32_t a[16], const int3
 	_mm512_storeu_si512(out, s);
 }
 
+// Precondition: |a[i]|, |b[i]| <= 99,999,999.
 __declspec(noinline) inline void udec2_sub_16_hw(const int32_t a[16], const int32_t b[16], int32_t out[16]) noexcept
 {
 	__m512i s = _mm512_sub_epi32(_mm512_loadu_si512(a), _mm512_loadu_si512(b));
@@ -3060,6 +3212,7 @@ inline void udec2_div_rem_16_hw(
 #    define UDEC_AVX2_ATTR
 #  endif
 
+// Precondition: |a[i]|, |b[i]| <= 99,999,999.
 UDEC_AVX2_ATTR
 inline void udec2_add_8_avx2_hw(const int32_t a[8], const int32_t b[8], int32_t out[8]) noexcept
 {
@@ -3073,6 +3226,7 @@ inline void udec2_add_8_avx2_hw(const int32_t a[8], const int32_t b[8], int32_t 
 	_mm256_storeu_si256(reinterpret_cast<__m256i*>(out), s);
 }
 
+// Precondition: |a[i]|, |b[i]| <= 99,999,999.
 UDEC_AVX2_ATTR
 inline void udec2_sub_8_avx2_hw(const int32_t a[8], const int32_t b[8], int32_t out[8]) noexcept
 {
@@ -3133,6 +3287,7 @@ inline void udec2_div_8_avx2_hw(const int32_t a[8], const int32_t b[8], int32_t 
 #if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDA_ARCH__)
 #  define UDEC_HAS_NEON_IMPL 1
 
+// Precondition: |a[i]|, |b[i]| <= 99,999,999.
 inline void udec2_add_4_neon_hw(const int32_t a[4], const int32_t b[4], int32_t out[4]) noexcept
 {
 	const int32x4_t vmax = vdupq_n_s32(UDEC2_MAX_TICK);
@@ -3143,6 +3298,7 @@ inline void udec2_add_4_neon_hw(const int32_t a[4], const int32_t b[4], int32_t 
 	vst1q_s32(out, s);
 }
 
+// Precondition: |a[i]|, |b[i]| <= 99,999,999.
 inline void udec2_sub_4_neon_hw(const int32_t a[4], const int32_t b[4], int32_t out[4]) noexcept
 {
 	const int32x4_t vmax = vdupq_n_s32(UDEC2_MAX_TICK);
@@ -3342,33 +3498,78 @@ inline void ticks_to_udec2_batch(const int32_t* in, UDecimal<2>* out, size_t n) 
 	ticks_to_udec2_scalar(in, out, n);
 }
 
+namespace udec_detail {
 enum class UDecOpKind { Add, Sub, Mul, Div };
 
-// Exact in-place aliasing (out == a or out == b) is supported; shifted partial overlap falls back cleanly.
-inline void udec2_op_batch_impl(
-	UDecOpKind op, const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n) noexcept
+inline bool ranges_overlap_fwd(const void* dst, const void* src, size_t bytes) noexcept
 {
-	const bool shiftedOverlap =
-		(out != a && out > a && out < a + n) ||
-		(out != b && out > b && out < b + n);
-	if (shiftedOverlap)
+	if (bytes == 0 || dst == src) return false;
+	const std::less<const void*> lt{};
+	const uint8_t* d = static_cast<const uint8_t*>(dst);
+	const uint8_t* s = static_cast<const uint8_t*>(src);
+	return lt(s, d) && lt(d, s + bytes);
+}
+
+inline bool ranges_overlap_bwd(const void* dst, const void* src, size_t bytes) noexcept
+{
+	if (bytes == 0 || dst == src) return false;
+	const std::less<const void*> lt{};
+	const uint8_t* d = static_cast<const uint8_t*>(dst);
+	const uint8_t* s = static_cast<const uint8_t*>(src);
+	return lt(d, s) && lt(s, d + bytes);
+}
+
+inline bool byte_ranges_overlap(const void* p1, size_t b1, const void* p2, size_t b2) noexcept
+{
+	if (b1 == 0 || b2 == 0) return false;
+	const std::less<const void*> lt{};
+	const uint8_t* a = static_cast<const uint8_t*>(p1);
+	const uint8_t* b = static_cast<const uint8_t*>(p2);
+	return lt(a, b + b2) && lt(b, a + b1);
+}
+
+// Forward/backward/staged batch op using a pre-snapshotted effective backend.
+inline void udec2_op_batch_with_backend(
+	UDecOpKind op, const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n, UDecBackend eff)
+{
+	(void)eff;
+	const size_t bytes = n * sizeof(UDecimal<2>);
+	const bool ovFwdA = ranges_overlap_fwd(out, a, bytes);
+	const bool ovFwdB = ranges_overlap_fwd(out, b, bytes);
+	const bool ovBwdA = ranges_overlap_bwd(out, a, bytes);
+	const bool ovBwdB = ranges_overlap_bwd(out, b, bytes);
+	const bool ovFwd = ovFwdA || ovFwdB;
+	const bool ovBwd = ovBwdA || ovBwdB;
+	if (ovFwd && ovBwd)
+	{
+		// Bidirectional partial overlap (e.g., a < out < b): stage overlapping input(s) safely.
+		std::vector<UDecimal<2>> aBuf;
+		std::vector<UDecimal<2>> bBuf;
+		const UDecimal<2>* aUse = a;
+		const UDecimal<2>* bUse = b;
+		if (ovFwdA || ovBwdA) { aBuf.assign(a, a + n); aUse = aBuf.data(); }
+		if (ovFwdB || ovBwdB) { bBuf.assign(b, b + n); bUse = bBuf.data(); }
+		udec2_op_batch_with_backend(op, aUse, bUse, out, n, eff);
+		return;
+	}
+	if (ovFwd)
 	{
 		for (size_t i = n; i-- > 0;)
 		{
-			const int32_t ta = udec_detail::udec2_bytes_to_tick_scalar(
+			const int32_t ta = udec2_bytes_to_tick_scalar(
 				a[i].leftPair(0), a[i].leftPair(1), a[i].rightPair(0), a[i].rightPair(1), a[i].getSign() ? 1u : 0u);
-			const int32_t tb = udec_detail::udec2_bytes_to_tick_scalar(
+			const int32_t tb = udec2_bytes_to_tick_scalar(
 				b[i].leftPair(0), b[i].leftPair(1), b[i].rightPair(0), b[i].rightPair(1), b[i].getSign() ? 1u : 0u);
 			int32_t tr = 0;
 			switch (op)
 			{
-				case UDecOpKind::Add: tr = udec_detail::udec2_add_tick_scalar(ta, tb); break;
-				case UDecOpKind::Sub: tr = udec_detail::udec2_sub_tick_scalar(ta, tb); break;
-				case UDecOpKind::Mul: tr = udec_detail::udec2_mul_tick_scalar(ta, tb); break;
-				case UDecOpKind::Div: tr = udec_detail::udec2_div_tick_scalar(ta, tb); break;
+				case UDecOpKind::Add: tr = udec2_add_tick_scalar(ta, tb); break;
+				case UDecOpKind::Sub: tr = udec2_sub_tick_scalar(ta, tb); break;
+				case UDecOpKind::Mul: tr = udec2_mul_tick_scalar(ta, tb); break;
+				case UDecOpKind::Div: tr = udec2_div_tick_scalar(ta, tb); break;
 			}
 			uint8_t l0, l1, r0, r1, sg;
-			udec_detail::tick_to_udec2_bytes_scalar(tr, l0, l1, r0, r1, sg);
+			tick_to_udec2_bytes_scalar(tr, l0, l1, r0, r1, sg);
 			out[i].setLeftPair(0, l0); out[i].setLeftPair(1, l1);
 			out[i].setRightPair(0, r0); out[i].setRightPair(1, r1);
 			out[i].setSignRaw(sg != 0);
@@ -3376,7 +3577,7 @@ inline void udec2_op_batch_impl(
 		return;
 	}
 #if UDEC_HAS_AVX512_IMPL
-	if (udec_effective_backend() == UDecBackend::Avx512)
+	if (eff == UDecBackend::Avx512)
 	{
 		alignas(64) uint8_t l0[16], l1[16], r0[16], r1[16], sg[16];
 		alignas(64) int32_t ta[16], tb[16], tr[16];
@@ -3426,7 +3627,7 @@ inline void udec2_op_batch_impl(
 	}
 #endif
 #if UDEC_HAS_AVX2_IMPL
-	if (udec_effective_backend() == UDecBackend::Avx2)
+	if (eff == UDecBackend::Avx2)
 	{
 		alignas(32) int32_t ta[8], tb[8], tr[8];
 		size_t i = 0;
@@ -3462,7 +3663,7 @@ inline void udec2_op_batch_impl(
 	}
 #endif
 #if UDEC_HAS_NEON_IMPL
-	if (udec_effective_backend() == UDecBackend::Neon && (op == UDecOpKind::Add || op == UDecOpKind::Sub))
+	if (eff == UDecBackend::Neon && (op == UDecOpKind::Add || op == UDecOpKind::Sub))
 	{
 		alignas(16) int32_t ta[4], tb[4], tr[4];
 		size_t i = 0;
@@ -3513,22 +3714,30 @@ inline void udec2_op_batch_impl(
 		out[i].setSignRaw(sg != 0);
 	}
 }
+} // namespace udec_detail
 
-inline void udec2_add_batch(const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n) noexcept
+// Exact in-place aliasing (out == a or out == b) and arbitrary partial overlap are supported safely.
+inline void udec2_op_batch_impl(
+	udec_detail::UDecOpKind op, const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n)
 {
-	udec2_op_batch_impl(UDecOpKind::Add, a, b, out, n);
+	udec_detail::udec2_op_batch_with_backend(op, a, b, out, n, udec_effective_backend());
 }
-inline void udec2_sub_batch(const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n) noexcept
+
+inline void udec2_add_batch(const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n)
 {
-	udec2_op_batch_impl(UDecOpKind::Sub, a, b, out, n);
+	udec2_op_batch_impl(udec_detail::UDecOpKind::Add, a, b, out, n);
 }
-inline void udec2_mul_batch(const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n) noexcept
+inline void udec2_sub_batch(const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n)
 {
-	udec2_op_batch_impl(UDecOpKind::Mul, a, b, out, n);
+	udec2_op_batch_impl(udec_detail::UDecOpKind::Sub, a, b, out, n);
 }
-inline void udec2_div_batch(const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n) noexcept
+inline void udec2_mul_batch(const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n)
 {
-	udec2_op_batch_impl(UDecOpKind::Div, a, b, out, n);
+	udec2_op_batch_impl(udec_detail::UDecOpKind::Mul, a, b, out, n);
+}
+inline void udec2_div_batch(const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n)
+{
+	udec2_op_batch_impl(udec_detail::UDecOpKind::Div, a, b, out, n);
 }
 
 // ---------- Zero-Loss Wide Batch APIs (UDecimal<2,2> AVX-512 ZMM + scalar fallback) ----------
@@ -3655,10 +3864,36 @@ inline void udec2_mul_wide_batch(
 inline void udec2_div_rem_batch(
 	const UDecimal<2, 2>* a, const UDecimal<2, 2>* b,
 	UDecimal<2, 2>* outQ, UDecimal<4, 4>* outR,
-	bool* outExact, bool* outSat, bool* outDbz, size_t n) noexcept
+	bool* outExact, bool* outSat, bool* outDbz, size_t n)
 {
+	const size_t qBytes = n * sizeof(UDecimal<2, 2>);
+	const size_t rBytes = n * sizeof(UDecimal<4, 4>);
+	const bool qOvFwdA = udec_detail::ranges_overlap_fwd(outQ, a, qBytes);
+	const bool qOvFwdB = udec_detail::ranges_overlap_fwd(outQ, b, qBytes);
+	const bool qOvBwdA = udec_detail::ranges_overlap_bwd(outQ, a, qBytes);
+	const bool qOvBwdB = udec_detail::ranges_overlap_bwd(outQ, b, qBytes);
+	const bool rOvA = (outR != nullptr) && udec_detail::byte_ranges_overlap(outR, rBytes, a, qBytes);
+	const bool rOvB = (outR != nullptr) && udec_detail::byte_ranges_overlap(outR, rBytes, b, qBytes);
+	const bool rOvQ = (outR != nullptr) && udec_detail::byte_ranges_overlap(outR, rBytes, outQ, qBytes);
+	if (qOvFwdA || qOvFwdB || qOvBwdA || qOvBwdB || rOvA || rOvB || rOvQ)
+	{
+		// Safe staging for any shifted/bidirectional overlap involving outQ or outR.
+		std::vector<UDecimal<2, 2>> aBuf(a, a + n);
+		std::vector<UDecimal<2, 2>> bBuf(b, b + n);
+		std::vector<UDecimal<2, 2>> qBuf(n);
+		std::vector<UDecimal<4, 4>> rBuf(n);
+		udec2_div_rem_batch(aBuf.data(), bBuf.data(), qBuf.data(), rBuf.data(), outExact, outSat, outDbz, n);
+		for (size_t i = 0; i < n; ++i)
+		{
+			outQ[i] = qBuf[i];
+			if (outR != nullptr) outR[i] = rBuf[i];
+		}
+		return;
+	}
+	const UDecBackend eff = udec_effective_backend();
+	(void)eff;
 #if UDEC_HAS_AVX512_IMPL
-	if (udec_effective_backend() == UDecBackend::Avx512)
+	if (eff == UDecBackend::Avx512)
 	{
 		alignas(64) uint8_t l0[16], l1[16], r0[16], r1[16], sg[16];
 		alignas(64) uint8_t q0[16], q1[16], q2[16], q3[16], qs[16];
@@ -3732,12 +3967,13 @@ inline void udec2_div_rem_batch(
 	}
 }
 
-inline void udec2_mul_ticks64_chunk16(
-	const UDecimal<2, 2>* a, const UDecimal<2, 2>* b, int64_t out[16], size_t count) noexcept
+inline void udec2_mul_ticks64_chunk16_with_backend(
+	const UDecimal<2, 2>* a, const UDecimal<2, 2>* b, int64_t out[16], size_t count, UDecBackend eff) noexcept
 {
 	if (count > 16) count = 16;
+	(void)eff;
 #if UDEC_HAS_AVX512_IMPL
-	if (udec_effective_backend() == UDecBackend::Avx512)
+	if (eff == UDecBackend::Avx512)
 	{
 		alignas(64) uint8_t l0[16], l1[16], r0[16], r1[16], sg[16];
 		alignas(64) int32_t ta[16], tb[16];
@@ -3768,7 +4004,7 @@ inline void udec2_mul_ticks64_chunk16(
 	}
 #endif
 #if UDEC_HAS_AVX2_IMPL
-	if (udec_effective_backend() == UDecBackend::Avx2)
+	if (eff == UDecBackend::Avx2)
 	{
 		alignas(32) int32_t ta[16]{}, tb[16]{};
 		for (size_t k = 0; k < count; ++k)
@@ -3784,7 +4020,7 @@ inline void udec2_mul_ticks64_chunk16(
 	}
 #endif
 #if UDEC_HAS_NEON_IMPL
-	if (udec_effective_backend() == UDecBackend::Neon)
+	if (eff == UDecBackend::Neon)
 	{
 		alignas(16) int32_t ta[16]{}, tb[16]{};
 		for (size_t k = 0; k < count; ++k)
@@ -3807,6 +4043,12 @@ inline void udec2_mul_ticks64_chunk16(
 			b[k].leftPair(0), b[k].leftPair(1), b[k].rightPair(0), b[k].rightPair(1), b[k].getSign() ? 1u : 0u);
 		out[k] = ta * tb;
 	}
+}
+
+inline void udec2_mul_ticks64_chunk16(
+	const UDecimal<2, 2>* a, const UDecimal<2, 2>* b, int64_t out[16], size_t count) noexcept
+{
+	udec2_mul_ticks64_chunk16_with_backend(a, b, out, count, udec_effective_backend());
 }
 
 // ---------- Opt-in operator hook definitions (UDecimal<2> +, -, *, /) ----------
@@ -3878,6 +4120,9 @@ inline bool avx512_try_div5(const uint8_t a[5], const uint8_t b[5], uint8_t out[
 #endif
 #ifdef UDEC_HAS_NEON_IMPL
 #  undef UDEC_HAS_NEON_IMPL
+#endif
+#ifdef UDEC_HD
+#  undef UDEC_HD
 #endif
 
 #endif  // UDECIMAL_INCLUDE_UDECIMAL_H_

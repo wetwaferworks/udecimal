@@ -6,6 +6,8 @@
 #include <cstdio>
 
 extern int udec_odr_tu_b_check();
+extern const UDecCpuInfo* udec_odr_tu_b_cpu_info_ptr();
+extern UDecBackend udec_odr_tu_b_get_backend();
 
 int main()
 {
@@ -22,7 +24,15 @@ int main()
 		(w == UDecimal<4, 4>("25.0000")) &&
 		(m(1, 1) == r);
 	const int okB = udec_odr_tu_b_check();
-	const bool allOk = okA && (okB == 0);
-	std::printf("udecimal_test_odr: %s (tuA=%d tuB=%d)\n", allOk ? "PASS" : "FAIL", okA ? 1 : 0, okB == 0 ? 1 : 0);
+	const bool ptrSame = (&udec_cpu_info() == udec_odr_tu_b_cpu_info_ptr());
+	const UDecBackend prevB = udec_get_backend();
+	udec_set_backend(UDecBackend::Scalar);
+	const bool visScalar = (udec_odr_tu_b_get_backend() == UDecBackend::Scalar);
+	udec_set_backend(UDecBackend::Auto);
+	const bool visAuto = (udec_odr_tu_b_get_backend() == UDecBackend::Auto);
+	udec_set_backend(prevB);
+	const bool okXtu = ptrSame && visScalar && visAuto;
+	const bool allOk = okA && (okB == 0) && okXtu;
+	std::printf("udecimal_test_odr: %s (tuA=%d tuB=%d xtu=%d)\n", allOk ? "PASS" : "FAIL", okA ? 1 : 0, okB == 0 ? 1 : 0, okXtu ? 1 : 0);
 	return allOk ? 0 : 1;
 }

@@ -19,3 +19,13 @@ int udec_odr_tu_b_check()
 		(udec_effective_backend() != static_cast<UDecBackend>(-1));
 	return ok ? 0 : 1;
 }
+
+const UDecCpuInfo* udec_odr_tu_b_cpu_info_ptr()
+{
+	return &udec_cpu_info();
+}
+
+UDecBackend udec_odr_tu_b_get_backend()
+{
+	return udec_get_backend();
+}

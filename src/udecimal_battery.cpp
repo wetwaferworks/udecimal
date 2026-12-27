@@ -3,10 +3,10 @@
 // Compiles cleanly under MSVC (/W4), GCC (-Wall -Wextra -Wpedantic), and Clang.
 //
 // Flags:
-//   --backend auto|scalar|avx512  Force runtime backend (when UDEC_ENABLE_AVX512 is on)
+//   --backend auto|scalar|avx512|avx2|neon  Force runtime backend
 //   --quiet-hash                  Print compact summary + SHA-256 only
 //   --dump <path>                 Write full canonical transcript to <path>
-//   --cases <path>                Write arithmetic cases for Python oracle_check.py
+//   --cases <path>                Export arithmetic cases for external verification
 //   --test-large-n                Run UDecimal<20000> multiply & divide stack check
 //   --avx512-count <N>            Batch parity count for Section [6] (default: 100000)
 //
@@ -2289,7 +2289,12 @@ int main(int argc, char** argv)
 				src(r, c) = UDecimal<2, 2>::fromDouble(static_cast<double>(r * 10 + c) * 0.25 - 1.5);
 		UMatrix<2, 2> dst;
 		bok = bok && src.saveBinary(ckPath) && dst.loadBinary(ckPath) && (dst == src);
+#ifdef _MSC_VER
+		FILE* cfp = nullptr;
+		if (fopen_s(&cfp, ckPath, "r+b") != 0) cfp = nullptr;
+#else
 		FILE* cfp = std::fopen(ckPath, "r+b");
+#endif
 		if (cfp != nullptr)
 		{
 			std::fseek(cfp, -1, SEEK_END);
@@ -2328,6 +2333,11 @@ int main(int argc, char** argv)
 			udec_set_backend(UDecBackend::Avx2);
 			udec2_sub_batch(ba.data(), bb.data(), oAlt.data(), bn);
 			for (size_t i = 0; i < bn; ++i) if (oAlt[i] != oSc[i]) bok = false;
+			udec_set_backend(UDecBackend::Scalar);
+			udec2_div_batch(ba.data(), bb.data(), oSc.data(), bn);
+			udec_set_backend(UDecBackend::Avx2);
+			udec2_div_batch(ba.data(), bb.data(), oAlt.data(), bn);
+			for (size_t i = 0; i < bn; ++i) if (oAlt[i] != oSc[i]) bok = false;
 			int64_t tSc[16]{}, tAv[16]{};
 			udec_set_backend(UDecBackend::Scalar);
 			udec2_mul_ticks64_chunk16(ba.data(), bb.data(), tSc, 16);
@@ -2339,6 +2349,288 @@ int main(int argc, char** argv)
 
 		if (bok) ++checks; else ++fails;
 		if (!quietHash) std::printf("  [%s] Commit B checks (castTo, fma, sqrt, roundTo, double/float, save/loadBinary, AVX2)\n", bok ? "PASS" : "FAIL");
+	}
+
+	// Commit C (Round 2) regression checks: exact IEEE-754 fromDouble, saturated contract,
+	// roundTo grid clamp, operator>> delimiter & large-<L,R>, batch overlap guards,
+	// generic wide-accumulator cancellation, adversarial loadBinary, and asymmetric <1,8>/<8,1>.
+	{
+		bool r2ok = true;
+		auto exactFromDouble = [](double v) -> UDecimalExact {
+			if (v == 0.0) return UDecimalExact::fromDecimal("0");
+			const bool neg = (v < 0.0);
+			const double a = neg ? -v : v;
+			int exp2 = 0;
+			const double frac = std::frexp(a, &exp2);
+			uint64_t mant = static_cast<uint64_t>(std::ldexp(frac, 53));
+			int e = exp2 - 53;
+			while (mant != 0ULL && (mant & 1ULL) == 0ULL) { mant >>= 1; ++e; }
+			UDecimalExact m = UDecimalExact::fromDecimal(std::to_string(mant));
+			UDecimalExact two = UDecimalExact::fromDecimal("2");
+			UDecimalExact scale = UDecimalExact::fromDecimal("1");
+			const int magE = (e < 0) ? -e : e;
+			UDecimalExact base = two;
+			int k = magE;
+			while (k > 0)
+			{
+				if (k & 1) scale = scale * base;
+				k >>= 1;
+				if (k > 0) base = base * base;
+			}
+			UDecimalExact out = (e >= 0) ? (m * scale) : (m / scale);
+			return neg ? (-out) : out;
+		};
+
+		// 1. Exact binary64 fromDouble: |v| >= 2^53 (no spurious 99 digits), huge doubles, NaN/Inf/-0.
+		{
+			UDecimalQuantizationStatus st{};
+			const double big = 123456789012345677877719597056.0;
+			const UDecimal<16, 1> gotBig = UDecimal<16, 1>::fromDouble(big, st);
+			const UDecimal<16, 1> refBig = UDecimal<16, 1>::quantizeExact(exactFromDouble(big), st);
+			if (gotBig != refBig) r2ok = false;
+
+			const UDecimal<2, 2> hugeSat = UDecimal<2, 2>::fromDouble(1e100, st);
+			if (!st.saturated || hugeSat != UDecimal<2, 2>("9999.9999")) r2ok = false;
+			const UDecimal<2, 2> hugeNeg = UDecimal<2, 2>::fromDouble(-1e100, st);
+			if (!st.saturated || hugeNeg != UDecimal<2, 2>("-9999.9999")) r2ok = false;
+
+			const UDecimal<2, 2> fnan = UDecimal<2, 2>::fromDouble(std::numeric_limits<double>::quiet_NaN(), st);
+			if (!st.invalid || st.rounded || st.saturated || st.exact() || fnan != UDecimal<2, 2>("0")) r2ok = false;
+			const UDecimal<2, 2> fneg0 = UDecimal<2, 2>::fromDouble(-0.0, st);
+			if (!st.exact() || fneg0.getSign() || !fneg0.isZero()) r2ok = false;
+			const UDecimal<2, 2> fninf = UDecimal<2, 2>::fromDouble(-std::numeric_limits<double>::infinity(), st);
+			if (!st.saturated || fninf != UDecimal<2, 2>("-9999.9999")) r2ok = false;
+
+			// 200 midpoint RNE checks vs quantizeExact across <1,1>, <1,2>, and <2,4>.
+			for (int i = 0; i < 200; ++i)
+			{
+				const double mid11 = (static_cast<double>(i) + 0.5) * 1e-2;
+				UDecimalQuantizationStatus s1{}, s2{};
+				const auto g1 = UDecimal<1, 1>::fromDouble(mid11, s1);
+				const auto q1 = UDecimal<1, 1>::quantizeExact(exactFromDouble(mid11), s2);
+				if (g1 != q1 || s1.rounded != s2.rounded || s1.saturated != s2.saturated || s1.underflow != s2.underflow)
+					r2ok = false;
+
+				const double mid12 = (static_cast<double>(i) + 0.5) * 1e-4;
+				const auto g2 = UDecimal<1, 2>::fromDouble(mid12, s1);
+				const auto q2 = UDecimal<1, 2>::quantizeExact(exactFromDouble(mid12), s2);
+				if (g2 != q2 || s1.rounded != s2.rounded || s1.saturated != s2.saturated || s1.underflow != s2.underflow)
+					r2ok = false;
+
+				const double mid24 = (static_cast<double>(i) + 0.5) * 1e-8;
+				const auto g3 = UDecimal<2, 4>::fromDouble(mid24, s1);
+				const auto q3 = UDecimal<2, 4>::quantizeExact(exactFromDouble(mid24), s2);
+				if (g3 != q3 || s1.rounded != s2.rounded || s1.saturated != s2.saturated || s1.underflow != s2.underflow)
+					r2ok = false;
+			}
+		}
+
+		// 2. Unified saturated contract when maxMag < |exact| < maxMag + 0.5 ulp.
+		{
+			UDecimalQuantizationStatus sQ{}, sC{}, sF{}, sD{}, sNoSat{};
+			(void)UDecimal<1, 1>::quantizeExact(UDecimalExact::fromDecimal("99.9949"), sQ);
+			(void)UDecimal<1, 2>("99.9949").castTo<1, 1>(sC);
+			(void)UDecimal<1, 1>::fma(UDecimal<1, 1>("0.01"), UDecimal<1, 1>("0.49"), UDecimal<1, 1>("99.99"), &sF);
+			(void)UDecimal<1, 1>::fromDouble(99.9949, sD);
+			(void)UDecimal<1, 2>("99.9890").castTo<1, 1>(sNoSat);
+			if (!sQ.saturated || !sC.saturated || !sF.saturated || !sD.saturated || sNoSat.saturated)
+				r2ok = false;
+		}
+
+		// 3. roundTo carry-into-saturation clamps onto the fracDigits grid.
+		{
+			if (UDecimal<1, 1>("99.50").roundTo(0) != UDecimal<1, 1>("99.00")) r2ok = false;
+			if (UDecimal<1, 1>("-99.50").roundTo(0) != UDecimal<1, 1>("-99.00")) r2ok = false;
+			if (UDecimal<1, 1>("99.95").roundTo(1) != UDecimal<1, 1>("99.90")) r2ok = false;
+			if (UDecimal<1, 1>("-99.95").roundTo(1) != UDecimal<1, 1>("-99.90")) r2ok = false;
+		}
+
+		// 4. operator>> delimiter preservation & large-<1,2050> stream round-trip.
+		{
+			std::istringstream iss("12.34,56");
+			UDecimal<2, 2> tok("77.77");
+			iss >> tok;
+			if (!iss.fail() || iss.eof()) r2ok = false;
+			iss.clear();
+			if (iss.peek() != ',') r2ok = false;
+			if (tok != UDecimal<2, 2>("77.77")) r2ok = false;
+
+			const UDecimal<1, 2050> wideOrig(1);
+			std::ostringstream oss;
+			oss << wideOrig;
+			std::istringstream wiss(oss.str());
+			UDecimal<1, 2050> wideBack;
+			wiss >> wideBack;
+			if (!wiss || wideBack != wideOrig) r2ok = false;
+		}
+
+		// 5. Bidirectional partial overlap in udec2_*_batch & shifted overlap in udec2_div_rem_batch.
+		{
+			const UDecBackend prevB = udec_get_backend();
+			const UDecBackend modes[3] = { UDecBackend::Scalar, UDecBackend::Avx2, UDecBackend::Avx512 };
+			for (UDecBackend mode : modes)
+			{
+				if (mode == UDecBackend::Avx2 && !(udec_avx2_compiled_in() && udec_cpu_has_avx2())) continue;
+				if (mode == UDecBackend::Avx512 && !(udec_avx512_compiled_in() && udec_cpu_has_avx512())) continue;
+				udec_set_backend(mode);
+
+				std::vector<UDecimal<2, 2>> buf(10);
+				for (size_t i = 0; i < buf.size(); ++i) buf[i] = UDecimal<2, 2>::fromDouble(static_cast<double>(i + 1));
+				std::vector<UDecimal<2, 2>> ref(8);
+				for (size_t i = 0; i < 8; ++i) ref[i] = buf[i] + buf[i + 2];
+				udec2_add_batch(buf.data(), buf.data() + 2, buf.data() + 1, 8);
+				for (size_t i = 0; i < 8; ++i) if (buf[i + 1] != ref[i]) r2ok = false;
+
+				std::vector<UDecimal<2, 2>> a(22), b(20);
+				for (size_t i = 0; i < 22; ++i) a[i] = UDecimal<2, 2>::fromDouble(static_cast<double>(i + 3) * 1.5);
+				for (size_t i = 0; i < 20; ++i) b[i] = UDecimal<2, 2>::fromDouble(static_cast<double>((i % 5) + 1));
+				std::vector<UDecimal<2, 2>> qRef(20);
+				std::vector<UDecimal<4, 4>> rRef(20), rGot(20);
+				for (size_t i = 0; i < 20; ++i)
+				{
+					auto dr = a[i].divRem(b[i]);
+					qRef[i] = dr.quotient;
+					rRef[i] = dr.remainder;
+				}
+				udec2_div_rem_batch(a.data(), b.data(), a.data() + 1, rGot.data(), nullptr, nullptr, nullptr, 20);
+				for (size_t i = 0; i < 20; ++i)
+					if (a[i + 1] != qRef[i] || rGot[i] != rRef[i]) r2ok = false;
+			}
+			udec_set_backend(prevB);
+		}
+
+		// 6. Generic <1,1> matVecWide & matMulWide cancellation past K = 10,000.
+		{
+			constexpr size_t K = 21001;
+			UMatrix<1, 1> mw(1, K), mx(K, 1);
+			for (size_t c = 0; c < 10500; ++c)
+			{
+				mw(0, c) = UDecimal<1, 1>("99.99");
+				mx(c, 0) = UDecimal<1, 1>("99.99");
+			}
+			for (size_t c = 10500; c < 21000; ++c)
+			{
+				mw(0, c) = UDecimal<1, 1>("-99.99");
+				mx(c, 0) = UDecimal<1, 1>("99.99");
+			}
+			mw(0, 21000) = UDecimal<1, 1>("0.01");
+			mx(21000, 0) = UDecimal<1, 1>("0.01");
+			const auto yWide = mw.matVecWide(mx);
+			const auto pWide = mw.matMulWide(mx);
+			if (yWide(0, 0) != UDecimal<4, 2>("0.0001") || pWide(0, 0) != UDecimal<4, 2>("0.0001"))
+				r2ok = false;
+		}
+
+		// 7. Adversarial loadBinary suite (header swap, limb>99, bSign=2, -0, (0,huge), oversized).
+		{
+			const char* advPath = "udec_adv_ckpt.umat";
+		auto openFile = [](const char* p, const char* m) -> FILE* {
+#ifdef _MSC_VER
+			FILE* ff = nullptr;
+			return (fopen_s(&ff, p, m) == 0) ? ff : nullptr;
+#else
+			return std::fopen(p, m);
+#endif
+		};
+			auto writeRaw = [&](const std::vector<uint8_t>& bytes) {
+				FILE* f = openFile(advPath, "wb");
+				if (f != nullptr) { std::fwrite(bytes.data(), 1, bytes.size(), f); std::fclose(f); }
+			};
+			auto putU32 = [](std::vector<uint8_t>& v, size_t off, uint32_t x) {
+				for (size_t i = 0; i < 4; ++i) v[off + i] = static_cast<uint8_t>((x >> (8u * i)) & 0xFFu);
+			};
+			auto putU64 = [](std::vector<uint8_t>& v, size_t off, uint64_t x) {
+				for (size_t i = 0; i < 8; ++i) v[off + i] = static_cast<uint8_t>((x >> (8u * i)) & 0xFFu);
+			};
+			auto fnv = [](const std::vector<uint8_t>& hdr, const std::vector<uint8_t>& pay) -> uint64_t {
+				uint64_t h = UMatrix<2, 2>::fnv1a64Update(14695981039346656037ULL, hdr.data(), 40);
+				if (!pay.empty()) h = UMatrix<2, 2>::fnv1a64Update(h, pay.data(), pay.size());
+				return h;
+			};
+			auto makeHdr = [&](uint64_t r, uint64_t c, const std::vector<uint8_t>& pay) {
+				std::vector<uint8_t> h(48, 0u);
+				h[0] = 'U'; h[1] = 'M'; h[2] = 'A'; h[3] = 'T';
+				putU32(h, 4, 1u); putU64(h, 8, 2u); putU64(h, 16, 2u);
+				putU64(h, 24, r); putU64(h, 32, c);
+				putU64(h, 40, fnv(h, pay));
+				return h;
+			};
+
+			UMatrix<2, 2> sentinel(1, 1);
+			sentinel(0, 0) = UDecimal<2, 2>("42.42");
+			UMatrix<2, 2> probe = sentinel;
+
+			// (a) limb > 99 with valid checksum.
+			{
+				std::vector<uint8_t> pay(5, 0u); pay[0] = 100u;
+				auto file = makeHdr(1, 1, pay); file.insert(file.end(), pay.begin(), pay.end());
+				writeRaw(file);
+				if (probe.loadBinary(advPath) || probe != sentinel) r2ok = false;
+			}
+			// (b) bSign == 2 with valid checksum.
+			{
+				std::vector<uint8_t> pay(5, 0u); pay[0] = 1u; pay[4] = 2u;
+				auto file = makeHdr(1, 1, pay); file.insert(file.end(), pay.begin(), pay.end());
+				writeRaw(file);
+				if (probe.loadBinary(advPath) || probe != sentinel) r2ok = false;
+			}
+			// (c) -0 with valid checksum.
+			{
+				std::vector<uint8_t> pay(5, 0u); pay[4] = 1u;
+				auto file = makeHdr(1, 1, pay); file.insert(file.end(), pay.begin(), pay.end());
+				writeRaw(file);
+				if (probe.loadBinary(advPath) || probe != sentinel) r2ok = false;
+			}
+			// (d) 3x4 -> 2x6 shape swap keeping old checksum.
+			{
+				UMatrix<2, 2> m34(3, 4);
+				if (!m34.saveBinary(advPath)) r2ok = false;
+				FILE* f = openFile(advPath, "r+b");
+				if (f != nullptr)
+				{
+					std::vector<uint8_t> h(48, 0u);
+					if (std::fread(h.data(), 1, 48, f) == 48)
+					{
+						putU64(h, 24, 2u); putU64(h, 32, 6u);
+						std::fseek(f, 0, SEEK_SET);
+						std::fwrite(h.data(), 1, 48, f);
+					}
+					std::fclose(f);
+				}
+				if (probe.loadBinary(advPath) || probe != sentinel) r2ok = false;
+			}
+			// (e) asymmetric zero-area (0, UINT64_MAX).
+			{
+				std::vector<uint8_t> pay;
+				auto file = makeHdr(0u, std::numeric_limits<uint64_t>::max(), pay);
+				writeRaw(file);
+				if (probe.loadBinary(advPath) || probe != sentinel) r2ok = false;
+			}
+			// (f) 48-byte oversized header (no OOM).
+			{
+				std::vector<uint8_t> pay;
+				auto file = makeHdr(1000000u, 1000000u, pay);
+				writeRaw(file);
+				if (probe.loadBinary(advPath) || probe != sentinel) r2ok = false;
+			}
+			std::remove(advPath);
+		}
+
+		// 8. Asymmetric <1,8> and <8,1> checks for castTo, fma, sqrt, roundTo, fromDouble.
+		{
+			const UDecimal<1, 8> a18("2.0000000000000000");
+			const UDecimal<8, 1> a81 = a18.castTo<8, 1>();
+			if (a81 != UDecimal<8, 1>("2.00")) r2ok = false;
+			if (a18.sqrt() != UDecimal<1, 8>("1.4142135623730950")) r2ok = false;
+			if (UDecimal<8, 1>("1234567890.00").sqrt() != UDecimal<8, 1>("35136.42")) r2ok = false;
+			if (UDecimal<1, 8>::fma(UDecimal<1, 8>("1.5"), UDecimal<1, 8>("2.0"), UDecimal<1, 8>("0.25")) != UDecimal<1, 8>("3.25"))
+				r2ok = false;
+			if (UDecimal<1, 8>("1.2345678950000000").roundTo(8) != UDecimal<1, 8>("1.23456790")) r2ok = false;
+			if (UDecimal<8, 1>::fromDouble(12345678901234.25) != UDecimal<8, 1>("12345678901234.25")) r2ok = false;
+		}
+
+		if (r2ok) ++checks; else ++fails;
+		if (!quietHash) std::printf("  [%s] Commit C (Round 2) checks (exact fromDouble, sat contract, roundTo grid, stream, overlap, wide-K, loadBinary adv, asym)\n", r2ok ? "PASS" : "FAIL");
 	}
 	return fails ? 1 : 0;
 

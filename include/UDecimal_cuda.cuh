@@ -195,12 +195,19 @@ static __global__ void umatrix_matmul_kernel(
 
 
 // 16x16 __shared__ tiled matrix multiply preserving exact sequential k accumulation order.
+// Preconditions:
+//   - Launch with blockDim == (TILE, TILE).
+//   - Output c must not alias input a or input b.
+//   - Static shared memory 2 * TILE * TILE * sizeof(UDecimal<L, R>) must fit in 48 KiB.
 template <size_t L, size_t R, int TILE = 16>
 static __global__ void umatrix_matmul_tiled_kernel(
 	const UDecimal<L, R>* a, const UDecimal<L, R>* b, UDecimal<L, R>* c,
 	size_t rows, size_t inner, size_t cols)
 {
+	static_assert(TILE > 0, "umatrix_matmul_tiled_kernel requires TILE > 0");
 	static_assert(L + R <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires L + R <= UDEC_STACK_LIMIT_TOTAL");
+	static_assert(2 * static_cast<size_t>(TILE) * static_cast<size_t>(TILE) * sizeof(UDecimal<L, R>) <= 48 * 1024,
+		"tiled matMul shared memory exceeds 48 KiB: reduce TILE or use umatrix_matmul_kernel");
 	__shared__ UDecimal<L, R> As[TILE][TILE];
 	__shared__ UDecimal<L, R> Bs[TILE][TILE];
 	const size_t row = static_cast<size_t>(blockIdx.y) * TILE + threadIdx.y;

@@ -42,12 +42,21 @@ static void checkOne(const std::string& input, size_t& okParse, size_t& rejected
 	}
 
 	UDecimal<4, 6> v46;
-	(void)UDecimal<4, 6>::tryParse(input, v46);
+	if (UDecimal<4, 6>::tryParse(input, v46))
+	{
+		if (v46.isZero() && v46.getSign()) std::abort();
+		for (size_t i = 0; i < 4; ++i)
+			if (v46.leftPair(i) > 99u) std::abort();
+		for (size_t i = 0; i < 6; ++i)
+			if (v46.rightPair(i) > 99u) std::abort();
+	}
 
 	try
 	{
 		UDecimal<2, 2> fs(input);
-		(void)fs;
+		if (fs.isZero() && fs.getSign()) std::abort();
+		for (size_t i = 0; i < 2; ++i)
+			if (fs.leftPair(i) > 99u || fs.rightPair(i) > 99u) std::abort();
 	}
 	catch (const std::invalid_argument&)
 	{
@@ -56,8 +65,12 @@ static void checkOne(const std::string& input, size_t& okParse, size_t& rejected
 	{
 		std::istringstream iss(input);
 		UDecimal<2, 2> sv;
-		iss >> sv;
-		(void)sv;
+		if (iss >> sv)
+		{
+			if (sv.isZero() && sv.getSign()) std::abort();
+			for (size_t i = 0; i < 2; ++i)
+				if (sv.leftPair(i) > 99u || sv.rightPair(i) > 99u) std::abort();
+		}
 	}
 
 	if (input.size() <= 256)

@@ -17,21 +17,25 @@ jobs:
           - name: GCC Release (AVX-512/AVX2 runtime-gated)
             cc: gcc
             cxx: g++
-            extra_flags: "-O2 -Wall -Wextra -Wpedantic"
+            build_type: "Release"
+            extra_flags: "-Wall -Wextra -Wpedantic"
             sanitizer: ""
           - name: Clang Release (AVX-512/AVX2 runtime-gated)
             cc: clang
             cxx: clang++
-            extra_flags: "-O2 -Wall -Wextra -Wpedantic"
+            build_type: "Release"
+            extra_flags: "-Wall -Wextra -Wpedantic"
             sanitizer: ""
           - name: GCC ASan+UBSan
             cc: gcc
             cxx: g++
+            build_type: "RelWithDebInfo"
             extra_flags: "-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"
             sanitizer: "asan_ubsan"
           - name: GCC TSan
             cc: gcc
             cxx: g++
+            build_type: "RelWithDebInfo"
             extra_flags: "-O1 -g -fsanitize=thread -fno-omit-frame-pointer"
             sanitizer: "tsan"
     steps:
@@ -39,6 +43,7 @@ jobs:
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           -DCMAKE_C_COMPILER=${{ matrix.cc }}
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DCMAKE_CXX_FLAGS="${{ matrix.extra_flags }}"
@@ -48,6 +53,29 @@ jobs:
       - name: Test (ctest)
         if: matrix.sanitizer == ''
         run: ctest --test-dir build --output-on-failure
+      - name: Install & find_package consumer smoke test
+        if: matrix.sanitizer == ''
+        run: |
+          cmake --install build --prefix install_prefix
+          mkdir -p consumer_src consumer_build
+          cat > consumer_src/CMakeLists.txt << 'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(udec_consumer LANGUAGES CXX)
+          find_package(UDecimal CONFIG REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE UDecimal::udecimal)
+          EOF
+          cat > consumer_src/main.cpp << 'EOF'
+          #include "UDecimal.h"
+          #include "UMatrix.h"
+          int main() {
+            UDecimal<2, 2> a("1.25"), b("2.75");
+            return (a + b == UDecimal<2, 2>("4.00")) ? 0 : 1;
+          }
+          EOF
+          cmake -S consumer_src -B consumer_build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/install_prefix" -DCMAKE_CXX_COMPILER=${{ matrix.cc }}
+          cmake --build consumer_build --parallel
+          ./consumer_build/consumer
       - name: Test ASan+UBSan
         if: matrix.sanitizer == 'asan_ubsan'
         run: |

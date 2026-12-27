@@ -29,14 +29,26 @@
 
 #include "UDecimal.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <cstdint>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
+#if defined(_WIN32) && !defined(__CUDA_ARCH__)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
 
 template <size_t L, size_t R = L>
 class UMatrix
@@ -196,7 +208,7 @@ public:
 	{
 		checkSameShape(rhs, "UMatrix::addInto: rhs shape mismatch");
 		checkSameShape(out, "UMatrix::addInto: out shape mismatch");
-#if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
+#if !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
 			udec2_add_batch(data_.data(), rhs.data_.data(), out.data_.data(), data_.size());
@@ -217,7 +229,7 @@ public:
 	{
 		checkSameShape(rhs, "UMatrix::subInto: rhs shape mismatch");
 		checkSameShape(out, "UMatrix::subInto: out shape mismatch");
-#if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
+#if !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
 			udec2_sub_batch(data_.data(), rhs.data_.data(), out.data_.data(), data_.size());
@@ -238,7 +250,7 @@ public:
 	{
 		checkSameShape(rhs, "UMatrix::hadamardInto: rhs shape mismatch");
 		checkSameShape(out, "UMatrix::hadamardInto: out shape mismatch");
-#if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
+#if !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
 			udec2_mul_batch(data_.data(), rhs.data_.data(), out.data_.data(), data_.size());
@@ -259,10 +271,11 @@ public:
 	{
 		checkSameShape(out, "UMatrix::scaleInto: out shape mismatch");
 		const Scalar sv = s;  // Guard self-aliasing (e.g., m.scaleInto(m(0,0), m)).
-#if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
+#if !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
-			if (udec_effective_backend() == UDecBackend::Avx512)
+			const UDecBackend eff = udec_effective_backend();
+			if (eff != UDecBackend::Scalar)
 			{
 				Scalar s16[16];
 				for (size_t k = 0; k < 16; ++k) s16[k] = sv;
@@ -271,7 +284,8 @@ public:
 				while (i < n)
 				{
 					const size_t chunk = (n - i >= 16) ? 16 : (n - i);
-					udec2_mul_batch(data_.data() + i, s16, out.data_.data() + i, chunk);
+					udec_detail::udec2_op_batch_with_backend(
+						udec_detail::UDecOpKind::Mul, data_.data() + i, s16, out.data_.data() + i, chunk, eff);
 					i += chunk;
 				}
 				return;
@@ -332,7 +346,9 @@ public:
 			{
 				const Scalar wrc = data_[rowBase + c];
 				if (wrc.isZero()) continue;
-				acc += wrc * x[c];
+				const Scalar xc = x[c];
+				if (xc.isZero()) continue;
+				acc += wrc * xc;
 			}
 			y[r] = acc;
 		}
@@ -378,8 +394,9 @@ public:
 	}
 
 	// ---------- Lossless wide-accumulator matrix-vector & matrix-matrix multiply ----------
-	// For L == 2 && R == 2, BOTH Scalar and AVX-512 paths accumulate split positive and
+	// For L == 2 && R == 2, Scalar, AVX-512, AVX2, and NEON paths accumulate split positive and
 	// negative exact 128-bit tick sums (identical even for K > 10,000 cancelling terms!).
+	// Generic <L, R> uses exact non-saturating split uint64 limb accumulators.
 	void matVecWideInto(const UMatrix& x, WideMatrix& out) const
 	{
 		if (x.rows_ != cols_ || x.cols_ != 1)
@@ -389,15 +406,9 @@ public:
 #if !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
-			const bool useAvx =
-#if defined(UDEC_ENABLE_AVX512)
-				(udec_effective_backend() == UDecBackend::Avx512);
-#else
-				false;
-#endif
-			if (useAvx)
+			const UDecBackend eff = udec_effective_backend();
+			if (eff != UDecBackend::Scalar)
 			{
-#if defined(UDEC_ENABLE_AVX512)
 				alignas(64) int64_t prod16[16]{};
 				for (size_t r = 0; r < rows_; ++r)
 				{
@@ -407,8 +418,8 @@ public:
 					while (c < cols_)
 					{
 						const size_t chunk = (cols_ - c >= 16) ? 16 : (cols_ - c);
-						udec2_mul_ticks64_chunk16(
-							data_.data() + rowBase + c, x.data_.data() + c, prod16, chunk);
+						udec2_mul_ticks64_chunk16_with_backend(
+							data_.data() + rowBase + c, x.data_.data() + c, prod16, chunk, eff);
 						for (size_t k = 0; k < chunk; ++k)
 						{
 							const int64_t pk = prod16[k];
@@ -420,7 +431,6 @@ public:
 					out(r, 0) = u128SignedToWide64(posHi, posLo, negHi, negLo);
 				}
 				return;
-#endif
 			}
 			for (size_t r = 0; r < rows_; ++r)
 			{
@@ -436,21 +446,31 @@ public:
 			}
 			return;
 		}
-#endif
+		constexpr size_t kProdLimbs = 2 * L + 2 * R;
+		constexpr size_t kNormLimbs = kProdLimbs + 10;
+		std::vector<uint64_t> posLimbs(kNormLimbs, 0ULL);
+		std::vector<uint64_t> negLimbs(kNormLimbs, 0ULL);
+		std::vector<uint8_t> posNorm(kNormLimbs, 0u);
+		std::vector<uint8_t> negNorm(kNormLimbs, 0u);
 		for (size_t r = 0; r < rows_; ++r)
 		{
 			const size_t rowBase = r * cols_;
-			WideScalar acc{};
+			std::fill(posLimbs.begin(), posLimbs.end(), 0ULL);
+			std::fill(negLimbs.begin(), negLimbs.end(), 0ULL);
 			for (size_t c = 0; c < cols_; ++c)
 			{
 				const Scalar wrc = data_[rowBase + c];
 				if (wrc.isZero()) continue;
 				const Scalar xc = x.data_[c];
 				if (xc.isZero()) continue;
-				acc += wrc.mulWide(xc).template widen<WIDE_L, WIDE_R>();
+				addProdToLimbs(posLimbs.data(), negLimbs.data(), wrc.mulWide(xc));
 			}
-			out(r, 0) = acc;
+			out(r, 0) = finalizeSplitLimbs(posLimbs.data(), negLimbs.data(), posNorm.data(), negNorm.data());
 		}
+#else
+		(void)x;
+		(void)out;
+#endif
 	}
 	[[nodiscard]] WideMatrix matVecWide(const UMatrix& x) const
 	{
@@ -468,33 +488,34 @@ public:
 #if !defined(__CUDA_ARCH__)
 		if constexpr (L == 2 && R == 2)
 		{
-			const bool useAvx =
-#if defined(UDEC_ENABLE_AVX512)
-				(udec_effective_backend() == UDecBackend::Avx512);
-#else
-				false;
-#endif
+			const UDecBackend eff = udec_effective_backend();
 			WideScalar* outData = out.data();
 			const size_t nCols = rhs.cols_;
-			if (useAvx)
+			if (eff != UDecBackend::Scalar)
 			{
-#if defined(UDEC_ENABLE_AVX512)
+				// Pre-pack transposed rhs columns once for contiguous SIMD loads.
+				std::vector<Scalar> bT(checkedProduct(nCols, cols_));
+				for (size_t k = 0; k < cols_; ++k)
+				{
+					const size_t rhsBase = k * nCols;
+					for (size_t j = 0; j < nCols; ++j)
+						bT[j * cols_ + k] = rhs.data_[rhsBase + j];
+				}
 				alignas(64) int64_t prod16[16]{};
-				Scalar b16[16];
 				for (size_t i = 0; i < rows_; ++i)
 				{
 					const size_t aBase = i * cols_;
 					const size_t cBase = i * nCols;
 					for (size_t j = 0; j < nCols; ++j)
 					{
+						const Scalar* colPtr = bT.data() + j * cols_;
 						uint64_t posHi = 0, posLo = 0, negHi = 0, negLo = 0;
 						size_t k = 0;
 						while (k < cols_)
 						{
 							const size_t chunk = (cols_ - k >= 16) ? 16 : (cols_ - k);
-							for (size_t t = 0; t < chunk; ++t)
-								b16[t] = rhs.data_[(k + t) * nCols + j];
-							udec2_mul_ticks64_chunk16(data_.data() + aBase + k, b16, prod16, chunk);
+							udec2_mul_ticks64_chunk16_with_backend(
+								data_.data() + aBase + k, colPtr + k, prod16, chunk, eff);
 							for (size_t t = 0; t < chunk; ++t)
 							{
 								const int64_t pk = prod16[t];
@@ -507,7 +528,14 @@ public:
 					}
 				}
 				return;
-#endif
+			}
+			// Pre-unpack transposed rhs ticks once for contiguous cache-friendly scalar dot products.
+			std::vector<int64_t> bTicksT(checkedProduct(nCols, cols_));
+			for (size_t k = 0; k < cols_; ++k)
+			{
+				const size_t rhsBase = k * nCols;
+				for (size_t j = 0; j < nCols; ++j)
+					bTicksT[j * cols_ + k] = udec2ToTick64(rhs.data_[rhsBase + j]);
 			}
 			for (size_t i = 0; i < rows_; ++i)
 			{
@@ -515,10 +543,11 @@ public:
 				const size_t cBase = i * nCols;
 				for (size_t j = 0; j < nCols; ++j)
 				{
+					const int64_t* colTicks = bTicksT.data() + j * cols_;
 					uint64_t posHi = 0, posLo = 0, negHi = 0, negLo = 0;
 					for (size_t k = 0; k < cols_; ++k)
 					{
-						const int64_t pk = udec2ToTick64(data_[aBase + k]) * udec2ToTick64(rhs.data_[k * nCols + j]);
+						const int64_t pk = udec2ToTick64(data_[aBase + k]) * colTicks[k];
 						if (pk > 0) addU128(posHi, posLo, static_cast<uint64_t>(pk));
 						else if (pk < 0) addU128(negHi, negLo, 0ULL - static_cast<uint64_t>(pk));
 					}
@@ -527,26 +556,45 @@ public:
 			}
 			return;
 		}
-#endif
-		out.fill(WideScalar{});
+		// Generic <L, R>: exact non-saturating split uint64 limb accumulators in i-k-j order.
+		const size_t nCols = rhs.cols_;
+		constexpr size_t kProdLimbs = 2 * L + 2 * R;
+		constexpr size_t kNormLimbs = kProdLimbs + 10;
+		const size_t rowStride = checkedProduct(nCols, kProdLimbs);
+		std::vector<uint64_t> rowPos(rowStride, 0ULL);
+		std::vector<uint64_t> rowNeg(rowStride, 0ULL);
+		std::vector<uint8_t> posNorm(kNormLimbs, 0u);
+		std::vector<uint8_t> negNorm(kNormLimbs, 0u);
 		WideScalar* outData = out.data();
 		for (size_t i = 0; i < rows_; ++i)
 		{
 			const size_t aBase = i * cols_;
-			const size_t cBase = i * rhs.cols_;
+			const size_t cBase = i * nCols;
+			std::fill(rowPos.begin(), rowPos.end(), 0ULL);
+			std::fill(rowNeg.begin(), rowNeg.end(), 0ULL);
 			for (size_t k = 0; k < cols_; ++k)
 			{
 				const Scalar aik = data_[aBase + k];
 				if (aik.isZero()) continue;
-				const size_t bBase = k * rhs.cols_;
-				for (size_t j = 0; j < rhs.cols_; ++j)
+				const size_t bBase = k * nCols;
+				for (size_t j = 0; j < nCols; ++j)
 				{
 					const Scalar bkj = rhs.data_[bBase + j];
 					if (bkj.isZero()) continue;
-					outData[cBase + j] += aik.mulWide(bkj).template widen<WIDE_L, WIDE_R>();
+					addProdToLimbs(rowPos.data() + j * kProdLimbs, rowNeg.data() + j * kProdLimbs, aik.mulWide(bkj));
 				}
 			}
+			for (size_t j = 0; j < nCols; ++j)
+			{
+				outData[cBase + j] = finalizeSplitLimbs(
+					rowPos.data() + j * kProdLimbs, rowNeg.data() + j * kProdLimbs,
+					posNorm.data(), negNorm.data());
+			}
 		}
+#else
+		(void)rhs;
+		(void)out;
+#endif
 	}
 	[[nodiscard]] WideMatrix matMulWide(const UMatrix& rhs) const
 	{
@@ -688,9 +736,8 @@ public:
 
 #ifndef __CUDA_ARCH__
 	// ---------- Versioned C FILE* binary checkpoint I/O with 64-bit FNV-1a checksum ----------
-	static constexpr uint64_t fnv1a64(const uint8_t* bytes, size_t len) noexcept
+	static constexpr uint64_t fnv1a64Update(uint64_t h, const uint8_t* bytes, size_t len) noexcept
 	{
-		uint64_t h = 14695981039346656037ULL;
 		for (size_t i = 0; i < len; ++i)
 		{
 			h ^= static_cast<uint64_t>(bytes[i]);
@@ -699,81 +746,295 @@ public:
 		return h;
 	}
 
+	static constexpr uint64_t fnv1a64(const uint8_t* bytes, size_t len) noexcept
+	{
+		return fnv1a64Update(14695981039346656037ULL, bytes, len);
+	}
+
+	static void writeLeU32(uint8_t* dst, uint32_t v) noexcept
+	{
+		for (size_t i = 0; i < 4; ++i) dst[i] = static_cast<uint8_t>((v >> (8u * i)) & 0xFFu);
+	}
+	static void writeLeU64(uint8_t* dst, uint64_t v) noexcept
+	{
+		for (size_t i = 0; i < 8; ++i) dst[i] = static_cast<uint8_t>((v >> (8u * i)) & 0xFFu);
+	}
+	static uint32_t readLeU32(const uint8_t* src) noexcept
+	{
+		uint32_t v = 0;
+		for (size_t i = 0; i < 4; ++i) v |= static_cast<uint32_t>(src[i]) << (8u * i);
+		return v;
+	}
+	static uint64_t readLeU64(const uint8_t* src) noexcept
+	{
+		uint64_t v = 0;
+		for (size_t i = 0; i < 8; ++i) v |= static_cast<uint64_t>(src[i]) << (8u * i);
+		return v;
+	}
+
+	static FILE* openBinaryFile(const char* path, const char* mode) noexcept
+	{
+#ifdef _MSC_VER
+		FILE* f = nullptr;
+		return (fopen_s(&f, path, mode) == 0) ? f : nullptr;
+#else
+		return std::fopen(path, mode);
+#endif
+	}
+
+	static bool getFileSizeBytes(FILE* fp, uint64_t& outSize) noexcept
+	{
+#if defined(_WIN32)
+		const __int64 cur = _ftelli64(fp);
+		if (cur < 0) return false;
+		if (_fseeki64(fp, 0, SEEK_END) != 0) return false;
+		const __int64 endPos = _ftelli64(fp);
+		if (endPos < 0) return false;
+		if (_fseeki64(fp, cur, SEEK_SET) != 0) return false;
+		outSize = static_cast<uint64_t>(endPos);
+		return true;
+#else
+		const off_t cur = ::ftello(fp);
+		if (cur < 0) return false;
+		if (::fseeko(fp, 0, SEEK_END) != 0) return false;
+		const off_t endPos = ::ftello(fp);
+		if (endPos < 0) return false;
+		if (::fseeko(fp, cur, SEEK_SET) != 0) return false;
+		outSize = static_cast<uint64_t>(endPos);
+		return true;
+#endif
+	}
+
+	static void addProdToLimbs(
+		uint64_t* posLimbs, uint64_t* negLimbs, const UDecimal<2 * L, 2 * R>& p) noexcept
+	{
+		uint64_t* dst = p.getSign() ? negLimbs : posLimbs;
+		for (size_t i = 0; i < 2 * R; ++i)
+			dst[i] += static_cast<uint64_t>(p.rightPair(2 * R - 1 - i));
+		for (size_t i = 0; i < 2 * L; ++i)
+			dst[2 * R + i] += static_cast<uint64_t>(p.leftPair(2 * L - 1 - i));
+	}
+
+	static WideScalar finalizeSplitLimbs(
+		const uint64_t* posRaw, const uint64_t* negRaw,
+		uint8_t* posNorm, uint8_t* negNorm) noexcept
+	{
+		constexpr size_t kProdLimbs = 2 * L + 2 * R;
+		constexpr size_t kNormLimbs = kProdLimbs + 10;
+		uint64_t carryP = 0, carryN = 0;
+		for (size_t i = 0; i < kNormLimbs; ++i)
+		{
+			const uint64_t vp = ((i < kProdLimbs) ? posRaw[i] : 0ULL) + carryP;
+			posNorm[i] = static_cast<uint8_t>(vp % 100ULL);
+			carryP = vp / 100ULL;
+			const uint64_t vn = ((i < kProdLimbs) ? negRaw[i] : 0ULL) + carryN;
+			negNorm[i] = static_cast<uint8_t>(vn % 100ULL);
+			carryN = vn / 100ULL;
+		}
+		int cmp = 0;
+		if (carryP != carryN)
+		{
+			cmp = (carryP > carryN) ? 1 : -1;
+		}
+		else
+		{
+			for (size_t i = kNormLimbs; i-- > 0;)
+			{
+				if (posNorm[i] != negNorm[i])
+				{
+					cmp = (posNorm[i] > negNorm[i]) ? 1 : -1;
+					break;
+				}
+			}
+		}
+		WideScalar out;
+		if (cmp == 0) return out;
+		const bool neg = (cmp < 0);
+		const uint8_t* big = neg ? negNorm : posNorm;
+		const uint8_t* sml = neg ? posNorm : negNorm;
+		const uint64_t bigCarry = neg ? carryN : carryP;
+		const uint64_t smlCarry = neg ? carryP : carryN;
+		uint64_t borrow = 0;
+		constexpr size_t kWideTotal = WIDE_L + WIDE_R;
+		bool sat = false;
+		// Reuse posNorm as diff buffer (safe: read big[i], sml[i] before writing diff[i]).
+		uint8_t* diffNorm = posNorm;
+		for (size_t i = 0; i < kNormLimbs; ++i)
+		{
+			int d = static_cast<int>(big[i]) - static_cast<int>(sml[i]) - static_cast<int>(borrow);
+			if (d < 0) { d += 100; borrow = 1; }
+			else { borrow = 0; }
+			diffNorm[i] = static_cast<uint8_t>(d);
+		}
+		if (bigCarry - smlCarry > borrow) sat = true;
+		for (size_t i = kWideTotal; i < kNormLimbs; ++i)
+			if (diffNorm[i] != 0u) { sat = true; break; }
+		if (sat)
+		{
+			for (size_t i = 0; i < WIDE_L; ++i) out.setLeftPair(i, 99u);
+			for (size_t i = 0; i < WIDE_R; ++i) out.setRightPair(i, 99u);
+		}
+		else
+		{
+			for (size_t i = 0; i < WIDE_R; ++i)
+				out.setRightPair(WIDE_R - 1 - i, (i < kNormLimbs) ? diffNorm[i] : 0u);
+			for (size_t i = 0; i < WIDE_L; ++i)
+				out.setLeftPair(WIDE_L - 1 - i, (WIDE_R + i < kNormLimbs) ? diffNorm[WIDE_R + i] : 0u);
+		}
+		out.setSignRaw(neg);
+		return out;
+	}
+
 	[[nodiscard]] bool saveBinary(const char* path) const noexcept
 	{
-		if (path == nullptr) return false;
-		FILE* fp = std::fopen(path, "wb");
-		if (fp == nullptr) return false;
-		const uint8_t magic[4] = { 'U', 'M', 'A', 'T' };
-		const uint32_t version = 1u;
-		const uint64_t hdrL = static_cast<uint64_t>(L);
-		const uint64_t hdrR = static_cast<uint64_t>(R);
-		const uint64_t hdrRows = static_cast<uint64_t>(rows_);
-		const uint64_t hdrCols = static_cast<uint64_t>(cols_);
-		const size_t payloadBytes = data_.size() * sizeof(Scalar);
-		const uint8_t* raw = data_.empty() ? nullptr : reinterpret_cast<const uint8_t*>(data_.data());
-		const uint64_t checksum = (payloadBytes > 0 && raw != nullptr) ? fnv1a64(raw, payloadBytes) : 14695981039346656037ULL;
-		bool ok =
-			(std::fwrite(magic, 1, 4, fp) == 4) &&
-			(std::fwrite(&version, sizeof(version), 1, fp) == 1) &&
-			(std::fwrite(&hdrL, sizeof(hdrL), 1, fp) == 1) &&
-			(std::fwrite(&hdrR, sizeof(hdrR), 1, fp) == 1) &&
-			(std::fwrite(&hdrRows, sizeof(hdrRows), 1, fp) == 1) &&
-			(std::fwrite(&hdrCols, sizeof(hdrCols), 1, fp) == 1) &&
-			(std::fwrite(&checksum, sizeof(checksum), 1, fp) == 1) &&
-			(payloadBytes == 0 || std::fwrite(raw, 1, payloadBytes, fp) == payloadBytes);
-		if (std::fclose(fp) != 0) ok = false;
-		return ok;
+		static_assert(sizeof(bool) == 1, "UMatrix binary format requires sizeof(bool) == 1");
+		static_assert(sizeof(Scalar) == L + R + 1, "UMatrix binary format requires packed Scalar layout");
+		static_assert(std::is_trivially_copyable<Scalar>::value, "UMatrix binary format requires trivially copyable Scalar");
+		if (path == nullptr || path[0] == '\0') return false;
+		try
+		{
+			constexpr size_t kElemBytes = L + R + 1;
+			constexpr size_t kHeaderMetaBytes = 40;
+			constexpr size_t kHeaderTotalBytes = 48;
+			uint8_t hdr[kHeaderTotalBytes]{};
+			hdr[0] = 'U'; hdr[1] = 'M'; hdr[2] = 'A'; hdr[3] = 'T';
+			writeLeU32(hdr + 4, 1u);
+			writeLeU64(hdr + 8, static_cast<uint64_t>(L));
+			writeLeU64(hdr + 16, static_cast<uint64_t>(R));
+			writeLeU64(hdr + 24, static_cast<uint64_t>(rows_));
+			writeLeU64(hdr + 32, static_cast<uint64_t>(cols_));
+
+			// Compute canonical FNV-1a 64-bit checksum over header metadata + explicit element bytes.
+			uint64_t hash = fnv1a64Update(14695981039346656037ULL, hdr, kHeaderMetaBytes);
+			std::vector<uint8_t> elemBuf(kElemBytes);
+			for (size_t idx = 0; idx < data_.size(); ++idx)
+			{
+				const Scalar& v = data_[idx];
+				for (size_t i = 0; i < L; ++i) elemBuf[i] = v.leftPair(i);
+				for (size_t i = 0; i < R; ++i) elemBuf[L + i] = v.rightPair(i);
+				elemBuf[L + R] = static_cast<uint8_t>((v.getSign() && !v.isZero()) ? 1u : 0u);
+				hash = fnv1a64Update(hash, elemBuf.data(), kElemBytes);
+			}
+			writeLeU64(hdr + kHeaderMetaBytes, hash);
+
+			const std::string tmpPath = std::string(path) + ".tmp";
+			std::unique_ptr<FILE, int(*)(FILE*)> fp(openBinaryFile(tmpPath.c_str(), "wb"), &std::fclose);
+			if (!fp) return false;
+			bool ok = (std::fwrite(hdr, 1, kHeaderTotalBytes, fp.get()) == kHeaderTotalBytes);
+			for (size_t idx = 0; ok && idx < data_.size(); ++idx)
+			{
+				const Scalar& v = data_[idx];
+				for (size_t i = 0; i < L; ++i) elemBuf[i] = v.leftPair(i);
+				for (size_t i = 0; i < R; ++i) elemBuf[L + i] = v.rightPair(i);
+				elemBuf[L + R] = static_cast<uint8_t>((v.getSign() && !v.isZero()) ? 1u : 0u);
+				ok = (std::fwrite(elemBuf.data(), 1, kElemBytes, fp.get()) == kElemBytes);
+			}
+			if (ok && std::fflush(fp.get()) != 0) ok = false;
+			FILE* rawFp = fp.release();
+			if (std::fclose(rawFp) != 0) ok = false;
+			if (!ok)
+			{
+				std::remove(tmpPath.c_str());
+				return false;
+			}
+#if defined(_WIN32)
+			if (MoveFileExA(tmpPath.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0)
+			{
+				std::remove(tmpPath.c_str());
+				return false;
+			}
+#else
+			if (std::rename(tmpPath.c_str(), path) != 0)
+			{
+				std::remove(tmpPath.c_str());
+				return false;
+			}
+#endif
+			return true;
+		}
+		catch (...)
+		{
+			return false;
+		}
 	}
 
 	[[nodiscard]] bool loadBinary(const char* path)
 	{
-		if (path == nullptr) return false;
-		FILE* fp = std::fopen(path, "rb");
-		if (fp == nullptr) return false;
-		uint8_t magic[4]{};
-		uint32_t version = 0u;
-		uint64_t hdrL = 0, hdrR = 0, hdrRows = 0, hdrCols = 0, expectedSum = 0;
-		const bool hdrOk =
-			(std::fread(magic, 1, 4, fp) == 4) &&
-			(magic[0] == 'U' && magic[1] == 'M' && magic[2] == 'A' && magic[3] == 'T') &&
-			(std::fread(&version, sizeof(version), 1, fp) == 1) && (version == 1u) &&
-			(std::fread(&hdrL, sizeof(hdrL), 1, fp) == 1) && (hdrL == static_cast<uint64_t>(L)) &&
-			(std::fread(&hdrR, sizeof(hdrR), 1, fp) == 1) && (hdrR == static_cast<uint64_t>(R)) &&
-			(std::fread(&hdrRows, sizeof(hdrRows), 1, fp) == 1) &&
-			(std::fread(&hdrCols, sizeof(hdrCols), 1, fp) == 1) &&
-			(std::fread(&expectedSum, sizeof(expectedSum), 1, fp) == 1);
-		if (!hdrOk) { std::fclose(fp); return false; }
+		static_assert(sizeof(bool) == 1, "UMatrix binary format requires sizeof(bool) == 1");
+		static_assert(sizeof(Scalar) == L + R + 1, "UMatrix binary format requires packed Scalar layout");
+		static_assert(std::is_trivially_copyable<Scalar>::value, "UMatrix binary format requires trivially copyable Scalar");
+		if (path == nullptr || path[0] == '\0') return false;
+		constexpr size_t kElemBytes = L + R + 1;
+		constexpr size_t kHeaderMetaBytes = 40;
+		constexpr size_t kHeaderTotalBytes = 48;
+		std::unique_ptr<FILE, int(*)(FILE*)> fp(openBinaryFile(path, "rb"), &std::fclose);
+		if (!fp) return false;
+		uint8_t hdr[kHeaderTotalBytes]{};
+		if (std::fread(hdr, 1, kHeaderTotalBytes, fp.get()) != kHeaderTotalBytes) return false;
+		if (hdr[0] != 'U' || hdr[1] != 'M' || hdr[2] != 'A' || hdr[3] != 'T') return false;
+		if (readLeU32(hdr + 4) != 1u) return false;
+		if (readLeU64(hdr + 8) != static_cast<uint64_t>(L)) return false;
+		if (readLeU64(hdr + 16) != static_cast<uint64_t>(R)) return false;
+		const uint64_t hdrRows = readLeU64(hdr + 24);
+		const uint64_t hdrCols = readLeU64(hdr + 32);
+		const uint64_t expectedSum = readLeU64(hdr + kHeaderMetaBytes);
 		if (hdrRows > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
 			hdrCols > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
-		{
-			std::fclose(fp);
 			return false;
-		}
 		const size_t newRows = static_cast<size_t>(hdrRows);
 		const size_t newCols = static_cast<size_t>(hdrCols);
+		if ((newRows == 0) != (newCols == 0)) return false;
 		size_t count = 0;
 		try { count = checkedProduct(newRows, newCols); }
-		catch (const std::length_error&) { std::fclose(fp); return false; }
-		if (sizeof(Scalar) > 0 && count > std::numeric_limits<size_t>::max() / sizeof(Scalar))
-		{
-			std::fclose(fp);
+		catch (const std::length_error&) { return false; }
+		if (count > std::numeric_limits<size_t>::max() / kElemBytes) return false;
+		const size_t payloadBytes = count * kElemBytes;
+
+		// Verify exact file size BEFORE allocating payload buffer.
+		uint64_t fileSize = 0;
+		if (!getFileSizeBytes(fp.get(), fileSize)) return false;
+		if (fileSize < static_cast<uint64_t>(kHeaderTotalBytes)) return false;
+		if (fileSize - static_cast<uint64_t>(kHeaderTotalBytes) != static_cast<uint64_t>(payloadBytes))
 			return false;
-		}
-		const size_t payloadBytes = count * sizeof(Scalar);
-		std::vector<Scalar> next(count);
-		uint8_t* raw = next.empty() ? nullptr : reinterpret_cast<uint8_t*>(next.data());
-		if (payloadBytes > 0 && std::fread(raw, 1, payloadBytes, fp) != payloadBytes)
-		{
-			std::fclose(fp);
+
+		std::vector<uint8_t> buf(payloadBytes);
+		if (payloadBytes > 0 && std::fread(buf.data(), 1, payloadBytes, fp.get()) != payloadBytes)
 			return false;
-		}
 		uint8_t extra = 0;
-		const bool exactEof = (std::fread(&extra, 1, 1, fp) == 0) && (std::feof(fp) != 0);
-		std::fclose(fp);
-		if (!exactEof) return false;
-		const uint64_t actualSum = (payloadBytes > 0 && raw != nullptr) ? fnv1a64(raw, payloadBytes) : 14695981039346656037ULL;
+		const bool exactEof = (std::fread(&extra, 1, 1, fp.get()) == 0) && (std::feof(fp.get()) != 0);
+		FILE* rawFp = fp.release();
+		const bool closeOk = (std::fclose(rawFp) == 0);
+		if (!exactEof || !closeOk) return false;
+
+		uint64_t actualSum = fnv1a64Update(14695981039346656037ULL, hdr, kHeaderMetaBytes);
+		if (payloadBytes > 0) actualSum = fnv1a64Update(actualSum, buf.data(), payloadBytes);
 		if (actualSum != expectedSum) return false;
+
+		// Validate every element invariant before populating Scalar storage.
+		std::vector<Scalar> next(count);
+		for (size_t idx = 0; idx < count; ++idx)
+		{
+			const uint8_t* e = buf.data() + idx * kElemBytes;
+			bool allZero = true;
+			Scalar val;
+			for (size_t i = 0; i < L; ++i)
+			{
+				if (e[i] > 99u) return false;
+				if (e[i] != 0u) allZero = false;
+				val.setLeftPair(i, e[i]);
+			}
+			for (size_t i = 0; i < R; ++i)
+			{
+				if (e[L + i] > 99u) return false;
+				if (e[L + i] != 0u) allZero = false;
+				val.setRightPair(i, e[L + i]);
+			}
+			const uint8_t signByte = e[L + R];
+			if (signByte > 1u) return false;
+			if (signByte == 1u && allZero) return false;
+			val.setSignRaw(signByte != 0u);
+			next[idx] = val;
+		}
 		rows_ = newRows;
 		cols_ = newCols;
 		data_.swap(next);

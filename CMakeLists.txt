@@ -116,10 +116,10 @@ install(EXPORT UDecimalTargets
 )
 
 set(_udec_cfg_in "${CMAKE_CURRENT_BINARY_DIR}/UDecimalConfig.cmake.in")
-file(WRITE "${_udec_cfg_in}" "@PACKAGE_INIT@
-include(\"${CMAKE_CURRENT_LIST_DIR}/UDecimalTargets.cmake\")
+file(WRITE "${_udec_cfg_in}" [[@PACKAGE_INIT@
+include("${CMAKE_CURRENT_LIST_DIR}/UDecimalTargets.cmake")
 check_required_components(UDecimal)
-")
+]])
 configure_package_config_file(
     "${_udec_cfg_in}"
     "${CMAKE_CURRENT_BINARY_DIR}/UDecimalConfig.cmake"
@@ -129,6 +129,7 @@ write_basic_package_version_file(
     "${CMAKE_CURRENT_BINARY_DIR}/UDecimalConfigVersion.cmake"
     VERSION ${PROJECT_VERSION}
     COMPATIBILITY SameMajorVersion
+    ARCH_INDEPENDENT
 )
 install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/UDecimalConfig.cmake"

@@ -8,14 +8,14 @@
 
 Compact base-100 rolling fixed-point decimal library in C++17 (`UDecimal<N>`) with an exact rational companion (`UDecimalExact`), strict decimal parsing, residual-conserving updates, 100% pure C/C++ (+ CUDA C++, zero Python), with default-enabled runtime-gated **AVX-512**, **AVX2**, **ARM64 NEON**, and **CUDA** acceleration backends.
 
-CMake builds enable **AVX-512** (`UDEC_AVX512=ON`) and **CUDA** (`UDEC_CUDA=ON`) by default, with automatic runtime CPUID+XGETBV fallback to portable scalar C++ on non-AVX-512 CPUs and graceful CPU fallback when no CUDA toolkit is installed. Pass `-DUDEC_AVX512=OFF -DUDEC_CUDA=OFF` for a pure scalar build.
+CMake builds enable **AVX-512** (`UDEC_AVX512=ON`), **AVX2** (`UDEC_AVX2=ON`), and **CUDA** (`UDEC_CUDA=ON`) by default, with automatic runtime CPUID+XGETBV fallback to portable scalar C++ on CPUs without those extensions and graceful CPU fallback when no CUDA toolkit is installed. Pass `-DUDEC_AVX512=OFF -DUDEC_AVX2=OFF -DUDEC_CUDA=OFF` for a pure scalar build. Standalone single-header builds without CMake default to portable scalar unless `UDEC_ENABLE_AVX512` / `UDEC_ENABLE_AVX2` / `UDEC_ENABLE_CUDA` are defined.
 
 ## Layout
 
 - `LICENSE` - Apache License 2.0.
 - `include/UMatrix.h` - Flat row-major `UMatrix<L, R>` container with zero-allocation `*Into()` ops, operators, and wide accumulators.
 - `src/udecimal_captcha_demo.cpp` - Standalone `UMatrix<4, 8>` noisy CAPTCHA learner demo.
-- `include/UDecimal.h` - Single self-contained header containing core `UDecimal<L, R>` (`uint8_t` limbs, `sizeof == 2*N + 1`, trivially copyable), host-only `UDecimalExact`, runtime CPUID+XGETBV selector (`Auto`, `Scalar`, `Avx512`), and opt-in (`UDEC_ENABLE_AVX512`) x86-64 AT&T inline-assembly ZMM kernels (GCC/Clang, no `-mavx512*` needed) plus matching `__declspec(noinline)` `_mm512_*` intrinsics (MSVC x64, no global `/arch:AVX512` needed) with safe scalar fallback.
+- `include/UDecimal.h` - Single self-contained header containing core `UDecimal<L, R>` (`uint8_t` limbs, `sizeof == L + R + 1`, trivially copyable), host-only `UDecimalExact`, runtime CPUID+XGETBV selector (`Auto`, `Scalar`, `Avx512`, `Avx2`, `Neon`), and opt-in (`UDEC_ENABLE_AVX512`) x86-64 AT&T inline-assembly ZMM kernels (GCC/Clang, no `-mavx512*` needed) plus matching `__declspec(noinline)` `_mm512_*` intrinsics (MSVC x64, no global `/arch:AVX512` needed) with safe scalar fallback.
 - `include/UDecimal_cuda.cuh` - Opt-in (`UDEC_ENABLE_CUDA`) CUDA kernels executing `UDecimal<2>` natively on GPU via `UDEC_HD`.
 - `src/udecimal_battery.cpp` - Portable console adversarial & fuzz test battery (1,502,819+ checks, 288,000 fuzz ops, portable pure-C++ 128-bit oracle, SHA-256 verification).
 - `cuda/udecimal_cuda_parity.cu` - Live GPU vs. CPU bit-exact parity harness (16,384 cases across 6 kernels, 98,304 checks).
