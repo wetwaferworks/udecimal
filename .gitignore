@@ -13,10 +13,9 @@ out/
 *.dll
 cases.txt
 *.log
+*.umat
 CMakeUserPresets.json
 compile_commands.json
-__pycache__/
-*.pyc
 .vs/
 .vscode/
 Testing/

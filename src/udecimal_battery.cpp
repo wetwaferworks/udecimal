@@ -1994,7 +1994,7 @@ int main(int argc, char** argv)
 		std::string arg = argv[i];
 		if (arg == "--help" || arg == "-h")
 		{
-			std::printf("Usage: udecimal_battery [--quiet-hash] [--test-large-n] [--backend auto|scalar|avx512] [--avx512-count N] [--dump FILE] [--cases FILE]\n");
+			std::printf("Usage: udecimal_battery [--quiet-hash] [--test-large-n] [--backend auto|scalar|avx512|avx2|neon] [--avx512-count N] [--dump FILE] [--cases FILE]\n");
 			return 0;
 		}
 		else if (arg == "--quiet-hash") quietHash = true;
@@ -2012,6 +2012,8 @@ int main(int argc, char** argv)
 
 	if (reqBackend == "scalar") udec_set_backend(UDecBackend::Scalar);
 	else if (reqBackend == "avx512") udec_set_backend(UDecBackend::Avx512);
+	else if (reqBackend == "avx2") udec_set_backend(UDecBackend::Avx2);
+	else if (reqBackend == "neon") udec_set_backend(UDecBackend::Neon);
 	else udec_set_backend(UDecBackend::Auto);
 
 	if (!casesPath.empty()) casesOut.open(casesPath);
@@ -2187,8 +2189,8 @@ int main(int argc, char** argv)
 	}
 	else
 	{
-		std::printf("checks=%ld fuzzops=%ld fails=%ld backend=%s hw_avx512=%d elapsed_ms=%.1f\n",
-			checks, fuzzops, fails, udec_backend_name(eff), usedHwAvx512 ? 1 : 0, totalMs);
+		std::printf("checks=%ld fuzzops=%ld fails=%ld backend=%s hw_avx512=%d hw_avx2=%d elapsed_ms=%.1f\n",
+			checks, fuzzops, fails, udec_backend_name(eff), usedHwAvx512 ? 1 : 0, ci.usable_avx2 ? 1 : 0, totalMs);
 		std::printf("TRANSCRIPT_SHA256=%s\n", transcriptSha.c_str());
 		std::printf("BATCH_SHA256=%s\n", batchHash.c_str());
 		std::printf("ASYM_SHA256=%s\n", asymHash.c_str());
@@ -2232,6 +2234,113 @@ int main(int argc, char** argv)
 		if (hok) ++checks; else ++fails;
 		if (!quietHash) std::printf("  [%s] P0/P1 hardening regression checks\n", hok ? "PASS" : "FAIL");
 	}
+		// Commit B regression checks: castTo, fma, sqrt, roundTo, double/float bridge,
+	// UMatrix C FILE* binary checkpoint I/O (round-trip + corruption rejection), and AVX2/NEON parity.
+	{
+		bool bok = true;
+		UDecimalQuantizationStatus st{};
+		const UDecimal<2, 2> x("12.3456");
+		const UDecimal<4, 4> xw = x.castTo<4, 4>(st);
+		bok = bok && st.exact() && (xw == UDecimal<4, 4>("12.3456"));
+		const UDecimal<2, 1> xn = x.castTo<2, 1>(st);
+		bok = bok && st.rounded && !st.saturated && (xn == UDecimal<2, 1>("12.35"));
+		bok = bok && (UDecimal<2, 2>("1.2250").castTo<2, 1>() == UDecimal<2, 1>("1.22"));
+		bok = bok && (UDecimal<2, 2>("1.2350").castTo<2, 1>() == UDecimal<2, 1>("1.24"));
+		const UDecimal<1, 1> xsat = UDecimal<2, 2>("1234.56").castTo<1, 1>(st);
+		bok = bok && st.saturated && (xsat == UDecimal<1, 1>("99.99"));
+
+		// Exact fused multiply-add: 99.99*99.99 - 9997.0001 = 1.0000 (naive mul saturates!).
+		const UDecimal<2, 2> fc = UDecimal<2, 2>::fma(UDecimal<2, 2>("1.0005"), UDecimal<2, 2>("1.0005"), UDecimal<2, 2>("0.0000"));
+		const UDecimal<2, 2> fSatAvoid = UDecimal<2, 2>::fma(UDecimal<2, 2>("99.99"), UDecimal<2, 2>("99.99"), UDecimal<2, 2>("-9997.0001"));
+		bok = bok && (fSatAvoid == UDecimal<2, 2>("1.0000")) && (fc == UDecimal<2, 2>("1.0010"));
+
+		// Exact RNE sqrt.
+		bok = bok && (UDecimal<2, 2>("0.0000").sqrt() == UDecimal<2, 2>("0.0000"));
+		bok = bok && (UDecimal<2, 2>("-4.0000").sqrt() == UDecimal<2, 2>("0.0000"));
+		bok = bok && (UDecimal<2, 2>("4.0000").sqrt() == UDecimal<2, 2>("2.0000"));
+		bok = bok && (UDecimal<2, 2>("0.2500").sqrt() == UDecimal<2, 2>("0.5000"));
+		bok = bok && (UDecimal<2, 2>("2.0000").sqrt() == UDecimal<2, 2>("1.4142"));
+		bok = bok && (UDecimal<2, 2>("9999.9999").sqrt() == UDecimal<2, 2>("100.0000"));
+		bok = bok && (UDecimal<2, 4>("2.00000000").sqrt() == UDecimal<2, 4>("1.41421356"));
+
+		// Exact RNE roundTo (even & odd fractional decimal digit counts).
+		bok = bok && (UDecimal<2, 2>("12.3450").roundTo(2) == UDecimal<2, 2>("12.3400"));
+		bok = bok && (UDecimal<2, 2>("12.3550").roundTo(2) == UDecimal<2, 2>("12.3600"));
+		bok = bok && (UDecimal<2, 2>("12.3450").roundTo(1) == UDecimal<2, 2>("12.3000"));
+		bok = bok && (UDecimal<2, 2>("12.3500").roundTo(1) == UDecimal<2, 2>("12.4000"));
+		bok = bok && (UDecimal<2, 2>("12.5000").roundTo(0) == UDecimal<2, 2>("12.0000"));
+		bok = bok && (UDecimal<2, 2>("13.5000").roundTo(0) == UDecimal<2, 2>("14.0000"));
+
+		// Explicit double / float conversion bridge.
+		const UDecimal<2, 2> fd = UDecimal<2, 2>::fromDouble(-42.125, st);
+		bok = bok && (fd == UDecimal<2, 2>("-42.1250")) && (fd.toDouble() == -42.125);
+		const UDecimal<2, 2> ff = UDecimal<2, 2>::fromFloat(3.5f, st);
+		bok = bok && (ff == UDecimal<2, 2>("3.5000")) && (ff.toFloat() == 3.5f);
+		const UDecimal<2, 2> finf = UDecimal<2, 2>::fromDouble(std::numeric_limits<double>::infinity(), st);
+		bok = bok && st.saturated && (finf == UDecimal<2, 2>("9999.9999"));
+		const UDecimal<2, 2> fnan = UDecimal<2, 2>::fromDouble(std::numeric_limits<double>::quiet_NaN(), st);
+		bok = bok && (fnan == UDecimal<2, 2>("0.0000"));
+
+		// UMatrix C FILE* binary checkpoint save/load + FNV-1a corruption rejection.
+		const char* ckPath = "udec_test_ckpt.umat";
+		UMatrix<2, 2> src(3, 4);
+		for (size_t r = 0; r < 3; ++r)
+			for (size_t c = 0; c < 4; ++c)
+				src(r, c) = UDecimal<2, 2>::fromDouble(static_cast<double>(r * 10 + c) * 0.25 - 1.5);
+		UMatrix<2, 2> dst;
+		bok = bok && src.saveBinary(ckPath) && dst.loadBinary(ckPath) && (dst == src);
+		FILE* cfp = std::fopen(ckPath, "r+b");
+		if (cfp != nullptr)
+		{
+			std::fseek(cfp, -1, SEEK_END);
+			int byte = std::fgetc(cfp);
+			std::fseek(cfp, -1, SEEK_END);
+			std::fputc(byte ^ 0x55, cfp);
+			std::fclose(cfp);
+		}
+		UMatrix<2, 2> bad;
+		bok = bok && !bad.loadBinary(ckPath);
+		std::remove(ckPath);
+
+		// AVX2 batch parity against Scalar when available.
+		const UDecBackend prevB = udec_get_backend();
+		const size_t bn = 37;
+		std::vector<UDecimal<2, 2>> ba(bn), bb(bn), oSc(bn), oAlt(bn);
+		for (size_t i = 0; i < bn; ++i)
+		{
+			ba[i] = UDecimal<2, 2>::fromDouble(static_cast<double>(static_cast<int>(i) - 18) * 1.25);
+			bb[i] = UDecimal<2, 2>::fromDouble(static_cast<double>(static_cast<int>(i % 9) - 4) * 0.5 + 0.125);
+		}
+		udec_set_backend(UDecBackend::Scalar);
+		udec2_add_batch(ba.data(), bb.data(), oSc.data(), bn);
+		if (udec_avx2_compiled_in() && udec_cpu_has_avx2())
+		{
+			udec_set_backend(UDecBackend::Avx2);
+			udec2_add_batch(ba.data(), bb.data(), oAlt.data(), bn);
+			for (size_t i = 0; i < bn; ++i) if (oAlt[i] != oSc[i]) bok = false;
+			udec_set_backend(UDecBackend::Scalar);
+			udec2_mul_batch(ba.data(), bb.data(), oSc.data(), bn);
+			udec_set_backend(UDecBackend::Avx2);
+			udec2_mul_batch(ba.data(), bb.data(), oAlt.data(), bn);
+			for (size_t i = 0; i < bn; ++i) if (oAlt[i] != oSc[i]) bok = false;
+			udec_set_backend(UDecBackend::Scalar);
+			udec2_sub_batch(ba.data(), bb.data(), oSc.data(), bn);
+			udec_set_backend(UDecBackend::Avx2);
+			udec2_sub_batch(ba.data(), bb.data(), oAlt.data(), bn);
+			for (size_t i = 0; i < bn; ++i) if (oAlt[i] != oSc[i]) bok = false;
+			int64_t tSc[16]{}, tAv[16]{};
+			udec_set_backend(UDecBackend::Scalar);
+			udec2_mul_ticks64_chunk16(ba.data(), bb.data(), tSc, 16);
+			udec_set_backend(UDecBackend::Avx2);
+			udec2_mul_ticks64_chunk16(ba.data(), bb.data(), tAv, 16);
+			for (size_t i = 0; i < 16; ++i) if (tAv[i] != tSc[i]) bok = false;
+		}
+		udec_set_backend(prevB);
+
+		if (bok) ++checks; else ++fails;
+		if (!quietHash) std::printf("  [%s] Commit B checks (castTo, fma, sqrt, roundTo, double/float, save/loadBinary, AVX2)\n", bok ? "PASS" : "FAIL");
+	}
 	return fails ? 1 : 0;
+
 
 }

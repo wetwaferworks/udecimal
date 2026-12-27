@@ -193,6 +193,39 @@ static __global__ void umatrix_matmul_kernel(
 	}
 }
 
+
+// 16x16 __shared__ tiled matrix multiply preserving exact sequential k accumulation order.
+template <size_t L, size_t R, int TILE = 16>
+static __global__ void umatrix_matmul_tiled_kernel(
+	const UDecimal<L, R>* a, const UDecimal<L, R>* b, UDecimal<L, R>* c,
+	size_t rows, size_t inner, size_t cols)
+{
+	static_assert(L + R <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires L + R <= UDEC_STACK_LIMIT_TOTAL");
+	__shared__ UDecimal<L, R> As[TILE][TILE];
+	__shared__ UDecimal<L, R> Bs[TILE][TILE];
+	const size_t row = static_cast<size_t>(blockIdx.y) * TILE + threadIdx.y;
+	const size_t col = static_cast<size_t>(blockIdx.x) * TILE + threadIdx.x;
+	UDecimal<L, R> acc{};
+	const size_t numTiles = (inner + static_cast<size_t>(TILE) - 1) / static_cast<size_t>(TILE);
+	for (size_t t = 0; t < numTiles; ++t)
+	{
+		const size_t aCol = t * static_cast<size_t>(TILE) + threadIdx.x;
+		const size_t bRow = t * static_cast<size_t>(TILE) + threadIdx.y;
+		As[threadIdx.y][threadIdx.x] = (row < rows && aCol < inner) ? a[row * inner + aCol] : UDecimal<L, R>{};
+		Bs[threadIdx.y][threadIdx.x] = (bRow < inner && col < cols) ? b[bRow * cols + col] : UDecimal<L, R>{};
+		__syncthreads();
+		const size_t kBase = t * static_cast<size_t>(TILE);
+		const size_t kEnd = ((inner - kBase) < static_cast<size_t>(TILE)) ? (inner - kBase) : static_cast<size_t>(TILE);
+		for (size_t k = 0; k < kEnd; ++k)
+		{
+			const UDecimal<L, R> aik = As[threadIdx.y][k];
+			if (!aik.isZero()) acc += aik * Bs[k][threadIdx.x];
+		}
+		__syncthreads();
+	}
+	if (row < rows && col < cols) c[row * cols + col] = acc;
+}
+
 // ---------- Zero-Loss Widening, DivRem & Wide-Accumulator UMatrix Kernels ----------
 
 template <size_t L, size_t R>

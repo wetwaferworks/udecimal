@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GCC Release (AVX-512/AVX2 runtime-gated)
+            cc: gcc
+            cxx: g++
+            extra_flags: "-O2 -Wall -Wextra -Wpedantic"
+            sanitizer: ""
+          - name: Clang Release (AVX-512/AVX2 runtime-gated)
+            cc: clang
+            cxx: clang++
+            extra_flags: "-O2 -Wall -Wextra -Wpedantic"
+            sanitizer: ""
+          - name: GCC ASan+UBSan
+            cc: gcc
+            cxx: g++
+            extra_flags: "-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"
+            sanitizer: "asan_ubsan"
+          - name: GCC TSan
+            cc: gcc
+            cxx: g++
+            extra_flags: "-O1 -g -fsanitize=thread -fno-omit-frame-pointer"
+            sanitizer: "tsan"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_C_COMPILER=${{ matrix.cc }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DCMAKE_CXX_FLAGS="${{ matrix.extra_flags }}"
+          -DUDEC_CUDA=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test (ctest)
+        if: matrix.sanitizer == ''
+        run: ctest --test-dir build --output-on-failure
+      - name: Test ASan+UBSan
+        if: matrix.sanitizer == 'asan_ubsan'
+        run: |
+          ./build/udecimal_test_odr
+          ./build/udecimal_test_parser_fuzz
+          ./build/udecimal_battery --quiet-hash --avx512-count 10000 --test-large-n
+      - name: Test TSan
+        if: matrix.sanitizer == 'tsan'
+        run: ./build/udecimal_test_tsan
+
+  windows:
+    name: Windows (${{ matrix.name }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: MSVC Release
+            preset: ""
+            generator: "Visual Studio 17 2022"
+            config: Release
+          - name: MinGW GCC Release
+            preset: ""
+            generator: "Ninja"
+            config: Release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup MSYS2 MinGW
+        if: contains(matrix.name, 'MinGW')
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+      - name: Configure & Build (MSVC)
+        if: contains(matrix.name, 'MSVC')
+        run: |
+          cmake -S . -B build -G "${{ matrix.generator }}" -DUDEC_CUDA=OFF
+          cmake --build build --config ${{ matrix.config }} --parallel
+          ctest --test-dir build -C ${{ matrix.config }} --output-on-failure
+      - name: Configure & Build (MinGW)
+        if: contains(matrix.name, 'MinGW')
+        shell: msys2 {0}
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUDEC_CUDA=OFF
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure

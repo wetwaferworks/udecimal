@@ -30,6 +30,8 @@
 #include "UDecimal.h"
 
 #include <cstddef>
+#include <cstdio>
+#include <cstring>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -681,6 +683,101 @@ public:
 			UDecimalQuantizationStatus st = data_[i].applyExactUpdate(deltas[i], residuals[i]);
 			if (statuses != nullptr) (*statuses)[i] = st;
 		}
+	}
+#endif  // __CUDA_ARCH__
+
+#ifndef __CUDA_ARCH__
+	// ---------- Versioned C FILE* binary checkpoint I/O with 64-bit FNV-1a checksum ----------
+	static constexpr uint64_t fnv1a64(const uint8_t* bytes, size_t len) noexcept
+	{
+		uint64_t h = 14695981039346656037ULL;
+		for (size_t i = 0; i < len; ++i)
+		{
+			h ^= static_cast<uint64_t>(bytes[i]);
+			h *= 1099511628211ULL;
+		}
+		return h;
+	}
+
+	[[nodiscard]] bool saveBinary(const char* path) const noexcept
+	{
+		if (path == nullptr) return false;
+		FILE* fp = std::fopen(path, "wb");
+		if (fp == nullptr) return false;
+		const uint8_t magic[4] = { 'U', 'M', 'A', 'T' };
+		const uint32_t version = 1u;
+		const uint64_t hdrL = static_cast<uint64_t>(L);
+		const uint64_t hdrR = static_cast<uint64_t>(R);
+		const uint64_t hdrRows = static_cast<uint64_t>(rows_);
+		const uint64_t hdrCols = static_cast<uint64_t>(cols_);
+		const size_t payloadBytes = data_.size() * sizeof(Scalar);
+		const uint8_t* raw = data_.empty() ? nullptr : reinterpret_cast<const uint8_t*>(data_.data());
+		const uint64_t checksum = (payloadBytes > 0 && raw != nullptr) ? fnv1a64(raw, payloadBytes) : 14695981039346656037ULL;
+		bool ok =
+			(std::fwrite(magic, 1, 4, fp) == 4) &&
+			(std::fwrite(&version, sizeof(version), 1, fp) == 1) &&
+			(std::fwrite(&hdrL, sizeof(hdrL), 1, fp) == 1) &&
+			(std::fwrite(&hdrR, sizeof(hdrR), 1, fp) == 1) &&
+			(std::fwrite(&hdrRows, sizeof(hdrRows), 1, fp) == 1) &&
+			(std::fwrite(&hdrCols, sizeof(hdrCols), 1, fp) == 1) &&
+			(std::fwrite(&checksum, sizeof(checksum), 1, fp) == 1) &&
+			(payloadBytes == 0 || std::fwrite(raw, 1, payloadBytes, fp) == payloadBytes);
+		if (std::fclose(fp) != 0) ok = false;
+		return ok;
+	}
+
+	[[nodiscard]] bool loadBinary(const char* path)
+	{
+		if (path == nullptr) return false;
+		FILE* fp = std::fopen(path, "rb");
+		if (fp == nullptr) return false;
+		uint8_t magic[4]{};
+		uint32_t version = 0u;
+		uint64_t hdrL = 0, hdrR = 0, hdrRows = 0, hdrCols = 0, expectedSum = 0;
+		const bool hdrOk =
+			(std::fread(magic, 1, 4, fp) == 4) &&
+			(magic[0] == 'U' && magic[1] == 'M' && magic[2] == 'A' && magic[3] == 'T') &&
+			(std::fread(&version, sizeof(version), 1, fp) == 1) && (version == 1u) &&
+			(std::fread(&hdrL, sizeof(hdrL), 1, fp) == 1) && (hdrL == static_cast<uint64_t>(L)) &&
+			(std::fread(&hdrR, sizeof(hdrR), 1, fp) == 1) && (hdrR == static_cast<uint64_t>(R)) &&
+			(std::fread(&hdrRows, sizeof(hdrRows), 1, fp) == 1) &&
+			(std::fread(&hdrCols, sizeof(hdrCols), 1, fp) == 1) &&
+			(std::fread(&expectedSum, sizeof(expectedSum), 1, fp) == 1);
+		if (!hdrOk) { std::fclose(fp); return false; }
+		if (hdrRows > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+			hdrCols > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+		{
+			std::fclose(fp);
+			return false;
+		}
+		const size_t newRows = static_cast<size_t>(hdrRows);
+		const size_t newCols = static_cast<size_t>(hdrCols);
+		size_t count = 0;
+		try { count = checkedProduct(newRows, newCols); }
+		catch (const std::length_error&) { std::fclose(fp); return false; }
+		if (sizeof(Scalar) > 0 && count > std::numeric_limits<size_t>::max() / sizeof(Scalar))
+		{
+			std::fclose(fp);
+			return false;
+		}
+		const size_t payloadBytes = count * sizeof(Scalar);
+		std::vector<Scalar> next(count);
+		uint8_t* raw = next.empty() ? nullptr : reinterpret_cast<uint8_t*>(next.data());
+		if (payloadBytes > 0 && std::fread(raw, 1, payloadBytes, fp) != payloadBytes)
+		{
+			std::fclose(fp);
+			return false;
+		}
+		uint8_t extra = 0;
+		const bool exactEof = (std::fread(&extra, 1, 1, fp) == 0) && (std::feof(fp) != 0);
+		std::fclose(fp);
+		if (!exactEof) return false;
+		const uint64_t actualSum = (payloadBytes > 0 && raw != nullptr) ? fnv1a64(raw, payloadBytes) : 14695981039346656037ULL;
+		if (actualSum != expectedSum) return false;
+		rows_ = newRows;
+		cols_ = newCols;
+		data_.swap(next);
+		return true;
 	}
 #endif  // __CUDA_ARCH__
 };

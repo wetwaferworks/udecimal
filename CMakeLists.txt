@@ -1,16 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(UDecimal
-    VERSION 1.0.0
-    DESCRIPTION "Compact base-100 rolling fixed-point decimal with optional exact rational, AVX-512, and CUDA backends"
+    VERSION 1.1.0
+    DESCRIPTION "Compact base-100 rolling fixed-point C/C++ decimal library with exact rational, AVX-512, AVX2, NEON, and CUDA backends"
     LANGUAGES CXX
 )
 
-# Acceleration backends enabled by default (with runtime CPUID+XGETBV scalar fallback
-# on x86-64 CPUs without AVX-512, and graceful CPU fallback if CUDA is unavailable).
 option(UDEC_AVX512 "Enable AVX-512 inline-asm / intrinsics backend for UDecimal<2, 2>" ON)
+option(UDEC_AVX2   "Enable AVX2 8-wide runtime-gated backend for UDecimal<2, 2>" ON)
 option(UDEC_CUDA   "Enable CUDA kernels and GPU parity harness" ON)
-option(UDEC_BUILD_TESTS "Build udecimal_battery and udecimal_captcha_demo executables" ON)
+option(UDEC_BUILD_TESTS "Build pure C/C++ test batteries and demos" ON)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,37 +23,41 @@ target_include_directories(udecimal INTERFACE
     $<INSTALL_INTERFACE:include>
 )
 
-if(UDEC_AVX512 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-    target_compile_definitions(udecimal INTERFACE UDEC_ENABLE_AVX512=1)
-    if(MSVC)
-        # Intentionally do NOT pass global /arch:AVX512: MSVC emits _mm512 intrinsics
-        # inside __declspec(noinline) runtime-gated kernels without allowing EVEX codegen
-        # in caller code, so binaries run safely on non-AVX-512 CPUs (no 0xC000001D crash).
-        message(STATUS "UDecimal: AVX-512 ENABLED (MSVC x64 _mm512 intrinsics, no global /arch:AVX512, runtime CPUID+XGETBV gated)")
-    else()
-        message(STATUS "UDecimal: AVX-512 ENABLED (x86-64 AT&T inline asm ZMM, runtime CPUID+XGETBV gated)")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    if(UDEC_AVX512)
+        target_compile_definitions(udecimal INTERFACE UDEC_ENABLE_AVX512=1)
+        message(STATUS "UDecimal: AVX-512 ENABLED (runtime CPUID+XGETBV gated, no global /arch:AVX512)")
     endif()
-elseif(UDEC_AVX512)
-    message(STATUS "UDecimal: AVX-512 requested, but target '${CMAKE_SYSTEM_PROCESSOR}' (${CMAKE_SIZEOF_VOID_P}-byte ptr) is not x86-64 - using portable scalar C++")
+    if(UDEC_AVX2)
+        target_compile_definitions(udecimal INTERFACE UDEC_ENABLE_AVX2=1)
+        message(STATUS "UDecimal: AVX2 ENABLED (runtime CPUID+XGETBV gated, no global /arch:AVX2)")
+    endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|ARM64|arm64)$")
+    message(STATUS "UDecimal: ARM64 NEON ENABLED (4-wide <arm_neon.h>)")
 else()
-    message(STATUS "UDecimal: AVX-512 OFF (portable scalar C++ backend)")
+    message(STATUS "UDecimal: Portable scalar C/C++ backend")
 endif()
 
-if(UDEC_BUILD_TESTS)
-    add_executable(udecimal_battery src/udecimal_battery.cpp)
-    target_link_libraries(udecimal_battery PRIVATE udecimal)
-    if(MSVC)
-        target_compile_options(udecimal_battery PRIVATE /W4 /EHsc)
-    else()
-        target_compile_options(udecimal_battery PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
+find_package(Threads QUIET)
 
-    add_executable(udecimal_captcha_demo src/udecimal_captcha_demo.cpp)
-    target_link_libraries(udecimal_captcha_demo PRIVATE udecimal)
-    if(MSVC)
-        target_compile_options(udecimal_captcha_demo PRIVATE /W4 /EHsc)
-    else()
-        target_compile_options(udecimal_captcha_demo PRIVATE -Wall -Wextra -Wpedantic)
+if(UDEC_BUILD_TESTS)
+    function(udec_add_cpp_exe target_name)
+        add_executable(${target_name} ${ARGN})
+        target_link_libraries(${target_name} PRIVATE udecimal)
+        if(MSVC)
+            target_compile_options(${target_name} PRIVATE /W4 /EHsc)
+        else()
+            target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+    endfunction()
+
+    udec_add_cpp_exe(udecimal_battery src/udecimal_battery.cpp)
+    udec_add_cpp_exe(udecimal_captcha_demo src/udecimal_captcha_demo.cpp)
+    udec_add_cpp_exe(udecimal_test_odr tests/test_odr_a.cpp tests/test_odr_b.cpp)
+    udec_add_cpp_exe(udecimal_test_parser_fuzz tests/test_parser_fuzz.cpp)
+    udec_add_cpp_exe(udecimal_test_tsan tests/test_tsan_concurrency.cpp)
+    if(Threads_FOUND)
+        target_link_libraries(udecimal_test_tsan PRIVATE Threads::Threads)
     endif()
 endif()
 
@@ -92,13 +95,15 @@ if(PROJECT_IS_TOP_LEVEL)
     if(UDEC_BUILD_TESTS)
         add_test(NAME udecimal_battery COMMAND udecimal_battery --quiet-hash)
         add_test(NAME udecimal_large_n_stack COMMAND udecimal_battery --test-large-n --quiet-hash)
+        add_test(NAME udecimal_test_odr COMMAND udecimal_test_odr)
+        add_test(NAME udecimal_test_parser_fuzz COMMAND udecimal_test_parser_fuzz)
+        add_test(NAME udecimal_test_tsan COMMAND udecimal_test_tsan)
     endif()
     if(UDEC_CUDA_ACTIVE)
         add_test(NAME udecimal_cuda_parity COMMAND udecimal_cuda_parity)
     endif()
 endif()
 
-# ---------- Install & CMake Package Config Export ----------
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -111,7 +116,10 @@ install(EXPORT UDecimalTargets
 )
 
 set(_udec_cfg_in "${CMAKE_CURRENT_BINARY_DIR}/UDecimalConfig.cmake.in")
-file(WRITE "${_udec_cfg_in}" "@PACKAGE_INIT@\ninclude(\"${CMAKE_CURRENT_LIST_DIR}/UDecimalTargets.cmake\")\ncheck_required_components(UDecimal)\n")
+file(WRITE "${_udec_cfg_in}" "@PACKAGE_INIT@
+include(\"${CMAKE_CURRENT_LIST_DIR}/UDecimalTargets.cmake\")
+check_required_components(UDecimal)
+")
 configure_package_config_file(
     "${_udec_cfg_in}"
     "${CMAKE_CURRENT_BINARY_DIR}/UDecimalConfig.cmake"

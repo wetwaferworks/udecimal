@@ -62,6 +62,7 @@
 
 #if !defined(__CUDA_ARCH__)
 #include <atomic>
+#include <cmath>
 #include <istream>
 #include <ostream>
 #include <stdexcept>
@@ -70,9 +71,14 @@
 #include <vector>
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
 #  include <intrin.h>
-#  if defined(UDEC_ENABLE_AVX512)
+#endif
+#if (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2)) && (defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64))
+#  if !defined(__CUDA_ARCH__)
 #    include <immintrin.h>
 #  endif
+#endif
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDA_ARCH__)
+#  include <arm_neon.h>
 #endif
 #endif
 
@@ -1295,6 +1301,510 @@ public:
 #endif
 	}
 
+	// ---------- Direct cross-width conversion (lossless widen or exact RNE narrow + sat) ----------
+	template <size_t L2, size_t R2>
+	[[nodiscard]] UDEC_HD UDecimal<L2, R2> castTo(QuantizationStatus* status = nullptr) const noexcept
+	{
+		QuantizationStatus st{};
+		UDecimal<L2, R2> out;
+		if constexpr (L2 >= L && R2 >= R)
+		{
+			out = widen<L2, R2>();
+		}
+		else
+		{
+			bool ovf = false;
+			const size_t copyL = (L < L2) ? L : L2;
+			for (size_t k = 0; k < copyL; ++k)
+				out.setLeftPair(L2 - 1 - k, left[L - 1 - k]);
+			if constexpr (L > L2)
+			{
+				for (size_t k = 0; k < L - L2; ++k)
+					if (left[k] != 0) ovf = true;
+			}
+			const size_t copyR = (R < R2) ? R : R2;
+			for (size_t k = 0; k < copyR; ++k)
+				out.setRightPair(k, right[k]);
+			bool discardedAny = false;
+			bool up = false;
+			if constexpr (R > R2)
+			{
+				const uint8_t guard = right[R2];
+				bool sticky = false;
+				for (size_t k = R2 + 1; k < R; ++k)
+					if (right[k] != 0) { sticky = true; break; }
+				discardedAny = (guard != 0u) || sticky;
+				if (guard > 50u) up = true;
+				else if (guard == 50u)
+				{
+					const uint8_t lsb = (R2 > 0) ? out.rightPair(R2 - 1) : out.leftPair(L2 - 1);
+					if (sticky || (lsb % 2u != 0u)) up = true;
+				}
+			}
+			if (up && !ovf)
+			{
+				uint8_t carry = 1u;
+				for (size_t k = R2; k-- > 0 && carry != 0u;)
+				{
+					const uint8_t s = static_cast<uint8_t>(out.rightPair(k) + carry);
+					if (s >= 100u) { out.setRightPair(k, 0u); carry = 1u; }
+					else { out.setRightPair(k, s); carry = 0u; }
+				}
+				for (size_t k = L2; k-- > 0 && carry != 0u;)
+				{
+					const uint8_t s = static_cast<uint8_t>(out.leftPair(k) + carry);
+					if (s >= 100u) { out.setLeftPair(k, 0u); carry = 1u; }
+					else { out.setLeftPair(k, s); carry = 0u; }
+				}
+				if (carry != 0u) ovf = true;
+			}
+			if (ovf)
+			{
+				for (size_t k = 0; k < L2; ++k) out.setLeftPair(k, 99u);
+				for (size_t k = 0; k < R2; ++k) out.setRightPair(k, 99u);
+				st.saturated = true;
+			}
+			out.setSignRaw(bSign);
+			st.rounded = discardedAny;
+			st.underflow = (!isZeroMag() && out.isZeroMag());
+		}
+		if (status != nullptr) *status = st;
+		return out;
+	}
+
+	template <size_t L2, size_t R2>
+	[[nodiscard]] UDEC_HD UDecimal<L2, R2> castTo(QuantizationStatus& status) const noexcept
+	{
+		return castTo<L2, R2>(&status);
+	}
+
+	// ---------- Exact fused multiply-add: single RNE round at the end ----------
+	[[nodiscard]] UDEC_HD static UDecimal fma(
+		const UDecimal& a, const UDecimal& b, const UDecimal& c,
+		QuantizationStatus* status = nullptr) noexcept(USE_STACK_SCRATCH)
+	{
+		const UDecimal<2 * L, 2 * R> p = a.mulWide(b);
+		const UDecimal<2 * L, 2 * R> cw = c.template widen<2 * L, 2 * R>();
+		const UDecimal<2 * L + 1, 2 * R> exactSum = p.addWide(cw);
+		return exactSum.template castTo<L, R>(status);
+	}
+
+	// ---------- Exact RNE rounding to fracDigits fractional decimal digits ----------
+	[[nodiscard]] UDEC_HD UDecimal roundTo(size_t fracDigits) const noexcept
+	{
+		const size_t maxFrac = 2 * R;
+		if (fracDigits >= maxFrac || isZeroMag()) return *this;
+		UDecimal out = *this;
+		const size_t keepPairs = fracDigits / 2;
+		const bool keepTens = ((fracDigits & 1u) != 0u);
+		bool up = false;
+		bool sticky = false;
+		if (keepTens)
+		{
+			// Keep tens digit of right[keepPairs]; round on ones digit + tail pairs.
+			const uint8_t cur = out.right[keepPairs];
+			const uint8_t kept = static_cast<uint8_t>(cur / 10u);
+			const uint8_t guard = static_cast<uint8_t>(cur % 10u);
+			for (size_t i = keepPairs + 1; i < R; ++i)
+				if (out.right[i] != 0u) { sticky = true; break; }
+			if (guard > 5u) up = true;
+			else if (guard == 5u && (sticky || ((kept & 1u) != 0u))) up = true;
+			out.right[keepPairs] = static_cast<uint8_t>(kept * 10u);
+			for (size_t i = keepPairs + 1; i < R; ++i) out.right[i] = 0u;
+			if (up)
+			{
+				uint8_t carry = 10u;
+				uint8_t s = static_cast<uint8_t>(out.right[keepPairs] + carry);
+				if (s >= 100u) { out.right[keepPairs] = 0u; carry = 1u; }
+				else { out.right[keepPairs] = s; carry = 0u; }
+				for (size_t i = keepPairs; i-- > 0 && carry != 0u;)
+				{
+					uint8_t sv = static_cast<uint8_t>(out.right[i] + carry);
+					if (sv >= 100u) { out.right[i] = 0u; carry = 1u; }
+					else { out.right[i] = sv; carry = 0u; }
+				}
+				for (size_t i = L; i-- > 0 && carry != 0u;)
+				{
+					uint8_t sv = static_cast<uint8_t>(out.left[i] + carry);
+					if (sv >= 100u) { out.left[i] = 0u; carry = 1u; }
+					else { out.left[i] = sv; carry = 0u; }
+				}
+				if (carry != 0u) out.setMaxMag();
+			}
+		}
+		else
+		{
+			const uint8_t guard = out.right[keepPairs];
+			for (size_t i = keepPairs + 1; i < R; ++i)
+				if (out.right[i] != 0u) { sticky = true; break; }
+			const uint8_t lsb = (keepPairs > 0) ? out.right[keepPairs - 1] : out.left[L - 1];
+			if (guard > 50u) up = true;
+			else if (guard == 50u && (sticky || ((lsb & 1u) != 0u))) up = true;
+			for (size_t i = keepPairs; i < R; ++i) out.right[i] = 0u;
+			if (up)
+			{
+				uint8_t carry = 1u;
+				for (size_t i = keepPairs; i-- > 0 && carry != 0u;)
+				{
+					uint8_t sv = static_cast<uint8_t>(out.right[i] + carry);
+					if (sv >= 100u) { out.right[i] = 0u; carry = 1u; }
+					else { out.right[i] = sv; carry = 0u; }
+				}
+				for (size_t i = L; i-- > 0 && carry != 0u;)
+				{
+					uint8_t sv = static_cast<uint8_t>(out.left[i] + carry);
+					if (sv >= 100u) { out.left[i] = 0u; carry = 1u; }
+					else { out.left[i] = sv; carry = 0u; }
+				}
+				if (carry != 0u) out.setMaxMag();
+			}
+		}
+		if (out.isZeroMag()) out.bSign = false;
+		return out;
+	}
+
+	// ---------- Exact RNE base-100 digit-by-digit square root (negative/zero -> 0) ----------
+	[[nodiscard]] UDEC_HD UDecimal sqrt() const noexcept(USE_STACK_SCRATCH)
+	{
+		if (isZeroMag() || bSign) return UDecimal();
+#ifdef __CUDA_ARCH__
+		static_assert(USE_STACK_SCRATCH, "UDecimal device sqrt requires L + R <= UDEC_STACK_LIMIT_TOTAL");
+		return sqrtImpl(std::true_type());
+#else
+		return sqrtImpl(std::integral_constant<bool, USE_STACK_SCRATCH>());
+#endif
+	}
+
+	// ---------- Explicit double / float conversion bridge (host & device safe) ----------
+	[[nodiscard]] UDEC_HD double toDouble() const noexcept
+	{
+		double mag = 0.0;
+		for (size_t i = 0; i < L; ++i) mag = mag * 100.0 + static_cast<double>(left[i]);
+		double frac = 0.0;
+		for (size_t i = R; i-- > 0;) frac = (frac + static_cast<double>(right[i])) * 0.01;
+		mag += frac;
+		return (bSign && mag != 0.0) ? -mag : mag;
+	}
+
+	[[nodiscard]] UDEC_HD float toFloat() const noexcept
+	{
+		return static_cast<float>(toDouble());
+	}
+
+	[[nodiscard]] UDEC_HD static UDecimal fromDouble(
+		double v, QuantizationStatus* status = nullptr) noexcept
+	{
+		QuantizationStatus st{};
+		UDecimal out;
+		if (!std::isfinite(v))
+		{
+			if (std::isinf(v))
+			{
+				out.setMaxMag();
+				out.setSignRaw(v < 0.0);
+				st.saturated = true;
+			}
+			else
+			{
+				st.rounded = true;
+			}
+			if (status != nullptr) *status = st;
+			return out;
+		}
+		if (v == 0.0)
+		{
+			if (status != nullptr) *status = st;
+			return out;
+		}
+		const bool neg = (v < 0.0);
+		double a = neg ? -v : v;
+		double intPart = std::floor(a);
+		double fracPart = a - intPart;
+		// Check overflow against 100^L - 1.
+		double maxInt = 1.0;
+		for (size_t i = 0; i < L; ++i) maxInt *= 100.0;
+		if (intPart >= maxInt)
+		{
+			out.setMaxMag();
+			out.setSignRaw(neg);
+			st.saturated = true;
+			if (status != nullptr) *status = st;
+			return out;
+		}
+		// Extract integer base-100 pairs from LSB to MSB.
+		double tmpInt = intPart;
+		for (size_t i = L; i-- > 0;)
+		{
+			const double q = std::floor(tmpInt * 0.01);
+			const double rem = tmpInt - q * 100.0;
+			int pv = static_cast<int>(rem + 0.5);
+			if (pv < 0) pv = 0;
+			if (pv > 99) pv = 99;
+			out.left[i] = static_cast<uint8_t>(pv);
+			tmpInt = q;
+		}
+		// Extract fractional base-100 pairs from MSB to LSB.
+		double remFrac = fracPart;
+		for (size_t i = 0; i < R; ++i)
+		{
+			remFrac *= 100.0;
+			double d = std::floor(remFrac);
+			if (d < 0.0) d = 0.0;
+			if (d > 99.0) d = 99.0;
+			out.right[i] = static_cast<uint8_t>(static_cast<int>(d));
+			remFrac -= d;
+		}
+		// RNE on remaining fraction in [0, 1).
+		bool up = false;
+		if (remFrac > 0.5) up = true;
+		else if (remFrac == 0.5)
+		{
+			const uint8_t lsb = (R > 0) ? out.right[R - 1] : out.left[L - 1];
+			if ((lsb & 1u) != 0u) up = true;
+		}
+		if (remFrac != 0.0) st.rounded = true;
+		if (up)
+		{
+			uint8_t carry = 1u;
+			for (size_t i = R; i-- > 0 && carry != 0u;)
+			{
+				uint8_t s = static_cast<uint8_t>(out.right[i] + carry);
+				if (s >= 100u) { out.right[i] = 0u; carry = 1u; }
+				else { out.right[i] = s; carry = 0u; }
+			}
+			for (size_t i = L; i-- > 0 && carry != 0u;)
+			{
+				uint8_t s = static_cast<uint8_t>(out.left[i] + carry);
+				if (s >= 100u) { out.left[i] = 0u; carry = 1u; }
+				else { out.left[i] = s; carry = 0u; }
+			}
+			if (carry != 0u)
+			{
+				out.setMaxMag();
+				st.saturated = true;
+			}
+		}
+		out.setSignRaw(neg);
+		if (out.isZeroMag()) st.underflow = true;
+		if (status != nullptr) *status = st;
+		return out;
+	}
+
+	[[nodiscard]] UDEC_HD static UDecimal fromDouble(
+		double v, QuantizationStatus& status) noexcept
+	{
+		return fromDouble(v, &status);
+	}
+
+	[[nodiscard]] UDEC_HD static UDecimal fromFloat(
+		float v, QuantizationStatus* status = nullptr) noexcept
+	{
+		return fromDouble(static_cast<double>(v), status);
+	}
+
+	[[nodiscard]] UDEC_HD static UDecimal fromFloat(
+		float v, QuantizationStatus& status) noexcept
+	{
+		return fromDouble(static_cast<double>(v), &status);
+	}
+
+private:
+	// Exact base-100 digit-by-digit integer square root helper (zero FP, exact RNE).
+	UDEC_HD static int cmpBase100(const uint8_t* a, size_t na, const uint8_t* b, size_t nb) noexcept
+	{
+		const size_t n = (na > nb) ? na : nb;
+		for (size_t i = n; i-- > 0;)
+		{
+			const uint8_t va = (i < na) ? a[i] : 0u;
+			const uint8_t vb = (i < nb) ? b[i] : 0u;
+			if (va != vb) return (va < vb) ? -1 : 1;
+		}
+		return 0;
+	}
+
+	UDEC_HD UDecimal sqrtWithBuffers(uint8_t* rem, uint8_t* q, uint8_t* trial, size_t bufLen) const noexcept
+	{
+		// Work on N = L + R + 1 pairs (LSB-first in rem/q/trial).
+		// Input M has L + R pairs; scaled by 100^(R + 1) => total pairs P = L + 2*R + 1.
+		// Output root has (P + 1)/2? We want EXACTLY K = L + R + 1 root pairs (so K pairs => 2*K input pairs!).
+		// Wait: X = M * 100^(-R), so sqrt(X) * 100^(R + 1) = sqrt(M * 100^(R + 2)).
+		// For L+R+1 root pairs: pair stream length = 2*(L+R+1). Top pairs pad with leading 0.
+		constexpr size_t K = L + R + 1;
+		for (size_t i = 0; i < bufLen; ++i) { rem[i] = 0u; q[i] = 0u; trial[i] = 0u; }
+		size_t remLen = 0;
+		size_t qLen = 0;
+		// Stream K pairs from MSB to LSB: each step brings down ONE base-100 pair!
+		//Wait: bringing down ONE base-100 pair multiplies q by 10 and rem by 100!
+		//Better: bring down TWO base-100 pairs (base-10000 step) OR compute in base-10 digits (2*K digits)!
+		// Base-10 digit-by-digit: bring down ONE base-100 pair (2 decimal digits) per output decimal digit!
+		// Total output decimal digits = 2*(L + R) + 1 guard decimal digit!
+		// Even simpler & crystal clear: bring down pairs of input decimal digits:
+		// X = D * 10^(-2R), sqrt(X) * 10^(2R + 1) = sqrt(D * 10^(2R + 2)).
+		// Each output decimal digit consumes 2 input decimal digits (1 base-100 pair!).
+		// Wait: D has 2*(L + R) decimal digits = L + R base-100 pairs.
+		// D * 10^(2R + 2) has 2*L + 4*R + 2 decimal digits = L + 2*R + 1 base-100 pairs!
+		// So bringing down 1 base-100 pair per output decimal digit gives EXACTLY L + 2*R + 1 decimal digits:
+		// 2*L? No: L*2 + R*2 + 1? Wait:
+		// If L=2, R=2: D has 8 dec digits (4 pairs), D*10^6 has 14 dec digits (7 pairs).
+		// sqrt(10^14) has 7 dec digits = 4 int + 4 frac? No! 2*L=4 int + 2*R=4 frac + 1 guard = 9 dec digits!
+		// So we need 9 pairs = 2*(2*L + 2*R + 1) dec digits, shifted by 2*R + 2 = 6 trailing dec digits (3 zero pairs),
+		// Wait: 2*L+2*R+1 = 9: max X has 4 int digits => sqrt max < 100 (2 int digits), so 2 int + 4 frac + 1 guard = 7 dec digits!
+		// And for general L, R: sqrt(10^(2L)) = 10^L (L int dec digits!).
+		// Max output has L int dec digits + 2*R frac dec digits + 1 guard dec digit = L + 2*R + 1 dec digits!
+		// Input stream length = (L + 2*R + 1) base-100 pairs:
+		//   first (L + R) pairs from this number (left[0..L-1], right[0..R-1]),
+		//   followed by (R + 1) zero pairs!
+		constexpr size_t TOTAL_DIGS = L + 2 * R + 1;
+		// Maintain rem and q in base-100 LSB-first? Even cleaner: base-100 limbs with digit step base-10:
+		// At each step: rem = rem * 100 + nextPair; find d in 0..9 such that (20*q + d)*d <= rem.
+		// rem -= (20*q + d)*d; q = q * 10 + d.
+		for (size_t step = 0; step < TOTAL_DIGS; ++step)
+		{
+			uint8_t nextPair = 0u;
+			if (step < L) nextPair = left[step];
+			else if (step < L + R) nextPair = right[step - L];
+			// rem = rem * 100 + nextPair (shift left by 1 base-100 limb)
+			if (remLen > 0 || nextPair != 0u)
+			{
+				for (size_t i = remLen; i-- > 0;) rem[i + 1] = rem[i];
+				rem[0] = nextPair;
+				++remLen;
+			}
+			// Binary search d in 0..9 for largest d with (20*q + d)*d <= rem.
+			int lo = 0, hi = 9, best = 0;
+			while (lo <= hi)
+			{
+				const int mid = (lo + hi) / 2;
+				// Compute trial = (20*q + mid) * mid in base-100 LSB-first.
+				size_t tLen = 0;
+				uint32_t carry = static_cast<uint32_t>(mid * mid);
+				//Wait: (20*q[0] + mid)*mid + ...: multiply q by 20*mid, add mid*mid!
+				for (size_t i = 0; i < qLen; ++i)
+				{
+					const uint32_t v = static_cast<uint32_t>(q[i]) * static_cast<uint32_t>(20 * mid) + carry;
+					trial[i] = static_cast<uint8_t>(v % 100u);
+					carry = v / 100u;
+					tLen = i + 1;
+				}
+				while (carry > 0u)
+				{
+					trial[tLen++] = static_cast<uint8_t>(carry % 100u);
+					carry /= 100u;
+				}
+				if (cmpBase100(trial, tLen, rem, remLen) <= 0)
+				{
+					best = mid;
+					lo = mid + 1;
+				}
+				else
+				{
+					hi = mid - 1;
+				}
+			}
+			// Subtract (20*q + best)*best from rem.
+			if (best > 0)
+			{
+				size_t tLen = 0;
+				uint32_t carry = static_cast<uint32_t>(best * best);
+				for (size_t i = 0; i < qLen; ++i)
+				{
+					const uint32_t v = static_cast<uint32_t>(q[i]) * static_cast<uint32_t>(20 * best) + carry;
+					trial[i] = static_cast<uint8_t>(v % 100u);
+					carry = v / 100u;
+					tLen = i + 1;
+				}
+				while (carry > 0u)
+				{
+					trial[tLen++] = static_cast<uint8_t>(carry % 100u);
+					carry /= 100u;
+				}
+				int borrow = 0;
+				for (size_t i = 0; i < remLen; ++i)
+				{
+					const int tv = (i < tLen) ? static_cast<int>(trial[i]) : 0;
+					int diff = static_cast<int>(rem[i]) - tv - borrow;
+					if (diff < 0) { diff += 100; borrow = 1; }
+					else { borrow = 0; }
+					rem[i] = static_cast<uint8_t>(diff);
+				}
+				while (remLen > 0 && rem[remLen - 1] == 0u) --remLen;
+			}
+			// q = q * 10 + best (in base-100 LSB-first).
+			uint32_t qCarry = static_cast<uint32_t>(best);
+			for (size_t i = 0; i < qLen; ++i)
+			{
+				const uint32_t v = static_cast<uint32_t>(q[i]) * 10u + qCarry;
+				q[i] = static_cast<uint8_t>(v % 100u);
+				qCarry = v / 100u;
+			}
+			while (qCarry > 0u)
+			{
+				q[qLen++] = static_cast<uint8_t>(qCarry % 100u);
+				qCarry /= 100u;
+			}
+		}
+		// Now q holds integer digits (LSB-first) in base-100, representing floor(sqrt(X) * 10^(2*R + 1)).
+		// Extract guard decimal digit (units digit of q[0]) and shift right by 1 decimal digit.
+		const bool remNonZero = (remLen > 0);
+		const uint8_t guardDec = (qLen > 0) ? static_cast<uint8_t>(q[0] % 10u) : 0u;
+		uint32_t divCarry = 0u;
+		for (size_t i = qLen; i-- > 0;)
+		{
+			const uint32_t cur = divCarry * 100u + q[i];
+			q[i] = static_cast<uint8_t>(cur / 10u);
+			divCarry = cur % 10u;
+		}
+		while (qLen > 0 && q[qLen - 1] == 0u) --qLen;
+		const uint8_t lsbDec = (qLen > 0) ? static_cast<uint8_t>(q[0] % 10u) : 0u;
+		bool up = false;
+		if (guardDec > 5u) up = true;
+		else if (guardDec == 5u && (remNonZero || ((lsbDec & 1u) != 0u))) up = true;
+		if (up)
+		{
+			uint32_t carry = 1u;
+			for (size_t i = 0; i < qLen; ++i)
+			{
+				const uint32_t v = static_cast<uint32_t>(q[i]) + carry;
+				q[i] = static_cast<uint8_t>(v % 100u);
+				carry = v / 100u;
+			}
+			while (carry > 0u)
+			{
+				q[qLen++] = static_cast<uint8_t>(carry % 100u);
+				carry /= 100u;
+			}
+		}
+		(void)K;
+		UDecimal out;
+		for (size_t i = 0; i < R; ++i)
+			out.right[R - 1 - i] = (i < qLen) ? q[i] : 0u;
+		for (size_t i = 0; i < L; ++i)
+			out.left[L - 1 - i] = ((R + i) < qLen) ? q[R + i] : 0u;
+		out.bSign = false;
+		return out;
+	}
+
+	UDEC_HD UDecimal sqrtImpl(std::true_type) const noexcept
+	{
+		constexpr size_t BUF = L + 2 * R + 4;
+		uint8_t rem[BUF]{};
+		uint8_t q[BUF]{};
+		uint8_t trial[BUF]{};
+		return sqrtWithBuffers(rem, q, trial, BUF);
+	}
+
+#ifndef __CUDA_ARCH__
+	UDecimal sqrtImpl(std::false_type) const
+	{
+		const size_t buf = L + 2 * R + 4;
+		std::vector<uint8_t> rem(buf, 0u);
+		std::vector<uint8_t> q(buf, 0u);
+		std::vector<uint8_t> trial(buf, 0u);
+		return sqrtWithBuffers(rem.data(), q.data(), trial.data(), buf);
+	}
+#endif
+
+
 private:
 	UDEC_HD static DivRemResult divRemFinish(
 		const UDecimal& lhs, const UDecimal& rhs,
@@ -1447,7 +1957,9 @@ enum class UDecBackend : int
 {
 	Auto = 0,
 	Scalar = 1,
-	Avx512 = 2
+	Avx512 = 2,
+	Avx2 = 3,
+	Neon = 4
 };
 
 struct UDecCpuInfo
@@ -1455,12 +1967,16 @@ struct UDecCpuInfo
 	bool is_x86_64;
 	bool max_leaf_ok;
 	bool osxsave;
+	bool xcr0_ymm;
 	bool xcr0_zmm;
+	bool avx2;
 	bool avx512f;
 	bool avx512bw;
 	bool avx512vl;
 	bool avx512dq;
-	bool usable;
+	bool usable;       // AVX-512F/BW/VL/DQ + OS ZMM state
+	bool usable_avx2;  // AVX2 + OS YMM state
+	bool usable_neon;  // ARM64 NEON (compile-time guaranteed on AArch64)
 	uint64_t xcr0;
 };
 
@@ -1499,12 +2015,14 @@ inline UDecCpuInfo query_cpu_info() noexcept
 	if (info.osxsave)
 	{
 		info.xcr0 = _xgetbv(0);
+		info.xcr0_ymm = ((info.xcr0 & 0x06ULL) == 0x06ULL);
 		info.xcr0_zmm = ((info.xcr0 & 0xE6ULL) == 0xE6ULL);
 	}
 	if (info.max_leaf_ok)
 	{
 		__cpuidex(regs, 7, 0);
 		uint32_t ebx = static_cast<uint32_t>(regs[1]);
+		info.avx2     = ((ebx & (1u << 5)) != 0u);
 		info.avx512f  = ((ebx & (1u << 16)) != 0u);
 		info.avx512dq = ((ebx & (1u << 17)) != 0u);
 		info.avx512bw = ((ebx & (1u << 30)) != 0u);
@@ -1537,6 +2055,7 @@ inline UDecCpuInfo query_cpu_info() noexcept
 			: "c"(0u)
 		);
 		info.xcr0 = (static_cast<uint64_t>(xhi) << 32) | xlo;
+		info.xcr0_ymm = ((info.xcr0 & 0x06ULL) == 0x06ULL);
 		info.xcr0_zmm = ((info.xcr0 & 0xE6ULL) == 0xE6ULL);
 	}
 	if (info.max_leaf_ok)
@@ -1546,6 +2065,7 @@ inline UDecCpuInfo query_cpu_info() noexcept
 			: "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
 			: "a"(7u), "c"(0u)
 		);
+		info.avx2     = ((ebx & (1u << 5)) != 0u);
 		info.avx512f  = ((ebx & (1u << 16)) != 0u);
 		info.avx512dq = ((ebx & (1u << 17)) != 0u);
 		info.avx512bw = ((ebx & (1u << 30)) != 0u);
@@ -1554,6 +2074,9 @@ inline UDecCpuInfo query_cpu_info() noexcept
 #  endif
 	info.usable = info.max_leaf_ok && info.osxsave && info.xcr0_zmm &&
 		info.avx512f && info.avx512bw && info.avx512vl && info.avx512dq;
+	info.usable_avx2 = info.max_leaf_ok && info.osxsave && info.xcr0_ymm && info.avx2;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+	info.usable_neon = true;
 #endif
 	return info;
 }
@@ -2526,13 +3049,133 @@ inline void udec2_div_rem_16_hw(
 #  define UDEC_AVX512_IMPL_NAME "scalar-only (default; define UDEC_ENABLE_AVX512 on x86-64 to enable)"
 #endif
 
+// ---------- Runtime-Gated AVX2 (8-wide) & ARM64 NEON (4-wide) Batch Kernels ----------
+#if (defined(UDEC_ENABLE_AVX2) || defined(UDEC_ENABLE_AVX512)) && (defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)) && !defined(__CUDA_ARCH__)
+#  define UDEC_HAS_AVX2_IMPL 1
+#  if defined(_MSC_VER)
+#    define UDEC_AVX2_ATTR __declspec(noinline)
+#  elif defined(__GNUC__) || defined(__clang__)
+#    define UDEC_AVX2_ATTR __attribute__((target("avx2"), noinline))
+#  else
+#    define UDEC_AVX2_ATTR
+#  endif
+
+UDEC_AVX2_ATTR
+inline void udec2_add_8_avx2_hw(const int32_t a[8], const int32_t b[8], int32_t out[8]) noexcept
+{
+	const __m256i vmax = _mm256_set1_epi32(UDEC2_MAX_TICK);
+	const __m256i vmin = _mm256_set1_epi32(UDEC2_MIN_TICK);
+	const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a));
+	const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
+	__m256i s = _mm256_add_epi32(va, vb);
+	s = _mm256_min_epi32(s, vmax);
+	s = _mm256_max_epi32(s, vmin);
+	_mm256_storeu_si256(reinterpret_cast<__m256i*>(out), s);
+}
+
+UDEC_AVX2_ATTR
+inline void udec2_sub_8_avx2_hw(const int32_t a[8], const int32_t b[8], int32_t out[8]) noexcept
+{
+	const __m256i vmax = _mm256_set1_epi32(UDEC2_MAX_TICK);
+	const __m256i vmin = _mm256_set1_epi32(UDEC2_MIN_TICK);
+	const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a));
+	const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
+	__m256i s = _mm256_sub_epi32(va, vb);
+	s = _mm256_min_epi32(s, vmax);
+	s = _mm256_max_epi32(s, vmin);
+	_mm256_storeu_si256(reinterpret_cast<__m256i*>(out), s);
+}
+
+UDEC_AVX2_ATTR
+inline void udec2_mul_ticks64_8_avx2_hw(const int32_t a[8], const int32_t b[8], int64_t out[8]) noexcept
+{
+	const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a));
+	const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
+	// Process low 4 lanes then high 4 lanes as exact signed 64-bit products.
+	const __m256i lo_a = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(va));
+	const __m256i lo_b = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(vb));
+	const __m256i hi_a = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(va, 1));
+	const __m256i hi_b = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(vb, 1));
+	_mm256_storeu_si256(reinterpret_cast<__m256i*>(out), _mm256_mul_epi32(lo_a, lo_b));
+	_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 4), _mm256_mul_epi32(hi_a, hi_b));
+}
+
+UDEC_AVX2_ATTR
+inline void udec2_mul_8_avx2_hw(const int32_t a[8], const int32_t b[8], int32_t out[8]) noexcept
+{
+	// Bit-exact RNE base-10000 division via exact 64-bit products computed on YMM.
+	alignas(32) int64_t p[8];
+	udec2_mul_ticks64_8_avx2_hw(a, b, p);
+	for (int k = 0; k < 8; ++k)
+	{
+		const bool neg = (p[k] < 0);
+		const uint64_t mag = neg ? (0ULL - static_cast<uint64_t>(p[k])) : static_cast<uint64_t>(p[k]);
+		uint64_t q = mag / 10000ULL;
+		const uint64_t r = mag % 10000ULL;
+		if (r > 5000ULL || (r == 5000ULL && ((q & 1ULL) != 0ULL))) ++q;
+		if (q > static_cast<uint64_t>(UDEC2_MAX_TICK)) q = static_cast<uint64_t>(UDEC2_MAX_TICK);
+		const int32_t sq = static_cast<int32_t>(q);
+		out[k] = (neg && sq != 0) ? -sq : sq;
+	}
+}
+
+UDEC_AVX2_ATTR
+inline void udec2_div_8_avx2_hw(const int32_t a[8], const int32_t b[8], int32_t out[8]) noexcept
+{
+	for (int k = 0; k < 8; ++k) out[k] = udec2_div_tick_scalar(a[k], b[k]);
+}
+
+#  undef UDEC_AVX2_ATTR
+#else
+#  define UDEC_HAS_AVX2_IMPL 0
+#endif
+
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDA_ARCH__)
+#  define UDEC_HAS_NEON_IMPL 1
+
+inline void udec2_add_4_neon_hw(const int32_t a[4], const int32_t b[4], int32_t out[4]) noexcept
+{
+	const int32x4_t vmax = vdupq_n_s32(UDEC2_MAX_TICK);
+	const int32x4_t vmin = vdupq_n_s32(UDEC2_MIN_TICK);
+	int32x4_t s = vaddq_s32(vld1q_s32(a), vld1q_s32(b));
+	s = vminq_s32(s, vmax);
+	s = vmaxq_s32(s, vmin);
+	vst1q_s32(out, s);
+}
+
+inline void udec2_sub_4_neon_hw(const int32_t a[4], const int32_t b[4], int32_t out[4]) noexcept
+{
+	const int32x4_t vmax = vdupq_n_s32(UDEC2_MAX_TICK);
+	const int32x4_t vmin = vdupq_n_s32(UDEC2_MIN_TICK);
+	int32x4_t s = vsubq_s32(vld1q_s32(a), vld1q_s32(b));
+	s = vminq_s32(s, vmax);
+	s = vmaxq_s32(s, vmin);
+	vst1q_s32(out, s);
+}
+
+inline void udec2_mul_ticks64_4_neon_hw(const int32_t a[4], const int32_t b[4], int64_t out[4]) noexcept
+{
+	const int32x4_t va = vld1q_s32(a);
+	const int32x4_t vb = vld1q_s32(b);
+	vst1q_s64(out, vmull_s32(vget_low_s32(va), vget_low_s32(vb)));
+	vst1q_s64(out + 2, vmull_high_s32(va, vb));
+}
+
+#else
+#  define UDEC_HAS_NEON_IMPL 0
+#endif
+
 } // namespace udec_detail
 
 // ---------- Public Runtime Backend Selector API ----------
 
 inline const UDecCpuInfo& udec_cpu_info() noexcept { return udec_detail::cached_cpu_info(); }
 inline bool udec_cpu_has_avx512() noexcept { return udec_detail::cached_cpu_info().usable; }
+inline bool udec_cpu_has_avx2() noexcept { return udec_detail::cached_cpu_info().usable_avx2; }
+inline bool udec_cpu_has_neon() noexcept { return udec_detail::cached_cpu_info().usable_neon; }
 inline constexpr bool udec_avx512_compiled_in() noexcept { return (UDEC_HAS_AVX512_IMPL != 0); }
+inline constexpr bool udec_avx2_compiled_in() noexcept { return (UDEC_HAS_AVX2_IMPL != 0); }
+inline constexpr bool udec_neon_compiled_in() noexcept { return (UDEC_HAS_NEON_IMPL != 0); }
 inline const char* udec_avx512_impl_name() noexcept { return UDEC_AVX512_IMPL_NAME; }
 
 inline void udec_set_backend(UDecBackend b) noexcept
@@ -2545,10 +3188,19 @@ inline UDecBackend udec_get_backend() noexcept
 }
 inline UDecBackend udec_effective_backend() noexcept
 {
-#if UDEC_HAS_AVX512_IMPL
-	UDecBackend req = udec_get_backend();
+	const UDecBackend req = udec_get_backend();
 	if (req == UDecBackend::Scalar) return UDecBackend::Scalar;
-	if (udec_cpu_has_avx512()) return UDecBackend::Avx512;
+#if UDEC_HAS_AVX512_IMPL
+	if ((req == UDecBackend::Auto || req == UDecBackend::Avx512) && udec_cpu_has_avx512())
+		return UDecBackend::Avx512;
+#endif
+#if UDEC_HAS_AVX2_IMPL
+	if ((req == UDecBackend::Auto || req == UDecBackend::Avx2) && udec_cpu_has_avx2())
+		return UDecBackend::Avx2;
+#endif
+#if UDEC_HAS_NEON_IMPL
+	if ((req == UDecBackend::Auto || req == UDecBackend::Neon) && udec_cpu_has_neon())
+		return UDecBackend::Neon;
 #endif
 	return UDecBackend::Scalar;
 }
@@ -2559,6 +3211,8 @@ inline const char* udec_backend_name(UDecBackend b) noexcept
 		case UDecBackend::Auto:   return "Auto";
 		case UDecBackend::Scalar: return "Scalar";
 		case UDecBackend::Avx512: return "Avx512";
+		case UDecBackend::Avx2:   return "Avx2";
+		case UDecBackend::Neon:   return "Neon";
 	}
 	return "Unknown";
 }
@@ -2765,6 +3419,73 @@ inline void udec2_op_batch_impl(
 				out[i + k].setLeftPair(0, l0[k]); out[i + k].setLeftPair(1, l1[k]);
 				out[i + k].setRightPair(0, r0[k]); out[i + k].setRightPair(1, r1[k]);
 				out[i + k].setSignRaw(sg[k] != 0);
+			}
+			i += chunk;
+		}
+		return;
+	}
+#endif
+#if UDEC_HAS_AVX2_IMPL
+	if (udec_effective_backend() == UDecBackend::Avx2)
+	{
+		alignas(32) int32_t ta[8], tb[8], tr[8];
+		size_t i = 0;
+		while (i < n)
+		{
+			const size_t chunk = (n - i >= 8) ? 8 : (n - i);
+			for (size_t k = 0; k < chunk; ++k)
+			{
+				ta[k] = udec_detail::udec2_bytes_to_tick_scalar(
+					a[i + k].leftPair(0), a[i + k].leftPair(1), a[i + k].rightPair(0), a[i + k].rightPair(1), a[i + k].getSign() ? 1u : 0u);
+				tb[k] = udec_detail::udec2_bytes_to_tick_scalar(
+					b[i + k].leftPair(0), b[i + k].leftPair(1), b[i + k].rightPair(0), b[i + k].rightPair(1), b[i + k].getSign() ? 1u : 0u);
+			}
+			for (size_t k = chunk; k < 8; ++k) { ta[k] = 0; tb[k] = 1; }
+			switch (op)
+			{
+				case UDecOpKind::Add: udec_detail::udec2_add_8_avx2_hw(ta, tb, tr); break;
+				case UDecOpKind::Sub: udec_detail::udec2_sub_8_avx2_hw(ta, tb, tr); break;
+				case UDecOpKind::Mul: udec_detail::udec2_mul_8_avx2_hw(ta, tb, tr); break;
+				case UDecOpKind::Div: udec_detail::udec2_div_8_avx2_hw(ta, tb, tr); break;
+			}
+			for (size_t k = 0; k < chunk; ++k)
+			{
+				uint8_t l0, l1, r0, r1, sg;
+				udec_detail::tick_to_udec2_bytes_scalar(tr[k], l0, l1, r0, r1, sg);
+				out[i + k].setLeftPair(0, l0); out[i + k].setLeftPair(1, l1);
+				out[i + k].setRightPair(0, r0); out[i + k].setRightPair(1, r1);
+				out[i + k].setSignRaw(sg != 0);
+			}
+			i += chunk;
+		}
+		return;
+	}
+#endif
+#if UDEC_HAS_NEON_IMPL
+	if (udec_effective_backend() == UDecBackend::Neon && (op == UDecOpKind::Add || op == UDecOpKind::Sub))
+	{
+		alignas(16) int32_t ta[4], tb[4], tr[4];
+		size_t i = 0;
+		while (i < n)
+		{
+			const size_t chunk = (n - i >= 4) ? 4 : (n - i);
+			for (size_t k = 0; k < chunk; ++k)
+			{
+				ta[k] = udec_detail::udec2_bytes_to_tick_scalar(
+					a[i + k].leftPair(0), a[i + k].leftPair(1), a[i + k].rightPair(0), a[i + k].rightPair(1), a[i + k].getSign() ? 1u : 0u);
+				tb[k] = udec_detail::udec2_bytes_to_tick_scalar(
+					b[i + k].leftPair(0), b[i + k].leftPair(1), b[i + k].rightPair(0), b[i + k].rightPair(1), b[i + k].getSign() ? 1u : 0u);
+			}
+			for (size_t k = chunk; k < 4; ++k) { ta[k] = 0; tb[k] = 0; }
+			if (op == UDecOpKind::Add) udec_detail::udec2_add_4_neon_hw(ta, tb, tr);
+			else udec_detail::udec2_sub_4_neon_hw(ta, tb, tr);
+			for (size_t k = 0; k < chunk; ++k)
+			{
+				uint8_t l0, l1, r0, r1, sg;
+				udec_detail::tick_to_udec2_bytes_scalar(tr[k], l0, l1, r0, r1, sg);
+				out[i + k].setLeftPair(0, l0); out[i + k].setLeftPair(1, l1);
+				out[i + k].setRightPair(0, r0); out[i + k].setRightPair(1, r1);
+				out[i + k].setSignRaw(sg != 0);
 			}
 			i += chunk;
 		}
@@ -3046,6 +3767,38 @@ inline void udec2_mul_ticks64_chunk16(
 		return;
 	}
 #endif
+#if UDEC_HAS_AVX2_IMPL
+	if (udec_effective_backend() == UDecBackend::Avx2)
+	{
+		alignas(32) int32_t ta[16]{}, tb[16]{};
+		for (size_t k = 0; k < count; ++k)
+		{
+			ta[k] = udec_detail::udec2_bytes_to_tick_scalar(
+				a[k].leftPair(0), a[k].leftPair(1), a[k].rightPair(0), a[k].rightPair(1), a[k].getSign() ? 1u : 0u);
+			tb[k] = udec_detail::udec2_bytes_to_tick_scalar(
+				b[k].leftPair(0), b[k].leftPair(1), b[k].rightPair(0), b[k].rightPair(1), b[k].getSign() ? 1u : 0u);
+		}
+		udec_detail::udec2_mul_ticks64_8_avx2_hw(ta, tb, out);
+		if (count > 8) udec_detail::udec2_mul_ticks64_8_avx2_hw(ta + 8, tb + 8, out + 8);
+		return;
+	}
+#endif
+#if UDEC_HAS_NEON_IMPL
+	if (udec_effective_backend() == UDecBackend::Neon)
+	{
+		alignas(16) int32_t ta[16]{}, tb[16]{};
+		for (size_t k = 0; k < count; ++k)
+		{
+			ta[k] = udec_detail::udec2_bytes_to_tick_scalar(
+				a[k].leftPair(0), a[k].leftPair(1), a[k].rightPair(0), a[k].rightPair(1), a[k].getSign() ? 1u : 0u);
+			tb[k] = udec_detail::udec2_bytes_to_tick_scalar(
+				b[k].leftPair(0), b[k].leftPair(1), b[k].rightPair(0), b[k].rightPair(1), b[k].getSign() ? 1u : 0u);
+		}
+		for (size_t base = 0; base < count; base += 4)
+			udec_detail::udec2_mul_ticks64_4_neon_hw(ta + base, tb + base, out + base);
+		return;
+	}
+#endif
 	for (size_t k = 0; k < count; ++k)
 	{
 		const int64_t ta = udec_detail::udec2_bytes_to_tick_scalar(
@@ -3118,6 +3871,13 @@ inline bool avx512_try_div5(const uint8_t a[5], const uint8_t b[5], uint8_t out[
 #endif
 #ifdef UDEC_AVX512_TARGET
 #  undef UDEC_AVX512_TARGET
+#endif
+
+#ifdef UDEC_HAS_AVX2_IMPL
+#  undef UDEC_HAS_AVX2_IMPL
+#endif
+#ifdef UDEC_HAS_NEON_IMPL
+#  undef UDEC_HAS_NEON_IMPL
 #endif
 
 #endif  // UDECIMAL_INCLUDE_UDECIMAL_H_

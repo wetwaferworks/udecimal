@@ -305,6 +305,33 @@ static int runUMatrixCudaParity(long& outChecks, long& outFails)
 		fmtHostLRBuf(prodGpu(0, 0), b3), fmtHostLRBuf(prodCpu(0, 0), b4));
 	std::printf("    checks=%ld fails=%ld\n", mc, mf);
 
+	// Also verify 16x16 __shared__ tiled matMul bit-exact parity against CPU!
+	{
+		UMatrix<L, R> tiledGpu(ROWS, RHS_COLS);
+		dim3 tBlk(16, 16);
+		dim3 tGrd(static_cast<unsigned>((RHS_COLS + 15) / 16), static_cast<unsigned>((ROWS + 15) / 16));
+		CUDA_CHECK(cudaMemset(d_prod, 0, prodGpu.size() * sizeof(D)));
+		cudaEvent_t te0, te1;
+		CUDA_CHECK(cudaEventCreate(&te0));
+		CUDA_CHECK(cudaEventCreate(&te1));
+		CUDA_CHECK(cudaEventRecord(te0));
+		umatrix_matmul_tiled_kernel<L, R, 16><<<tGrd, tBlk>>>(d_w, d_rhs, d_prod, ROWS, COLS, RHS_COLS);
+		CUDA_CHECK(cudaGetLastError());
+		CUDA_CHECK(cudaEventRecord(te1));
+		CUDA_CHECK(cudaDeviceSynchronize());
+		float gTiledMs = 0.0f;
+		CUDA_CHECK(cudaEventElapsedTime(&gTiledMs, te0, te1));
+		CUDA_CHECK(cudaMemcpy(tiledGpu.data(), d_prod, prodGpu.size() * sizeof(D), cudaMemcpyDeviceToHost));
+		cudaEventDestroy(te0); cudaEventDestroy(te1);
+		long tiledFails = 0;
+		for (size_t i = 0; i < tiledGpu.size(); ++i)
+		{
+			++outChecks;
+			if (tiledGpu.data()[i] != prodCpu.data()[i]) { ++outFails; ++tiledFails; }
+		}
+		std::printf("  [UMatrix<%zu,%zu> tiled-16x16] matMul: GPU %.2f ms vs naive %.2f ms | fails=%ld\n",
+			L, R, gTiledMs, gMmMs, tiledFails);
+	}
 	cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2); cudaEventDestroy(ev3);
 	cudaFree(d_w); cudaFree(d_d); cudaFree(d_out);
 	cudaFree(d_x); cudaFree(d_y); cudaFree(d_rhs); cudaFree(d_prod);

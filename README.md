@@ -1,6 +1,12 @@
+<p align="center"><img src="docs/assets/udecimal-header.png" alt="UDecimal — Base-100 Fixed-Point C/C++ Library" width="100%"></p>
+
+<p align="center">
+  <img src="docs/assets/udecimal-badge.png" alt="UDecimal Badge" width="96" height="96">
+</p>
+
 # UDecimal
 
-Compact base-100 rolling fixed-point decimal library in C++17 (`UDecimal<N>`) with an exact rational companion (`UDecimalExact`), strict decimal parsing, residual-conserving updates, and default-enabled (runtime-gated) **AVX-512** and **CUDA** acceleration backends.
+Compact base-100 rolling fixed-point decimal library in C++17 (`UDecimal<N>`) with an exact rational companion (`UDecimalExact`), strict decimal parsing, residual-conserving updates, 100% pure C/C++ (+ CUDA C++, zero Python), with default-enabled runtime-gated **AVX-512**, **AVX2**, **ARM64 NEON**, and **CUDA** acceleration backends.
 
 CMake builds enable **AVX-512** (`UDEC_AVX512=ON`) and **CUDA** (`UDEC_CUDA=ON`) by default, with automatic runtime CPUID+XGETBV fallback to portable scalar C++ on non-AVX-512 CPUs and graceful CPU fallback when no CUDA toolkit is installed. Pass `-DUDEC_AVX512=OFF -DUDEC_CUDA=OFF` for a pure scalar build.
 
@@ -14,8 +20,12 @@ CMake builds enable **AVX-512** (`UDEC_AVX512=ON`) and **CUDA** (`UDEC_CUDA=ON`)
 - `src/udecimal_battery.cpp` - Portable console adversarial & fuzz test battery (1,502,819+ checks, 288,000 fuzz ops, portable pure-C++ 128-bit oracle, SHA-256 verification).
 - `cuda/udecimal_cuda_parity.cu` - Live GPU vs. CPU bit-exact parity harness (16,384 cases across 6 kernels, 98,304 checks).
 - `tools/run_parity.ps1` - Cross-compiler parity runner (MinGW `g++`, MSVC `cl.exe`, Clang, WSL `g++`, CUDA `nvcc`).
-- `tools/oracle_check.py` - Independent Python `fractions.Fraction` exact-rational oracle.
-- `CMakeLists.txt` / `CMakePresets.json` - Multi-compiler CMake support.
+- `docs/assets/udecimal-header.png` / `docs/assets/udecimal-badge.png` - Repository header banner (Option B, 3D Silicon Photonic) and square badge.
+- `.github/workflows/ci.yml` - GitHub Actions CI matrix (Linux GCC/Clang/ASan+UBSan/TSan + Windows MSVC/MinGW).
+- `tests/test_odr_a.cpp` + `tests/test_odr_b.cpp` - Multi-TU ODR & header-hygiene test (`udecimal_test_odr`).
+- `tests/test_parser_fuzz.cpp` - 55,000+ adversarial/malformed/boundary parser fuzz battery (`udecimal_test_parser_fuzz`).
+- `tests/test_tsan_concurrency.cpp` - 8-thread ThreadSanitizer concurrency battery (`udecimal_test_tsan`).
+- `CMakeLists.txt` / `CMakePresets.json` - Multi-compiler CMake support with `UDEC_AVX512`, `UDEC_AVX2`, `UDEC_CUDA`, `UDEC_BUILD_TESTS`, and `cmake --install` package export.
 
 ## House Rules
 
@@ -58,12 +68,12 @@ cmake --preset msvc-cuda -DCMAKE_CUDA_ARCHITECTURES=89
 
 ## Battery Flags
 
-- `--backend auto|scalar|avx512` - Select runtime backend (automatically falls back to `Scalar` on CPUs without AVX-512F/DQ/BW/VL or OS ZMM state `XCR0 & 0xE6 == 0xE6`).
+- `--backend auto|scalar|avx512|avx2|neon` - Select runtime backend (automatically falls back to `Scalar` on CPUs without AVX-512F/DQ/BW/VL or OS ZMM state `XCR0 & 0xE6 == 0xE6`).
 - `--test-large-n` - Verify `UDecimal<20000>` multiply and divide (pair with a 1 MB stack limit to test stack safety).
 - `--quiet-hash` - Emit compact summary and SHA-256 digests for automated parity checks.
 - `--avx512-count <N>` - Number of elements in the 16-wide batch parity sweep (default `100000`).
 - `--dump <file>` - Write the full canonical transcript.
-- `--cases <file>` - Export arithmetic cases for `tools/oracle_check.py`.
+- `--cases <file>` - Export arithmetic cases for external verification.
 
 ## Canonical Parity Digests
 
@@ -143,6 +153,16 @@ A standalone, zero-dependency learning example (`src/udecimal_captcha_demo.cpp`,
 - Procedurally generates **1,024 noisy 4–8 character alphanumeric CAPTCHAs** (896 train / 128 held-out test, 37 classes `[0-9, A-Z, <BLANK>]`, 64×10 canvas with jitter and speckle noise using an embedded 5×7 glyph table).
 - Trains a shared-weight per-slot **`UMatrix<4, 8>`** classifier (`37 x 80 + 37 = 2,997` `UDecimal<4, 8>` parameters = `38,961` bytes, `sizeof == 13`, 8 integer digits / 16 decimal places) using `matVecInto` with zero loop-internal heap allocations.
 - Smoke-tests `UMatrix<4, 8>` operators (`+`, `-`, `*`, `s * m`, `==`), prints per-epoch loss / char accuracy / exact-match accuracy (~99.3% held-out char accuracy, ~94.5–96.9% full-CAPTCHA exact-match accuracy in 10 epochs), and renders ASCII previews of 10 held-out predictions.
+
+## Precision API, Binary Checkpoints & Multi-ISA Acceleration
+
+- **Zero Python:** The entire repository is 100% pure C/C++ (+ CUDA C++) with C-style internals (`uint8_t`/`uint32_t`/`uint64_t`, `FILE*`, zero loop-internal allocations).
+- **Direct cross-width conversion:** `v.castTo<L2, R2>()` (plus optional `QuantizationStatus` overload) widens losslessly when `L2 >= L && R2 >= R` and narrows with exact RNE rounding and saturation.
+- **Exact math primitives (`UDEC_HD`):** `UDecimal::fma(a, b, c)` (single RNE round from `mulWide` + widened `c`), `v.sqrt()` (exact RNE base-100 digit-by-digit square root; negative/zero returns `0`), and `v.roundTo(fracDigits)` (exact RNE rounding to `fracDigits` decimal places).
+- **Explicit FP bridge (`UDEC_HD`):** `fromDouble`, `toDouble`, `fromFloat`, and `toFloat` (optional `QuantizationStatus` on `from*`).
+- **Binary checkpoint I/O (`UMatrix`):** `saveBinary(path)` / `loadBinary(path)` via C `FILE*` with versioned `"UMAT"` header, version, `L`, `R`, `rows`, `cols`, and 64-bit FNV-1a payload checksum verified strictly on load.
+- **Runtime-gated SIMD dispatch (`Auto`):** `Avx512 -> Avx2 -> Neon -> Scalar`. The 8-wide AVX2 backend (`OSXSAVE`, `XCR0 & 0x06 == 0x06`, `AVX2` CPUID leaf 7 EBX bit 5) runs without global `/arch:AVX2` or `-mavx2` flags, accelerating non-AVX-512 x86-64 CPUs such as Intel Core i5-12450H live. ARM64 builds enable a compile-time 4-wide NEON (`<arm_neon.h>`) path.
+- **Tiled CUDA `matMul`:** `include/UDecimal_cuda.cuh` provides `umatrix_matmul_tiled_kernel<L, R, 16>` (16x16 `__shared__` memory tiles preserving exact sequential `k` accumulation order for 100% bit-exact CPU parity).
 
 ## License
 
