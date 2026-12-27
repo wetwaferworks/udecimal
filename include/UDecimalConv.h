@@ -2001,7 +2001,7 @@ inline void fp32_bits_to_udec2_batch(const uint32_t* in, UDecimal<2, 2>* out, si
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
-    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX) || defined(UDEC_ENABLE_SSE42))
+    (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2) || defined(UDEC_ENABLE_AVX) || defined(UDEC_ENABLE_SSE42))
 	const UDecBackend eff = udec_effective_backend();
 #if defined(UDEC_ENABLE_AVX512)
 	if (eff == UDecBackend::Avx512) {
@@ -2009,6 +2009,19 @@ inline void fp32_bits_to_udec2_batch(const uint32_t* in, UDecimal<2, 2>* out, si
 		for (; i + 16 <= n; i += 16) {
 			asm_kernels::fp32_bits16_to_ticks16_avx512(in + i, tbuf);
 			batch_detail::pack_udec2_16(tbuf, out + i);
+		}
+	}
+#endif
+#if defined(UDEC_ENABLE_AVX2) && defined(UDEC_ENABLE_AVX)
+	if (eff == UDecBackend::Avx2) {
+		// No dedicated 8-wide AVX2 kernel exists for this conversion; reuse
+		// the AVX 4-wide kernel (AVX2 hardware always implements AVX) so the
+		// AVX2 rung leaves the scalar path instead of silently matching it.
+		const asm_kernels::MxcsrRneGuard mxcsrGuard;
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			asm_kernels::fp32_bits4_to_ticks4_avx_unguarded(in + i, tbuf);
+			for (size_t k = 0; k < 4; ++k) out[i + k] = detail::tick_to_udec2(tbuf[k]);
 		}
 	}
 #endif
@@ -2061,6 +2074,28 @@ inline void udec2_to_bf16_bits_batch(const UDecimal<2, 2>* in, uint16_t* out, si
 			for (size_t k = 0; k < 8; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
 			// direct FP64->BF16 (zero FP32 double-rounding)
 			asm_kernels::ticks8_to_bf16_bits_avx2_unguarded(tbuf, out + i);
+		}
+	}
+#endif
+#if defined(UDEC_ENABLE_AVX)
+	if (eff == UDecBackend::Avx) {
+		const asm_kernels::MxcsrRneGuard mxcsrGuard;
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			for (size_t k = 0; k < 4; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
+			// direct FP64->BF16 (zero FP32 double-rounding)
+			asm_kernels::ticks4_to_bf16_bits_avx_unguarded(tbuf, out + i);
+		}
+	}
+#endif
+#if defined(UDEC_ENABLE_SSE42)
+	if (eff == UDecBackend::Sse42) {
+		const asm_kernels::MxcsrRneGuard mxcsrGuard;
+		alignas(16) int32_t tbuf[4];
+		for (; i + 4 <= n; i += 4) {
+			for (size_t k = 0; k < 4; ++k) tbuf[k] = detail::udec2_to_tick(in[i + k]);
+			// direct FP64->BF16 (zero FP32 double-rounding)
+			asm_kernels::ticks4_to_bf16_bits_sse42_unguarded(tbuf, out + i);
 		}
 	}
 #endif
