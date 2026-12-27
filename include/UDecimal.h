@@ -64,6 +64,7 @@
 
 #if !defined(__CUDA_ARCH__)
 #include <atomic>
+#include <cassert>
 #include <functional>
 #include <istream>
 #include <ostream>
@@ -845,23 +846,34 @@ UDEC_HD inline uint64_t limbs_to_ieee_bits_core(
 		}
 	}
 
+	// Capacity invariant: activeLeft <= (FRAC_BITS==52 ? 156 : 21) and effR <= capRight
+	// (<= 539 for double, <= 76 for float), so num < 100^(activeLeft + effR) < 2^3584
+	// and den = 5^(2*effR) < 2^2504, both strictly within BigUInt<WORDS> (WORDS*32 bits).
+	static_assert(WORDS * 32u >= ((L + R <= 64u) ? ((L + R) * 7u + 64u) : (FRAC_BITS == 52 ? 3600u : 560u)),
+	              "BigUInt<WORDS> capacity too small for exact binary float conversion");
+	auto assertOk = [](bool ok) noexcept {
+#if !defined(__CUDA_ARCH__)
+		assert(ok);
+#endif
+		(void)ok;
+	};
 	BigUInt<WORDS> num;
 	num.zero();
 	for (size_t i = firstLeft; i < L; ++i)
 	{
-		(void)num.mulSmall(100u);
-		(void)num.addSmall(left[i]);
+		assertOk(num.mulSmall(100u));
+		assertOk(num.addSmall(left[i]));
 	}
 	for (size_t i = 0; i < effR; ++i)
 	{
-		(void)num.mulSmall(100u);
-		(void)num.addSmall(right[i]);
+		assertOk(num.mulSmall(100u));
+		assertOk(num.addSmall(right[i]));
 	}
 	if (num.isZero()) return signBit;
 
 	BigUInt<WORDS> den;
 	den.setU64(1u);
-	(void)den.mulPow5(2u * effR);
+	assertOk(den.mulPow5(2u * effR));
 
 	BigUInt<WORDS> tmp;
 	int e = num.bitLength() - den.bitLength() - 2 * static_cast<int>(effR);
@@ -985,6 +997,8 @@ template <size_t L, size_t R>
 class UDecimal
 {
 	static_assert(L >= 1 && R >= 1, "UDecimal needs at least one limb on each side");
+	// mulCore accumulates up to (L + R) products of base-100 limbs in uint32_t:
+	// peak entry <= 200000 * 99 * 99 = 1,960,200,000 < UINT32_MAX (4,294,967,295), >2x headroom.
 	static_assert(L <= 200000 && R <= 200000 - L, "UDecimal total width exceeds accumulator bounds");
 
 	template <size_t, size_t>
@@ -1898,6 +1912,7 @@ public:
 				{
 					for (size_t i = 0; i < L; ++i) out.left[i] = 99u;
 					for (size_t i = 0; i < keepPairs; ++i) out.right[i] = 99u;
+					// Odd decimal places keep only the tens digit of right[keepPairs], so max is 90 (units digit dropped).
 					out.right[keepPairs] = 90u;
 					for (size_t i = keepPairs + 1; i < R; ++i) out.right[i] = 0u;
 				}
@@ -2255,7 +2270,7 @@ public:
 	[[nodiscard]] UDEC_HD static UDecimal fromFloat(
 		float v, QuantizationStatus& status) noexcept
 	{
-		return fromDouble(static_cast<double>(v), &status);
+		return fromFloat(v, &status);
 	}
 
 private:
@@ -3422,7 +3437,7 @@ __declspec(noinline) inline void udec2_mul_8_hw(const int32_t a[8], const int32_
 	__m512i p = _mm512_mul_epu32(va, vb);
 	__mmask8 ksat = _mm512_cmpge_epu64_mask(p, _mm512_set1_epi64(999999995000LL));
 	p = _mm512_mask_mov_epi64(p, ksat, vz);
-	__m512i q = _mm512_cvttpd_epu64(_mm512_div_pd(_mm512_cvtepi64_pd(p), _mm512_set1_pd(10000.0)));
+	__m512i q = _mm512_cvttpd_epu64(_mm512_div_round_pd(_mm512_cvt_roundepi64_pd(p, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), _mm512_set1_pd(10000.0), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
 	__m512i rem = _mm512_sub_epi64(p, _mm512_mul_epu32(q, vsc));
 	__mmask8 klo = _mm512_cmplt_epi64_mask(rem, vz);
 	q = _mm512_mask_sub_epi64(q, klo, q, v1);
@@ -3457,7 +3472,7 @@ __declspec(noinline) inline void udec2_div_8_hw(const int32_t a[8], const int32_
 	vb = _mm512_mask_mov_epi64(_mm512_abs_epi64(vb), kbz, v1);
 	__mmask8 ksat = _mm512_cmpge_epu64_mask(va, _mm512_mul_epu32(vb, vsc));
 	__m512i num = _mm512_mask_mov_epi64(_mm512_mul_epu32(va, vsc), ksat, vz);
-	__m512i q = _mm512_cvttpd_epu64(_mm512_div_pd(_mm512_cvtepi64_pd(num), _mm512_cvtepi64_pd(vb)));
+	__m512i q = _mm512_cvttpd_epu64(_mm512_div_round_pd(_mm512_cvt_roundepi64_pd(num, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), _mm512_cvt_roundepi64_pd(vb, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
 	__m512i rem = _mm512_sub_epi64(num, _mm512_mul_epu32(vb, q));
 	__mmask8 klo = _mm512_cmplt_epi64_mask(rem, vz);
 	q = _mm512_mask_sub_epi64(q, klo, q, v1);
@@ -3579,7 +3594,7 @@ __declspec(noinline) inline void udec2_mul_wide_8_hw(
 	alignas(64) uint64_t tmp[8];
 	_mm512_store_si512(tmp, _mm512_mask_mov_epi64(vz, ks, v1));
 	for (int k = 0; k < 8; ++k) outSg[k] = static_cast<uint8_t>(tmp[k]);
-	__m512i q = _mm512_cvttpd_epu64(_mm512_div_pd(_mm512_cvtepi64_pd(p), vsc8d));
+	__m512i q = _mm512_cvttpd_epu64(_mm512_div_round_pd(_mm512_cvt_roundepi64_pd(p, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), vsc8d, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
 	__m512i rem = _mm512_sub_epi64(p, _mm512_mul_epu32(q, vsc8));
 	__mmask8 klo = _mm512_cmplt_epi64_mask(rem, vz);
 	q = _mm512_mask_sub_epi64(q, klo, q, v1);
@@ -3620,7 +3635,7 @@ __declspec(noinline) inline void udec2_div_rem_8_hw(
 	vb = _mm512_mask_mov_epi64(_mm512_abs_epi64(vb), kbz, v1);
 	__mmask8 kovf = _mm512_cmpge_epu64_mask(va, _mm512_mul_epu32(vb, vsc));
 	__m512i num = _mm512_mask_mov_epi64(_mm512_mul_epu32(va, vsc), kovf, vz);
-	__m512i q = _mm512_cvttpd_epu64(_mm512_div_pd(_mm512_cvtepi64_pd(num), _mm512_cvtepi64_pd(vb)));
+	__m512i q = _mm512_cvttpd_epu64(_mm512_div_round_pd(_mm512_cvt_roundepi64_pd(num, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), _mm512_cvt_roundepi64_pd(vb, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
 	__m512i rem = _mm512_sub_epi64(num, _mm512_mul_epu32(vb, q));
 	__mmask8 klo = _mm512_cmplt_epi64_mask(rem, vz);
 	q = _mm512_mask_sub_epi64(q, klo, q, v1);
@@ -4200,7 +4215,8 @@ inline void udec2_op_batch_with_backend(
 }
 } // namespace udec_detail
 
-// Exact in-place aliasing (out == a or out == b) and arbitrary partial overlap are supported safely.
+// Exact in-place aliasing (out == a or out == b) and disjoint ranges never allocate;
+// partial-overlap aliasing stages through a temporary buffer (which may allocate and throw).
 inline void udec2_op_batch_impl(
 	udec_detail::UDecOpKind op, const UDecimal<2>* a, const UDecimal<2>* b, UDecimal<2>* out, size_t n)
 {

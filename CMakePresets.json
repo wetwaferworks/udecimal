@@ -10,6 +10,7 @@
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_CXX_COMPILER": "g++",
         "UDEC_AVX512": "OFF",
+        "UDEC_AVX2": "OFF",
         "UDEC_CUDA": "OFF"
       }
     },
@@ -34,6 +35,7 @@
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_CXX_COMPILER": "clang++",
         "UDEC_AVX512": "OFF",
+        "UDEC_AVX2": "OFF",
         "UDEC_CUDA": "OFF"
       }
     },
@@ -63,6 +65,7 @@
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_CXX_COMPILER": "cl",
         "UDEC_AVX512": "OFF",
+        "UDEC_AVX2": "OFF",
         "UDEC_CUDA": "OFF"
       }
     },

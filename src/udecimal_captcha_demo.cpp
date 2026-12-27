@@ -411,7 +411,7 @@ int main()
 				if (bestCls == target) ++trainCorrect;
 				++trainSlots;
 
-				// Sparse exact UDecimal<4,8> SGD update: skip tiny gradients and zero pixels.
+				// Micro-quantized SGD update (lr * g quantized to 1e-6 in double, applied exactly in UDecimal<4,8>); skip tiny gradients and zero pixels.
 				for (size_t c = 0; c < kNumClasses; ++c)
 				{
 					const double g = probs[c] - ((c == target) ? 1.0 : 0.0);

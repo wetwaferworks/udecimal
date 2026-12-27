@@ -168,7 +168,7 @@ UMatrixTick32::matMulWideInto(tA, tW, C);   // zero unpack, zero per-call alloca
 UMatrixTick32::matMulWideInto(A, tW, C);    // live UMatrix<2,2> activations x frozen weights
 ```
 
-- **Bit-exact parity:** Produces identical `UDecimal<6, 4>` results to `UMatrix<2, 2>::matMulWideInto` and `matVecWideInto` across Scalar, AVX2, AVX-512, and CUDA (`udec_cuda::launch_tick32_matmul_wide`), including `K = 20,002` extreme sign cancellation.
+- **Bit-exact parity:** Produces identical `UDecimal<6, 4>` results to `UMatrix<2, 2>::matMulWideInto` and `matVecWideInto` across Scalar, AVX2, AVX-512, and CUDA (`udec_cuda::launch_tick32_matmul_wide`), including `K = 20,002` extreme sign cancellation (post-cancellation net magnitudes `>= 10^20` tick-products, i.e., `> 999,999,999,999.99999999` in `UDecimal<6, 4>`, saturate silently to `+/-max`).
 - **Safe mutation & backend switching:** `setTick` / `setDecimal` and the mutable `data()` / `rowPtr()` accessors automatically invalidate cached RHS panels (call `packForRhs()` again after bulk edits; the `const` accessors keep them), and runtime `udec_set_backend()` switches after `freeze()` transparently re-pack when the active panel width changes.
 - **Verified Frozen vs. Unfrozen speedups (identical SHA-256):**
   - **Xeon AVX-512 (GCC 14.2):** `4x1025x17` `0.115 -> 0.008 ms` (**14.58x**), `600x1000x64` `5.172 -> 3.045 ms` (**1.70x**), `512^3` `16.958 -> 14.667 ms` (**1.16x**).

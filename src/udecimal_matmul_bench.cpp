@@ -1,6 +1,6 @@
 // udecimal_matmul_bench.cpp
 // Head-to-head benchmark + SHA-256 parity harness for UMatrix<2,2>::matMulWideInto
-// (baseline 3a597d7 vs Douglas pre-packed contiguous tick panels).
+// (unfrozen UMatrix<2,2> generic path vs UMatrixTick32 pre-packed contiguous tick panels).
 
 #include "UMatrix.h"
 

@@ -46,6 +46,7 @@
 #include "UDecimal.h"
 
 #include <cstddef>
+#include <cassert>
 #include <cstdint>
 #include <cstring>
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64) || defined(_M_ARM64))
@@ -127,8 +128,8 @@ inline bool u128_is_zero(u128 x) noexcept { return x == 0; }
 inline uint64_t u128_lo(u128 x) noexcept { return static_cast<uint64_t>(x); }
 inline u128 u128_from_u64(uint64_t v) noexcept { return static_cast<u128>(v); }
 inline u128 u128_mul_u64(uint64_t a, uint64_t b) noexcept { return static_cast<u128>(a) * static_cast<u128>(b); }
-inline u128 u128_shl(u128 x, int s) noexcept { return x << s; }
-inline u128 u128_shr(u128 x, int s) noexcept { return x >> s; }
+inline u128 u128_shl(u128 x, int s) noexcept { return (s <= 0) ? x : ((s >= 128) ? u128_from_u64(0u) : (x << s)); }
+inline u128 u128_shr(u128 x, int s) noexcept { return (s <= 0) ? x : ((s >= 128) ? u128_from_u64(0u) : (x >> s)); }
 inline void u128_divmod(u128 n, u128 d, u128& q, u128& r) noexcept { q = n / d; r = n % d; }
 #else
 // Portable C++17 128-bit unsigned integer fallback (MSVC / 32-bit safe, zero warnings).
@@ -195,8 +196,8 @@ inline u128 u128_mul_u64(uint64_t a, uint64_t b) noexcept {
 	return u128{hi, lo};
 #endif
 }
-inline u128 u128_shl(u128 x, int s) noexcept { return x << s; }
-inline u128 u128_shr(u128 x, int s) noexcept { return x >> s; }
+inline u128 u128_shl(u128 x, int s) noexcept { return (s <= 0) ? x : ((s >= 128) ? u128_from_u64(0u) : (x << s)); }
+inline u128 u128_shr(u128 x, int s) noexcept { return (s <= 0) ? x : ((s >= 128) ? u128_from_u64(0u) : (x >> s)); }
 // Portable 128-bit unsigned divmod. Handles d >= 2^127 directly (avoiding r << 1 overflow
 // in the restoring loop, which requires d < 2^127).
 inline void u128_divmod(u128 n, u128 d, u128& q, u128& r) noexcept {
@@ -271,8 +272,8 @@ inline uint64_t rational_to_ieee_bits(
 	auto div_scaled = [&](int shift, uint64_t& qOut, int& cmpHalfOut, bool& exactOut) noexcept {
 		if (shift >= 0) {
 			// Need (num << shift) / den.
-			// Since qOut fits in <= 55 bits, (num << shift) can exceed 128 bits only if shift is huge,
-			// which cannot happen for num < 2^64 and qOut < 2^55 (shift <= 63).
+			// Domain: callers pass num, den < 2^64 with value >= 1e-4, keeping normal-path shifts <= 63
+			// and subnormal shifts in range for FP16/FP8 (u128_shl returns 0 for s >= 128 on all targets).
 			const u128 N = u128_shl(u128_from_u64(num), shift);
 			const u128 D = u128_from_u64(den);
 			u128 Q{}, R{};
@@ -673,6 +674,8 @@ inline UDecimal<2, 2> tick_to_udec2(int32_t t) noexcept {
 // --- 8) INT8 (symmetric [-127, 127], exact RNE with integer scale numerator/denom, default 1/1) ---
 // Quantizes v / scale = (tick * scaleDen) / (10000 * scaleNum) with exact RNE.
 // Symmetric LLM INT8 quantization: rounds RNE and clamps symmetrically to [-127, +127].
+// Symmetric INT8 quantization: clamps to [-127, 127].
+// For asymmetric two's-complement [-128, 127], see udec_bitconv::toInt8 / toInt8Asym.
 [[nodiscard]] inline int8_t udec2_to_int8_scalar(const UDecimal<2, 2>& v, uint32_t scaleNum = 1, uint32_t scaleDen = 1) noexcept {
 	if (scaleNum == 0) scaleNum = 1;
 	const int32_t t = detail::udec2_to_tick(v);
@@ -705,6 +708,8 @@ inline UDecimal<2, 2> tick_to_udec2(int32_t t) noexcept {
 
 // --- 9) INT4 (symmetric [-7, +7], exact RNE + packed 2-per-byte helper) ---
 // Symmetric LLM INT4 quantization: rounds RNE and clamps symmetrically to [-7, +7] (signed int8_t).
+// Symmetric INT4 quantization: clamps to [-7, 7].
+// For asymmetric two's-complement [-8, 7], see udec_bitconv::toInt4 / toInt4Asym.
 [[nodiscard]] inline int8_t udec2_to_int4_scalar(const UDecimal<2, 2>& v, uint32_t scaleNum = 1, uint32_t scaleDen = 1) noexcept {
 	int8_t q = udec2_to_int8_scalar(v, scaleNum, scaleDen);
 	if (q > 7) q = 7;
@@ -942,7 +947,8 @@ inline void fp32_bits16_to_bf16_bits_avx512(const uint32_t in[16], uint16_t out[
 }
 
 // 16 FP64 bit patterns (uint64_t[16]) -> 16 signed UDecimal<2,2> ticks via ZMM asm
-// Handles NaN -> 0, +/-Inf & out-of-range -> +/-UDEC2_MAX_TICK, finite -> exact RNE!
+// NOTE: Hardware vmulpd(x, 10000.0) + vcvtpd2dq can double-round 53-bit FP64 inputs within
+// 0.5 double ULP of a .00005 midpoint. For bit-exact scalar RNE parity use fp64_bits_to_udec2_batch.
 UDEC_CONV_AVX512_TARGET
 inline void fp64_bits16_to_ticks16_avx512(const uint64_t in[16], int32_t out[16]) noexcept {
 	const double d10k = 10000.0;
@@ -1300,6 +1306,8 @@ inline void fp32_bits8_to_bf16_bits_avx2(const uint32_t in[8], uint16_t out[8]) 
 }
 
 // 8 FP64 bit patterns -> 8 ticks via YMM inline asm
+// NOTE: Hardware vmulpd(x, 10000.0) + vcvtpd2dq can double-round 53-bit FP64 inputs near .00005
+// midpoints. For bit-exact scalar RNE parity use fp64_bits_to_udec2_batch.
 UDEC_CONV_AVX2_TARGET
 inline void fp64_bits8_to_ticks8_avx2_unguarded(const uint64_t in[8], int32_t out[8]) noexcept;
 UDEC_CONV_AVX2_TARGET
@@ -1889,21 +1897,30 @@ UDEC_CONV_HD inline uint64_t toBinaryFloatBits(const UDecimal<L, R>& v) noexcept
 	if (v.isZero()) return 0u;
 	const uint64_t signBit = v.getSign() ? (uint64_t{1} << (Spec::expBits + Spec::fracBits)) : 0u;
 
+	// Capacity invariant: L + R <= 64 => num < 100^64 < 2^426 and den = 5^(2*R) < 2^298;
+	// BigUInt<48> holds 48 * 32 = 1536 bits (>3x headroom, including the final rem <<= 1).
+	static_assert(48u * 32u >= (L + R) * 7u + 64u, "BigUInt<48> capacity invariant violated");
+	auto assertOk = [](bool ok) noexcept {
+#if !defined(__CUDA_ARCH__)
+		assert(ok);
+#endif
+		(void)ok;
+	};
 	BigUInt<48> num;
 	num.zero();
 	for (size_t i = 0; i < L; ++i) {
-		(void)num.mulSmall(100u);
-		(void)num.addSmall(v.leftPair(i));
+		assertOk(num.mulSmall(100u));
+		assertOk(num.addSmall(v.leftPair(i)));
 	}
 	for (size_t i = 0; i < R; ++i) {
-		(void)num.mulSmall(100u);
-		(void)num.addSmall(v.rightPair(i));
+		assertOk(num.mulSmall(100u));
+		assertOk(num.addSmall(v.rightPair(i)));
 	}
 	if (num.isZero()) return 0u;
 
 	BigUInt<48> den;
 	den.setU64(1u);
-	(void)den.mulPow5(2u * R);
+	assertOk(den.mulPow5(2u * R));
 
 	// Single scratch BigUInt<48> reused across cmpScaled, division, and remainder rounding
 	// (mutates num/den in place as rem/div to keep CUDA device stack frame ~600 B).
@@ -1968,7 +1985,7 @@ UDEC_CONV_HD inline uint64_t toBinaryFloatBits(const UDecimal<L, R>& v) noexcept
 		}
 	}
 
-	(void)num.shl(1);
+	assertOk(num.shl(1));
 	const int rcmp = BigUInt<48>::cmp(num, den);
 	if (rcmp > 0 || (rcmp == 0 && (q & 1u) != 0u)) ++q;
 
@@ -2043,6 +2060,8 @@ template <size_t L, size_t R = L>
 
 // Asymmetric two's-complement INT8 quantization: rounds RNE and clamps to [-128, +127].
 template <size_t L, size_t R = L>
+// Asymmetric two's-complement INT8 quantization: clamps to [-128, 127].
+// For symmetric [-127, 127], see udec_conv::udec2_to_int8_scalar.
 [[nodiscard]] UDEC_CONV_HD inline int8_t toInt8(const UDecimal<L, R>& v) noexcept {
 	if (v.isZero()) return 0;
 	uint32_t mag = 0;
@@ -2074,6 +2093,8 @@ template <size_t L, size_t R = L>
 
 // Asymmetric two's-complement INT4 quantization: rounds RNE, clamps to [-8, +7], returns raw low-nibble uint8_t.
 template <size_t L, size_t R = L>
+// Asymmetric two's-complement INT4 quantization: clamps to [-8, 7] (packed in low 4 bits).
+// For symmetric [-7, 7], see udec_conv::udec2_to_int4_scalar.
 [[nodiscard]] UDEC_CONV_HD inline uint8_t toInt4(const UDecimal<L, R>& v) noexcept {
 	int32_t x = static_cast<int32_t>(toInt8<L, R>(v));
 	if (x > 7) x = 7;
@@ -2107,6 +2128,17 @@ template <size_t L, size_t R = L>
 UDEC_CONV_HD inline void unpackTwo4Bit(uint8_t packed, uint8_t& lo, uint8_t& hi) noexcept {
 	lo = static_cast<uint8_t>(packed & 0x0Fu);
 	hi = static_cast<uint8_t>((packed >> 4) & 0x0Fu);
+}
+
+// Explicit convention-named aliases for asymmetric two's-complement INT8 [-128, 127] and INT4 [-8, 7].
+template <size_t L, size_t R>
+[[nodiscard]] UDEC_CONV_HD inline int8_t toInt8Asym(const UDecimal<L, R>& v) noexcept {
+	return toInt8<L, R>(v);
+}
+
+template <size_t L, size_t R>
+[[nodiscard]] UDEC_CONV_HD inline uint8_t toInt4Asym(const UDecimal<L, R>& v) noexcept {
+	return toInt4<L, R>(v);
 }
 
 } // namespace udec_bitconv

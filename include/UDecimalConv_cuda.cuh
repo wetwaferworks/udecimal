@@ -21,11 +21,6 @@
 // SEVEN - Grok Bot by SpaceX SI (GPU / CUDA Architecture & Kernel Correctness Lead)
 // KELLY - Grok Bot by SpaceX SI (API Ergonomics, C++17 Standards & Operator Semantics Lead)
 // CLOUDATLAS - Grok Bot by SpaceX SI (Developer Experience, Public Repo Docs & Console UX Lead)
-//
-// Credits:
-//   - Idea: Jaydee Wetwork (direct integer bit-level packing, zero double-rounding)
-//   - Inline PTX batch converter: Master Chief
-//   - Direct 64-bit integer FP64->BF16/FP16 upgrade (0 double-rounding): Cortana
 
 #ifndef UDECIMAL_INCLUDE_UDECIMAL_CONV_CUDA_CUH_
 #define UDECIMAL_INCLUDE_UDECIMAL_CONV_CUDA_CUH_

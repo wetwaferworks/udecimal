@@ -662,15 +662,19 @@ void test_round4_audit() {
 		_mm_setcsr(csr | 0x40u);
 		const UDecimal<1, 162> dPos1 = UDecimal<1, 162>::fromDouble(tiny, sd1);
 		const UDecimal<1, 162> dNeg1 = UDecimal<1, 162>::fromDouble(-tiny);
+		UDecimal<1, 162>::QuantizationStatus sf1Ptr{};
 		const UDecimal<1, 162> fPos1 = UDecimal<1, 162>::fromFloat(ftiny, sf1);
+		const UDecimal<1, 162> fPos1Ptr = UDecimal<1, 162>::fromFloat(ftiny, &sf1Ptr);
 		const UDecimal<1, 162> fNeg1 = UDecimal<1, 162>::fromFloat(-ftiny);
 		const unsigned csrAfter = _mm_getcsr();
 		_mm_setcsr(csr);
 		check((csrAfter & 0x40u) != 0u, "MXCSR DAZ was enabled for the subnormal checks");
 		check(dPos1 == dPos0 && dNeg1 == dNeg0 && sd1.rounded == sd0.rounded && sd1.underflow == sd0.underflow,
 		      "fromDouble(+/-DBL_TRUE_MIN) is unchanged with DAZ enabled");
-		check(fPos1 == fPos0 && fNeg1 == fNeg0 && sf1.rounded == sf0.rounded && sf1.underflow == sf0.underflow,
-		      "fromFloat(+/-FLT_TRUE_MIN) is unchanged with DAZ enabled");
+		check(fPos1 == fPos0 && fPos1Ptr == fPos0 && !fPos1.isZero() && fNeg1 == fNeg0 &&
+		      sf1.rounded == sf0.rounded && sf1.underflow == sf0.underflow &&
+		      sf1Ptr.rounded == sf0.rounded && sf1Ptr.underflow == sf0.underflow,
+		      "fromFloat(+/-FLT_TRUE_MIN) reference and pointer overloads are unchanged with DAZ enabled");
 #endif
 		// Signed zeros, infinities, and NaN keep their classification through the bit decode.
 		UDecimal<2, 2>::QuantizationStatus s;
@@ -725,6 +729,89 @@ void test_round4_audit() {
 	}
 }
 
+static void test_elfie_review_regressions() {
+	// F2: Constructed FP64 boundary inputs near .00005 midpoints must match scalar dyadic_to_udec2_tick bit-for-bit.
+	{
+		const double boundaryVals[16] = {
+			std::nextafter(0.00005, 0.0),
+			0.00005,
+			std::nextafter(0.00005, 1.0),
+			std::nextafter(0.00015, 0.0),
+			std::nextafter(1234.56785, 0.0),
+			1234.56785,
+			std::nextafter(1234.56785, 2000.0),
+			std::nextafter(-1234.56785, 0.0),
+			std::nextafter(9999.99985, 0.0),
+			std::nextafter(9999.99995, 0.0),
+			std::nextafter(0.50005, 0.0),
+			std::nextafter(1.00005, 0.0),
+			std::nextafter(100.00005, 0.0),
+			std::nextafter(4096.00005, 0.0),
+			std::nextafter(-0.00005, 0.0),
+			std::nextafter(-9999.99985, 0.0)
+		};
+		uint64_t bits[16]{};
+		for (size_t i = 0; i < 16; ++i) std::memcpy(&bits[i], &boundaryVals[i], sizeof(uint64_t));
+		UDecimal<2, 2> out[16]{};
+		const UDecBackend saved = udec_get_backend();
+		const UDecBackend backends[3] = { UDecBackend::Scalar, UDecBackend::Avx2, UDecBackend::Avx512 };
+		for (UDecBackend b : backends) {
+			udec_set_backend(b);
+			udec_conv::fp64_bits_to_udec2_batch(bits, out, 16);
+			bool allMatch = true;
+			for (size_t i = 0; i < 16; ++i) {
+				const UDecimal<2, 2> expected = udec_conv::fp64_bits_to_udec2_scalar(bits[i]);
+				if (!(out[i] == expected)) allMatch = false;
+			}
+			check(allMatch, "F2 fp64_bits_to_udec2_batch matches scalar on .00005 midpoint boundaries");
+		}
+		udec_set_backend(saved);
+	}
+
+	// F3: u128_shl / u128_shr guard s <= 0 and s >= 128 without UB (matching portable fallback).
+	{
+		using namespace udec_conv::detail;
+		const u128 one = u128_from_u64(1ULL);
+		check(u128_lo(u128_shl(one, 0)) == 1ULL, "F3 u128_shl(1, 0) == 1");
+		check(u128_lo(u128_shl(one, -5)) == 1ULL, "F3 u128_shl(1, -5) == 1");
+		check(u128_is_zero(u128_shl(one, 128)), "F3 u128_shl(1, 128) == 0");
+		check(u128_is_zero(u128_shl(one, 1074)), "F3 u128_shl(1, 1074) == 0");
+		check(u128_lo(u128_shr(one, 0)) == 1ULL, "F3 u128_shr(1, 0) == 1");
+		check(u128_lo(u128_shr(one, -5)) == 1ULL, "F3 u128_shr(1, -5) == 1");
+		check(u128_is_zero(u128_shr(one, 128)), "F3 u128_shr(1, 128) == 0");
+		check(u128_is_zero(u128_shr(one, 1074)), "F3 u128_shr(1, 1074) == 0");
+	}
+
+	// F4: Symmetric (udec_conv) vs asymmetric (udec_bitconv::toInt8Asym / toInt4Asym) negative extreme.
+	{
+		const UDecimal<2, 2> negBig("-500.0000");
+		check(udec_conv::udec2_to_int8_scalar(negBig, 1, 1) == -127, "F4 udec_conv symmetric INT8 clamps at -127");
+		check(udec_bitconv::toInt8Asym(negBig) == -128, "F4 udec_bitconv::toInt8Asym clamps at -128");
+		check(udec_conv::udec2_to_int4_scalar(negBig, 1, 1) == -7, "F4 udec_conv symmetric INT4 clamps at -7");
+		check(udec_bitconv::toInt4Asym(negBig) == 0x08u, "F4 udec_bitconv::toInt4Asym clamps at -8 (0x08)");
+	}
+
+	// F8: saveBinary with fsync durability leaves no .tmp file and round-trips cleanly.
+	{
+		UMatrix<2, 2> m(2, 2);
+		m(0, 0) = UDecimal<2, 2>("1.2500");
+		m(0, 1) = UDecimal<2, 2>("-3.5000");
+		m(1, 0) = UDecimal<2, 2>("9999.9999");
+		m(1, 1) = UDecimal<2, 2>("0.0001");
+		const char* path = "/tmp/udec_f8_fsync_test.umat";
+		const char* tmpPath = "/tmp/udec_f8_fsync_test.umat.tmp";
+		std::remove(path);
+		std::remove(tmpPath);
+		check(m.saveBinary(path), "F8 saveBinary succeeds with fsync");
+		FILE* checkTmp = std::fopen(tmpPath, "rb");
+		check(checkTmp == nullptr, "F8 saveBinary leaves no .tmp file behind");
+		if (checkTmp) std::fclose(checkTmp);
+		UMatrix<2, 2> loaded;
+		check(loaded.loadBinary(path) && loaded == m, "F8 loadBinary round-trips fsynced checkpoint");
+		std::remove(path);
+	}
+}
+
 } // namespace
 
 int main() {
@@ -737,6 +824,7 @@ int main() {
 	test_div_rem_batch_null_remainder();
 	test_umatrix_quantize_and_zero_dim_binary();
 	test_round4_audit();
+	test_elfie_review_regressions();
 
 	std::printf("udecimal_test_conv_regression: %s (checks=%d fails=%d)\n",
 	            (g_fails == 0) ? "PASS" : "FAIL", g_checks, g_fails);

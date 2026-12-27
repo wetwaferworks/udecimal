@@ -10,6 +10,23 @@ option(UDEC_AVX512 "Enable AVX-512 inline-asm / intrinsics backend for UDecimal<
 option(UDEC_AVX2   "Enable AVX2 8-wide runtime-gated backend for UDecimal<2, 2>" ON)
 option(UDEC_CUDA   "Enable CUDA kernels and GPU parity harness" ON)
 option(UDEC_BUILD_TESTS "Build pure C/C++ test batteries and demos" ON)
+set(UDEC_SANITIZERS "OFF" CACHE STRING "Optional sanitizer instrumentation for test targets: OFF, ASAN_UBSAN, or TSAN")
+set_property(CACHE UDEC_SANITIZERS PROPERTY STRINGS OFF ASAN_UBSAN TSAN)
+
+set(UDEC_GIT_COMMIT "unknown")
+find_package(Git QUIET)
+if(Git_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE UDEC_GIT_COMMIT_RAW
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    if(UDEC_GIT_COMMIT_RAW)
+        set(UDEC_GIT_COMMIT "${UDEC_GIT_COMMIT_RAW}")
+    endif()
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -48,6 +65,13 @@ if(UDEC_BUILD_TESTS)
             target_compile_options(${target_name} PRIVATE /W4 /EHsc)
         else()
             target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
+            if(UDEC_SANITIZERS STREQUAL "ASAN_UBSAN")
+                target_compile_options(${target_name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+                target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
+            elseif(UDEC_SANITIZERS STREQUAL "TSAN")
+                target_compile_options(${target_name} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
+                target_link_options(${target_name} PRIVATE -fsanitize=thread)
+            endif()
         endif()
     endfunction()
 
@@ -60,6 +84,7 @@ if(UDEC_BUILD_TESTS)
     udec_add_cpp_exe(udecimal_test_conv_regression tests/test_conv_regression.cpp)
     udec_add_cpp_exe(udecimal_test_adversarial_formats tests/test_adversarial_formats.cpp)
     udec_add_cpp_exe(udecimal_test_eval_suite tests/test_eval_suite.cpp)
+    target_compile_definitions(udecimal_test_eval_suite PRIVATE UDEC_GIT_COMMIT="${UDEC_GIT_COMMIT}")
     udec_add_cpp_exe(udecimal_test_tsan tests/test_tsan_concurrency.cpp)
     udec_add_cpp_exe(udecimal_test_tick32 tests/test_tick32.cpp)
     if(Threads_FOUND)

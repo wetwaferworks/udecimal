@@ -49,7 +49,11 @@
 #  ifndef NOMINMAX
 #    define NOMINMAX
 #  endif
+#  include <io.h>
 #  include <windows.h>
+#elif !defined(__CUDA_ARCH__)
+#  include <fcntl.h>
+#  include <unistd.h>
 #endif
 
 namespace umat_detail {
@@ -466,6 +470,9 @@ inline void add_u128(uint64_t& hi, uint64_t& lo, uint64_t val) noexcept
 	lo = nextLo;
 }
 
+// Converts a signed split-128-bit tick-product accumulation into UDecimal<6, 4>.
+// Exact for all post-cancellation net magnitudes < 10^20 tick-products
+// (|net| <= 999,999,999,999.99999999); larger net magnitudes saturate silently to +/-max.
 inline UDecimal<6, 4> u128_signed_to_wide64(
 	uint64_t posHi, uint64_t posLo, uint64_t negHi, uint64_t negLo) noexcept
 {
@@ -1908,40 +1915,78 @@ public:
 			}
 			writeLeU64(hdr + kHeaderMetaBytes, hash);
 
-			const std::string tmpPath = std::string(path) + ".tmp";
-			std::unique_ptr<FILE, int(*)(FILE*)> fp(openBinaryFile(tmpPath.c_str(), "wb"), &std::fclose);
-			if (!fp) return false;
-			bool ok = (std::fwrite(hdr, 1, kHeaderTotalBytes, fp.get()) == kHeaderTotalBytes);
-			for (size_t idx = 0; ok && idx < data_.size(); ++idx)
+			std::string tmpPath;
+			bool tmpCreated = false;
+			try
 			{
-				const Scalar& v = data_[idx];
-				for (size_t i = 0; i < L; ++i) elemBuf[i] = v.leftPair(i);
-				for (size_t i = 0; i < R; ++i) elemBuf[L + i] = v.rightPair(i);
-				elemBuf[L + R] = static_cast<uint8_t>((v.getSign() && !v.isZero()) ? 1u : 0u);
-				ok = (std::fwrite(elemBuf.data(), 1, kElemBytes, fp.get()) == kElemBytes);
-			}
-			if (ok && std::fflush(fp.get()) != 0) ok = false;
-			FILE* rawFp = fp.release();
-			if (std::fclose(rawFp) != 0) ok = false;
-			if (!ok)
-			{
-				std::remove(tmpPath.c_str());
-				return false;
-			}
-#if defined(_WIN32)
-			if (MoveFileExA(tmpPath.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0)
-			{
-				std::remove(tmpPath.c_str());
-				return false;
-			}
-#else
-			if (std::rename(tmpPath.c_str(), path) != 0)
-			{
-				std::remove(tmpPath.c_str());
-				return false;
-			}
+				tmpPath = std::string(path) + ".tmp";
+				std::unique_ptr<FILE, int(*)(FILE*)> fp(openBinaryFile(tmpPath.c_str(), "wb"), &std::fclose);
+				if (!fp) return false;
+				tmpCreated = true;
+				bool ok = (std::fwrite(hdr, 1, kHeaderTotalBytes, fp.get()) == kHeaderTotalBytes);
+				for (size_t idx = 0; ok && idx < data_.size(); ++idx)
+				{
+					const Scalar& v = data_[idx];
+					for (size_t i = 0; i < L; ++i) elemBuf[i] = v.leftPair(i);
+					for (size_t i = 0; i < R; ++i) elemBuf[L + i] = v.rightPair(i);
+					elemBuf[L + R] = static_cast<uint8_t>((v.getSign() && !v.isZero()) ? 1u : 0u);
+					ok = (std::fwrite(elemBuf.data(), 1, kElemBytes, fp.get()) == kElemBytes);
+				}
+				if (ok && std::fflush(fp.get()) != 0) ok = false;
+#if defined(_WIN32) && !defined(__CUDA_ARCH__)
+				if (ok)
+				{
+					const int fd = _fileno(fp.get());
+					if (fd < 0 || _commit(fd) != 0) ok = false;
+				}
+#elif !defined(__CUDA_ARCH__)
+				if (ok)
+				{
+					const int fd = ::fileno(fp.get());
+					if (fd < 0 || ::fsync(fd) != 0) ok = false;
+				}
 #endif
-			return true;
+				FILE* rawFp = fp.release();
+				if (std::fclose(rawFp) != 0) ok = false;
+				if (!ok)
+				{
+					std::remove(tmpPath.c_str());
+					return false;
+				}
+#if defined(_WIN32)
+				if (MoveFileExA(tmpPath.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0)
+				{
+					std::remove(tmpPath.c_str());
+					return false;
+				}
+#else
+				if (std::rename(tmpPath.c_str(), path) != 0)
+				{
+					std::remove(tmpPath.c_str());
+					return false;
+				}
+#if !defined(__CUDA_ARCH__)
+				{
+					const char* lastSlash = std::strrchr(path, '/');
+					const std::string dirPath = (lastSlash != nullptr)
+						? ((lastSlash == path) ? std::string("/") : std::string(path, static_cast<size_t>(lastSlash - path)))
+						: std::string(".");
+					const int dirFd = ::open(dirPath.c_str(), O_RDONLY);
+					if (dirFd >= 0)
+					{
+						(void)::fsync(dirFd);
+						::close(dirFd);
+					}
+				}
+#endif
+#endif
+				return true;
+			}
+			catch (...)
+			{
+				if (tmpCreated && !tmpPath.empty()) std::remove(tmpPath.c_str());
+				return false;
+			}
 		}
 		catch (...)
 		{
@@ -2210,10 +2255,12 @@ public:
 	}
 
 	// Mutable access: invalidates pre-packed RHS panels; call packForRhs() again after bulk edits to restore zero-allocation packing.
+	// Mutable access invalidates packed RHS panels; use the const overload for read-only access.
 	[[nodiscard]] int32_t* data() noexcept { invalidateRhsCache(); return m_ticks.data(); }
 	[[nodiscard]] const int32_t* data() const noexcept { return m_ticks.data(); }
 
 	// Mutable access: invalidates pre-packed RHS panels; call packForRhs() again after bulk edits to restore zero-allocation packing.
+	// Mutable access invalidates packed RHS panels; use the const overload for read-only access.
 	[[nodiscard]] int32_t* rowPtr(size_t r) noexcept { invalidateRhsCache(); return m_ticks.data() + r * m_rowStride; }
 	[[nodiscard]] const int32_t* rowPtr(size_t r) const noexcept { return m_ticks.data() + r * m_rowStride; }
 

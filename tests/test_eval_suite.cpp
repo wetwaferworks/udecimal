@@ -1871,12 +1871,17 @@ int main(int argc, char** argv)
 
     std::cout << "=== UDecimal Evaluation Suite ===\n";
     std::cout << "BuildType: " << buildType << "\n";
-    std::cout << "BaseCommit: 3a597d7\n";
+#ifdef UDEC_GIT_COMMIT
+    std::cout << "Commit: " << UDEC_GIT_COMMIT << "\n";
+#else
+    std::cout << "Commit: unknown\n";
+#endif
     std::cout << "HardwareThreads: " << std::thread::hardware_concurrency() << "\n";
 
     int totalPasses = 0;
     int totalFails = 0;
     Sha256 overall;
+    // Fixed canonical domain-separation tag for the cross-compiler Eval Suite SHA-256 digest.
     overall.updateStr("UDecimalEvalSuite|3a597d7|");
 
     // ------------------ Suite A ------------------
