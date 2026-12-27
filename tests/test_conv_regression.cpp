@@ -33,10 +33,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <random>
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 
 namespace {
@@ -618,6 +623,108 @@ void test_umatrix_quantize_and_zero_dim_binary() {
 	std::remove(path);
 }
 
+
+// Round 4 audit regressions: stale invalid flag, oversized fromDouble rounding flag,
+// DAZ-immune fromDouble/fromFloat, moved-from UMatrix shape, CPU wide cancellation.
+void test_round4_audit() {
+	// 2. quantizeExact clears a reused status (stale invalid from fromDouble(NaN)).
+	{
+		UDecimal<2, 2>::QuantizationStatus s;
+		const UDecimal<2, 2> nan = UDecimal<2, 2>::fromDouble(std::numeric_limits<double>::quiet_NaN(), s);
+		check(nan.isZero() && s.invalid, "fromDouble(NaN) reports invalid");
+		s.rounded = s.saturated = s.underflow = s.invalid = true;
+		const UDecimal<2, 2> one = UDecimal<2, 2>::quantizeExact(UDecimal<2, 2>(1).exact(), s);
+		check(one == UDecimal<2, 2>(1) && s.exact(), "quantizeExact resets a reused status before writing flags");
+	}
+	// 3. Oversized fromDouble: on-grid 10000.5 is saturated but not rounded; off-grid 10000.03125 is both.
+	for (double sign : {1.0, -1.0}) {
+		UDecimal<2, 2>::QuantizationStatus s;
+		const UDecimal<2, 2> v = UDecimal<2, 2>::fromDouble(sign * 10000.5, s);
+		check(v == UDecimal<2, 2>(sign > 0 ? "9999.9999" : "-9999.9999") && s.saturated && !s.rounded,
+		      "fromDouble(+/-10000.5) saturates with rounded == false");
+		const UDecimal<2, 2> w = UDecimal<2, 2>::fromDouble(sign * 10000.03125, s);
+		check(w == v && s.saturated && s.rounded, "fromDouble(+/-10000.03125) saturates with rounded == true");
+	}
+	// 4. Subnormal inputs survive MXCSR denormals-are-zero.
+	{
+		const double tiny = std::numeric_limits<double>::denorm_min();
+		const float ftiny = std::numeric_limits<float>::denorm_min();
+		UDecimal<1, 162>::QuantizationStatus sd0, sd1, sf0, sf1;
+		const UDecimal<1, 162> dPos0 = UDecimal<1, 162>::fromDouble(tiny, sd0);
+		const UDecimal<1, 162> dNeg0 = UDecimal<1, 162>::fromDouble(-tiny);
+		const UDecimal<1, 162> fPos0 = UDecimal<1, 162>::fromFloat(ftiny, sf0);
+		const UDecimal<1, 162> fNeg0 = UDecimal<1, 162>::fromFloat(-ftiny);
+		check(!dPos0.isZero() && dPos0.rightPair(161) == 5 && dNeg0 == -dPos0,
+		      "DBL_TRUE_MIN converts to 5 ticks of 10^-324 for both signs");
+		check(!fPos0.isZero() && fNeg0 == -fPos0, "FLT_TRUE_MIN converts to a nonzero value for both signs");
+#if defined(__x86_64__) || defined(_M_X64)
+		const unsigned csr = _mm_getcsr();
+		_mm_setcsr(csr | 0x40u);
+		const UDecimal<1, 162> dPos1 = UDecimal<1, 162>::fromDouble(tiny, sd1);
+		const UDecimal<1, 162> dNeg1 = UDecimal<1, 162>::fromDouble(-tiny);
+		const UDecimal<1, 162> fPos1 = UDecimal<1, 162>::fromFloat(ftiny, sf1);
+		const UDecimal<1, 162> fNeg1 = UDecimal<1, 162>::fromFloat(-ftiny);
+		const unsigned csrAfter = _mm_getcsr();
+		_mm_setcsr(csr);
+		check((csrAfter & 0x40u) != 0u, "MXCSR DAZ was enabled for the subnormal checks");
+		check(dPos1 == dPos0 && dNeg1 == dNeg0 && sd1.rounded == sd0.rounded && sd1.underflow == sd0.underflow,
+		      "fromDouble(+/-DBL_TRUE_MIN) is unchanged with DAZ enabled");
+		check(fPos1 == fPos0 && fNeg1 == fNeg0 && sf1.rounded == sf0.rounded && sf1.underflow == sf0.underflow,
+		      "fromFloat(+/-FLT_TRUE_MIN) is unchanged with DAZ enabled");
+#endif
+		// Signed zeros, infinities, and NaN keep their classification through the bit decode.
+		UDecimal<2, 2>::QuantizationStatus s;
+		const UDecimal<2, 2> nz = UDecimal<2, 2>::fromDouble(-0.0, s);
+		check(nz.isZero() && !nz.getSign() && s.exact(), "fromDouble(-0.0) is canonical +0");
+		const UDecimal<2, 2> ni = UDecimal<2, 2>::fromDouble(-std::numeric_limits<double>::infinity(), s);
+		check(ni == UDecimal<2, 2>("-9999.9999") && s.saturated, "fromDouble(-inf) saturates negative");
+		const UDecimal<2, 2> pf = UDecimal<2, 2>::fromFloat(std::numeric_limits<float>::infinity(), s);
+		check(pf == UDecimal<2, 2>("9999.9999") && s.saturated, "fromFloat(+inf) saturates positive");
+		const UDecimal<2, 2> fn = UDecimal<2, 2>::fromFloat(std::numeric_limits<float>::quiet_NaN(), s);
+		check(fn.isZero() && s.invalid, "fromFloat(NaN) reports invalid");
+		const UDecimal<2, 2> fs = UDecimal<2, 2>::fromFloat(-0.1f, s);
+		check(fs == UDecimal<2, 2>::fromDouble(static_cast<double>(-0.1f)), "fromFloat(-0.1f) matches exact widening");
+	}
+	// 5. Moved-from UMatrix is 0 x 0; copies still work; self-move keeps the value.
+	{
+		UMatrix<2, 2> src(2, 3, UDecimal<2, 2>("1.2500"));
+		UMatrix<2, 2> dst(std::move(src));
+		check(dst.rows() == 2 && dst.cols() == 3 && dst(1, 2) == UDecimal<2, 2>("1.2500"), "move constructor transfers the matrix");
+		check(src.rows() == 0 && src.cols() == 0 && src.size() == 0, "moved-from matrix is 0 x 0 after move construction");
+		bool threw = false;
+		try { (void)src.at(0, 0); } catch (const std::out_of_range&) { threw = true; }
+		check(threw, "moved-from matrix at(0, 0) throws std::out_of_range");
+		UMatrix<2, 2> other(1, 1);
+		other = std::move(dst);
+		check(other.rows() == 2 && other.cols() == 3 && dst.rows() == 0 && dst.cols() == 0,
+		      "move assignment transfers the matrix and resets the source to 0 x 0");
+		UMatrix<2, 2> copy(other);
+		UMatrix<2, 2> assigned;
+		assigned = other;
+		check(copy == other && assigned == other && other.rows() == 2, "copy constructor and copy assignment are preserved");
+		UMatrix<2, 2>* alias = &other;
+		other = std::move(*alias);
+		check(other.rows() == 2 && other.cols() == 3 && other(0, 0) == UDecimal<2, 2>("1.2500"), "self-move assignment keeps the matrix");
+	}
+	// 1 (CPU side). Wide cancellation with K = 20,002 on the CPU reference.
+	{
+		constexpr size_t K = 20002;
+		const UDecimal<2, 2> mx("9999.9999");
+		for (int pattern = 0; pattern < 3; ++pattern) {
+			UMatrix<2, 2> a(1, K), b(K, 1, mx);
+			for (size_t k = 0; k < K; ++k) {
+				bool neg;
+				if (pattern == 0) neg = (k >= K / 2);        // positives first
+				else if (pattern == 1) neg = (k < K / 2);    // negatives first
+				else neg = ((k & 1u) != 0u);                 // interleaved
+				a(0, k) = neg ? -mx : mx;
+			}
+			check(a.matVecWide(b)(0, 0).isZero() && a.matMulWide(b)(0, 0).isZero(),
+			      "CPU wide matVec/matMul cancel exactly for K = 20,002");
+		}
+	}
+}
+
 } // namespace
 
 int main() {
@@ -629,6 +736,7 @@ int main() {
 	test_keyes_seven_kelly();
 	test_div_rem_batch_null_remainder();
 	test_umatrix_quantize_and_zero_dim_binary();
+	test_round4_audit();
 
 	std::printf("udecimal_test_conv_regression: %s (checks=%d fails=%d)\n",
 	            (g_fails == 0) ? "PASS" : "FAIL", g_checks, g_fails);

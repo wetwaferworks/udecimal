@@ -294,6 +294,94 @@ static __global__ void udec_div_rem_kernel(
 	}
 }
 
+// Non-saturating split base-100 limb accumulators for the generic wide kernels,
+// matching the CPU UMatrix generic path: positive and negative products are summed
+// separately in uint64_t limbs, then normalized, subtracted, and clamped once.
+// Each product limb is at most 99, so a limb sum stays below 2^64 for K up to ~1.8e17.
+template <size_t L, size_t R>
+static __host__ __device__ inline void wide_split_add_product(
+	uint64_t* posLimbs, uint64_t* negLimbs, const UDecimal<2 * L, 2 * R>& p) noexcept
+{
+	uint64_t* dst = p.getSign() ? negLimbs : posLimbs;
+	for (size_t i = 0; i < 2 * R; ++i)
+		dst[i] += static_cast<uint64_t>(p.rightPair(2 * R - 1 - i));
+	for (size_t i = 0; i < 2 * L; ++i)
+		dst[2 * R + i] += static_cast<uint64_t>(p.leftPair(2 * L - 1 - i));
+}
+
+template <size_t L, size_t R>
+static __host__ __device__ inline UDecimal<2 * L + 2, 2 * R> wide_split_finalize(
+	const uint64_t* posRaw, const uint64_t* negRaw) noexcept
+{
+	constexpr size_t kProdLimbs = 2 * L + 2 * R;
+	constexpr size_t kNormLimbs = kProdLimbs + 10;
+	constexpr size_t kWideL = 2 * L + 2;
+	constexpr size_t kWideR = 2 * R;
+	constexpr size_t kWideTotal = kWideL + kWideR;
+	uint8_t posNorm[kNormLimbs];
+	uint8_t negNorm[kNormLimbs];
+	uint64_t carryP = 0, carryN = 0;
+	for (size_t i = 0; i < kNormLimbs; ++i)
+	{
+		const uint64_t vp = ((i < kProdLimbs) ? posRaw[i] : 0ULL) + carryP;
+		posNorm[i] = static_cast<uint8_t>(vp % 100ULL);
+		carryP = vp / 100ULL;
+		const uint64_t vn = ((i < kProdLimbs) ? negRaw[i] : 0ULL) + carryN;
+		negNorm[i] = static_cast<uint8_t>(vn % 100ULL);
+		carryN = vn / 100ULL;
+	}
+	int cmp = 0;
+	if (carryP != carryN)
+	{
+		cmp = (carryP > carryN) ? 1 : -1;
+	}
+	else
+	{
+		for (size_t i = kNormLimbs; i-- > 0;)
+		{
+			if (posNorm[i] != negNorm[i])
+			{
+				cmp = (posNorm[i] > negNorm[i]) ? 1 : -1;
+				break;
+			}
+		}
+	}
+	UDecimal<kWideL, kWideR> out;
+	if (cmp == 0) return out;
+	const bool neg = (cmp < 0);
+	const uint8_t* big = neg ? negNorm : posNorm;
+	const uint8_t* sml = neg ? posNorm : negNorm;
+	const uint64_t bigCarry = neg ? carryN : carryP;
+	const uint64_t smlCarry = neg ? carryP : carryN;
+	uint64_t borrow = 0;
+	bool sat = false;
+	uint8_t* diffNorm = posNorm;
+	for (size_t i = 0; i < kNormLimbs; ++i)
+	{
+		int d = static_cast<int>(big[i]) - static_cast<int>(sml[i]) - static_cast<int>(borrow);
+		if (d < 0) { d += 100; borrow = 1; }
+		else { borrow = 0; }
+		diffNorm[i] = static_cast<uint8_t>(d);
+	}
+	if (bigCarry - smlCarry > borrow) sat = true;
+	for (size_t i = kWideTotal; i < kNormLimbs; ++i)
+		if (diffNorm[i] != 0u) { sat = true; break; }
+	if (sat)
+	{
+		for (size_t i = 0; i < kWideL; ++i) out.setLeftPair(i, 99u);
+		for (size_t i = 0; i < kWideR; ++i) out.setRightPair(i, 99u);
+	}
+	else
+	{
+		for (size_t i = 0; i < kWideR; ++i)
+			out.setRightPair(kWideR - 1 - i, diffNorm[i]);
+		for (size_t i = 0; i < kWideL; ++i)
+			out.setLeftPair(kWideL - 1 - i, (kWideR + i < kNormLimbs) ? diffNorm[kWideR + i] : 0u);
+	}
+	out.setSignRaw(neg);
+	return out;
+}
+
 template <size_t L, size_t R>
 static __global__ void umatrix_matvec_wide_kernel(
 	const UDecimal<L, R>* w, const UDecimal<L, R>* x,
@@ -301,20 +389,23 @@ static __global__ void umatrix_matvec_wide_kernel(
 	size_t rows, size_t cols)
 {
 	static_assert(2 * (L + R) + 2 <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires 2*(L+R)+2 <= UDEC_STACK_LIMIT_TOTAL");
+	constexpr size_t kProdLimbs = 2 * L + 2 * R;
 	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
 	for (size_t r = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < rows; r += stride)
 	{
 		const size_t base = r * cols;
-		UDecimal<2 * L + 2, 2 * R> acc{};
+		uint64_t pos[kProdLimbs];
+		uint64_t neg[kProdLimbs];
+		for (size_t i = 0; i < kProdLimbs; ++i) { pos[i] = 0ULL; neg[i] = 0ULL; }
 		for (size_t c = 0; c < cols; ++c)
 		{
 			const UDecimal<L, R> wc = w[base + c];
 			if (wc.isZero()) continue;
 			const UDecimal<L, R> xc = x[c];
 			if (xc.isZero()) continue;
-			acc += wc.mulWide(xc).template widen<2 * L + 2, 2 * R>();
+			wide_split_add_product<L, R>(pos, neg, wc.mulWide(xc));
 		}
-		y[r] = acc;
+		y[r] = wide_split_finalize<L, R>(pos, neg);
 	}
 }
 
@@ -325,6 +416,7 @@ static __global__ void umatrix_matmul_wide_kernel(
 	size_t rows, size_t inner, size_t cols)
 {
 	static_assert(2 * (L + R) + 2 <= udec_detail::UDEC_STACK_LIMIT_TOTAL, "CUDA kernel requires 2*(L+R)+2 <= UDEC_STACK_LIMIT_TOTAL");
+	constexpr size_t kProdLimbs = 2 * L + 2 * R;
 	const size_t total = rows * cols;
 	const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
 	for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
@@ -332,16 +424,18 @@ static __global__ void umatrix_matmul_wide_kernel(
 		const size_t i = idx / cols;
 		const size_t j = idx % cols;
 		const size_t aBase = i * inner;
-		UDecimal<2 * L + 2, 2 * R> acc{};
+		uint64_t pos[kProdLimbs];
+		uint64_t neg[kProdLimbs];
+		for (size_t k = 0; k < kProdLimbs; ++k) { pos[k] = 0ULL; neg[k] = 0ULL; }
 		for (size_t k = 0; k < inner; ++k)
 		{
 			const UDecimal<L, R> aik = a[aBase + k];
 			if (aik.isZero()) continue;
 			const UDecimal<L, R> bkj = b[k * cols + j];
 			if (bkj.isZero()) continue;
-			acc += aik.mulWide(bkj).template widen<2 * L + 2, 2 * R>();
+			wide_split_add_product<L, R>(pos, neg, aik.mulWide(bkj));
 		}
-		c[idx] = acc;
+		c[idx] = wide_split_finalize<L, R>(pos, neg);
 	}
 }
 

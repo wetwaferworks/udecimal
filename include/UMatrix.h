@@ -584,6 +584,32 @@ public:
 	{
 	}
 
+	UMatrix(const UMatrix&) = default;
+	UMatrix& operator=(const UMatrix&) = default;
+
+	// Move leaves the source as a 0 x 0 matrix, so a moved-from matrix stays consistent.
+	UMatrix(UMatrix&& other) noexcept
+		: rows_(other.rows_), cols_(other.cols_), data_(std::move(other.data_))
+	{
+		other.rows_ = 0;
+		other.cols_ = 0;
+	}
+
+	UMatrix& operator=(UMatrix&& other) noexcept
+	{
+		if (this != &other)
+		{
+			rows_ = other.rows_;
+			cols_ = other.cols_;
+			data_ = std::move(other.data_);
+			other.rows_ = 0;
+			other.cols_ = 0;
+		}
+		return *this;
+	}
+
+	~UMatrix() = default;
+
 	[[nodiscard]] size_t rows() const noexcept { return rows_; }
 	[[nodiscard]] size_t cols() const noexcept { return cols_; }
 	[[nodiscard]] size_t size() const noexcept { return data_.size(); }

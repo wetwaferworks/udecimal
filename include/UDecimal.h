@@ -1421,6 +1421,7 @@ public:
 
 	static UDecimal quantizeExact(const Exact& value, QuantizationStatus& status)
 	{
+		status = QuantizationStatus{};
 		typename Exact::Mag q, rem;
 		Exact::divmod(Exact::mul(value.num, Exact::power100(R)), value.den, q, rem);
 		typename Exact::Mag cap(TOTAL_LIMBS, 99);
@@ -1980,19 +1981,19 @@ public:
 	{
 		QuantizationStatus st{};
 		UDecimal out;
-#ifdef __CUDA_ARCH__
-		const bool isFin = (::isfinite(v) != 0);
-		const bool isInfV = (::isinf(v) != 0);
-#else
-		const bool isFin = std::isfinite(v);
-		const bool isInfV = std::isinf(v);
-#endif
-		if (!isFin)
+		// Decode the raw IEEE-754 bits before any floating-point compare or arithmetic,
+		// so x86 MXCSR denormals-are-zero (DAZ) cannot flush a subnormal input to zero.
+		uint64_t bits = 0;
+		std::memcpy(&bits, &v, sizeof(bits));
+		const bool neg = ((bits >> 63) != 0);
+		const uint64_t expBits = (bits >> 52) & 0x7FFULL;
+		const uint64_t fracBits = bits & 0xFFFFFFFFFFFFFULL;
+		if (expBits == 0x7FFULL)
 		{
-			if (isInfV)
+			if (fracBits == 0)
 			{
 				out.setMaxMag();
-				out.setSignRaw(v < 0.0);
+				out.setSignRaw(neg);
 				st.saturated = true;
 			}
 			else
@@ -2002,23 +2003,24 @@ public:
 			if (status != nullptr) *status = st;
 			return out;
 		}
-		if (v == 0.0)
+		if (expBits == 0 && fracBits == 0)
 		{
 			if (status != nullptr) *status = st;
 			return out;
 		}
 		// Exact IEEE-754 binary64 decomposition: |v| == mant * 2^e (zero heap allocation, CUDA-safe).
-		const bool neg = (v < 0.0);
-		const double a = neg ? -v : v;
-		int exp2 = 0;
-#ifdef __CUDA_ARCH__
-		const double frac = ::frexp(a, &exp2);
-		uint64_t mant = static_cast<uint64_t>(::ldexp(frac, 53));
-#else
-		const double frac = std::frexp(a, &exp2);
-		uint64_t mant = static_cast<uint64_t>(std::ldexp(frac, 53));
-#endif
-		int e = exp2 - 53;
+		uint64_t mant = 0;
+		int e = 0;
+		if (expBits == 0)
+		{
+			mant = fracBits;          // subnormal: fracBits * 2^-1074
+			e = -1074;
+		}
+		else
+		{
+			mant = fracBits | (1ULL << 52);
+			e = static_cast<int>(expBits) - 1023 - 52;
+		}
 		while (mant != 0ULL && (mant & 1ULL) == 0ULL)
 		{
 			mant >>= 1;
@@ -2092,7 +2094,9 @@ public:
 			out.setMaxMag();
 			out.setSignRaw(neg);
 			st.saturated = true;
-			st.rounded = (fracMant != 0ULL);
+			// mant has no trailing zero bits, so |v| is an integer multiple of 10^(-2R)
+			// exactly when pInit <= 2*R; only a finer binary fraction is rounded away.
+			st.rounded = (static_cast<size_t>(pInit) > 2u * R);
 			if (status != nullptr) *status = st;
 			return out;
 		}
@@ -2213,7 +2217,39 @@ public:
 	[[nodiscard]] UDEC_HD static UDecimal fromFloat(
 		float v, QuantizationStatus* status = nullptr) noexcept
 	{
-		return fromDouble(static_cast<double>(v), status);
+		// Widen binary32 to binary64 through integer bit manipulation only, so MXCSR DAZ
+		// cannot flush a subnormal float before conversion (every binary32 value, including
+		// subnormals, is exactly representable as a normal or subnormal binary64).
+		uint32_t fbits = 0;
+		std::memcpy(&fbits, &v, sizeof(fbits));
+		const uint64_t signBit = static_cast<uint64_t>(fbits >> 31) << 63;
+		const uint32_t fexp = (fbits >> 23) & 0xFFu;
+		uint32_t ffrac = fbits & 0x7FFFFFu;
+		uint64_t dbits = signBit;
+		if (fexp == 0xFFu)
+		{
+			dbits |= (0x7FFULL << 52) | (static_cast<uint64_t>(ffrac) << 29);
+		}
+		else if (fexp == 0)
+		{
+			if (ffrac != 0)
+			{
+				// Subnormal: value = ffrac * 2^-149. Normalize so the leading 1 reaches bit 23.
+				int shift = 0;
+				while ((ffrac & 0x800000u) == 0u) { ffrac <<= 1; ++shift; }
+				const int unbiased = -126 - shift;
+				dbits |= static_cast<uint64_t>(unbiased + 1023) << 52;
+				dbits |= static_cast<uint64_t>(ffrac & 0x7FFFFFu) << 29;
+			}
+		}
+		else
+		{
+			dbits |= static_cast<uint64_t>(static_cast<int>(fexp) - 127 + 1023) << 52;
+			dbits |= static_cast<uint64_t>(ffrac) << 29;
+		}
+		double d = 0.0;
+		std::memcpy(&d, &dbits, sizeof(d));
+		return fromDouble(d, status);
 	}
 
 	[[nodiscard]] UDEC_HD static UDecimal fromFloat(
