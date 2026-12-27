@@ -41,7 +41,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #  define EVAL_X86_64 1
 #else
 #  define EVAL_X86_64 0
@@ -852,15 +852,21 @@ inline uint16_t fp32ToBf16Scalar(uint32_t bits) noexcept
 
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((noinline, optimize("no-tree-vectorize")))
-#else
+#elif defined(__clang__)
 __attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
 #endif
 inline void fp32ToBf16BatchScalarPure(const uint32_t* src, uint16_t* dst, size_t count) noexcept
 {
     for (size_t i = 0; i < count; ++i) dst[i] = fp32ToBf16Scalar(src[i]);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
 inline void fp32ToBf16BatchScalarAutoVec(const uint32_t* src, uint16_t* dst, size_t count) noexcept
 {
     for (size_t i = 0; i < count; ++i) dst[i] = fp32ToBf16Scalar(src[i]);

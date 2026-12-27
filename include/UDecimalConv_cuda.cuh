@@ -43,8 +43,8 @@
 
 namespace udec_conv_cuda {
 
-using udec_detail::UDEC2_MAX_TICK;
-using udec_detail::UDEC2_MIN_TICK;
+inline constexpr int32_t UDEC2_MAX_TICK = 99999999;
+inline constexpr int32_t UDEC2_MIN_TICK = -99999999;
 
 // Direct pure-integer FP64 bits -> BF16 bits (single-rounded RNE, zero FP32 intermediate).
 // Host-callable for CPU qualification testing and device-callable inside PTX kernels.

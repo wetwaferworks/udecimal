@@ -58,11 +58,10 @@
 #  define UDEC_CONV_HD
 #endif
 
-#if !defined(__CUDA_ARCH__)
 namespace udec_conv {
 
-using udec_detail::UDEC2_MAX_TICK;
-using udec_detail::UDEC2_MIN_TICK;
+inline constexpr int32_t UDEC2_MAX_TICK = 99999999;
+inline constexpr int32_t UDEC2_MIN_TICK = -99999999;
 
 // ----------------------------------------------------------------------------
 //  Conversion status flags (for special-value / saturation tracking)
@@ -772,7 +771,7 @@ inline UDecimal<2, 2> tick_to_udec2(int32_t t) noexcept {
 //      exact FP64 quotient produces ZERO double-rounding and is 100%
 //      bit-for-bit identical to the pure-integer rational_to_ieee_bits!
 // ============================================================================
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
     (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 
 #define UDEC_CONV_AVX512_TARGET __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq")))
@@ -1470,7 +1469,7 @@ inline void pack_udec2_16(const int32_t ticks[16], UDecimal<2, 2>* dst) noexcept
 inline void udec2_to_fp64_bits_batch(const UDecimal<2, 2>* in, uint64_t* out, size_t n) noexcept {
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
     (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 	const UDecBackend eff = udec_effective_backend();
 #if defined(UDEC_ENABLE_AVX512)
@@ -1509,7 +1508,7 @@ inline void fp64_bits_to_udec2_batch(const uint64_t* in, UDecimal<2, 2>* out, si
 inline void udec2_to_fp32_bits_batch(const UDecimal<2, 2>* in, uint32_t* out, size_t n) noexcept {
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
     (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 	const UDecBackend eff = udec_effective_backend();
 #if defined(UDEC_ENABLE_AVX512)
@@ -1539,7 +1538,7 @@ inline void udec2_to_fp32_bits_batch(const UDecimal<2, 2>* in, uint32_t* out, si
 inline void fp32_bits_to_udec2_batch(const uint32_t* in, UDecimal<2, 2>* out, size_t n) noexcept {
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && defined(UDEC_ENABLE_AVX512)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && defined(UDEC_ENABLE_AVX512)
 	const UDecBackend eff = udec_effective_backend();
 	if (eff == UDecBackend::Avx512) {
 		alignas(64) int32_t tbuf[16];
@@ -1556,7 +1555,7 @@ inline void fp32_bits_to_udec2_batch(const uint32_t* in, UDecimal<2, 2>* out, si
 inline void udec2_to_bf16_bits_batch(const UDecimal<2, 2>* in, uint16_t* out, size_t n) noexcept {
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
     (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 	const UDecBackend eff = udec_effective_backend();
 #if defined(UDEC_ENABLE_AVX512)
@@ -1588,7 +1587,7 @@ inline void udec2_to_bf16_bits_batch(const UDecimal<2, 2>* in, uint16_t* out, si
 inline void udec2_to_int8_batch(const UDecimal<2, 2>* in, int8_t* out, size_t n) noexcept {
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
     (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 	const UDecBackend eff = udec_effective_backend();
 #if defined(UDEC_ENABLE_AVX512)
@@ -1618,7 +1617,7 @@ inline void udec2_to_int8_batch(const UDecimal<2, 2>* in, int8_t* out, size_t n)
 inline void udec2_to_int4_batch(const UDecimal<2, 2>* in, int8_t* out, size_t n) noexcept {
 	if (!in || !out || n == 0) return;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
     (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 	const UDecBackend eff = udec_effective_backend();
 #if defined(UDEC_ENABLE_AVX512)
@@ -1652,7 +1651,7 @@ inline void udec2_to_ternary_batch(
 	if (threshTicks < 0) threshTicks = 0;
 	if (threshTicks > UDEC2_MAX_TICK) threshTicks = UDEC2_MAX_TICK;
 	size_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && \
     (defined(UDEC_ENABLE_AVX512) || defined(UDEC_ENABLE_AVX2))
 	const UDecBackend eff = (threshTicks == 0) ? UDecBackend::Scalar : udec_effective_backend();
 #if defined(UDEC_ENABLE_AVX512)
@@ -1696,7 +1695,6 @@ inline void udec2_to_fp4_e2m1_bits_batch(const UDecimal<2, 2>* in, uint8_t* out,
 }
 
 } // namespace udec_conv
-#endif // !__CUDA_ARCH__
 
 // ============================================================================
 //  5. Generic UDecimal<L, R> Bit-Exact Converters (L + R <= 64, Host + CUDA)
@@ -1808,7 +1806,6 @@ UDEC_CONV_HD inline UDecimal<L, R> fromBinaryFloatBits(uint64_t raw) noexcept {
 	static_assert(L + R <= 64, "fromBinaryFloatBits stack BigUInt supports L + R <= 64");
 
 	constexpr uint64_t expAllOnes = (uint64_t{1} << Spec::expBits) - 1u;
-	constexpr uint64_t fracAllOnes = (uint64_t{1} << Spec::fracBits) - 1u;
 
 	const bool sign = (bit_extract64(raw, static_cast<uint32_t>(Spec::expBits + Spec::fracBits), 1u) != 0u);
 	const uint64_t expField = bit_extract64(raw, static_cast<uint32_t>(Spec::fracBits), static_cast<uint32_t>(Spec::expBits));
@@ -1817,6 +1814,7 @@ UDEC_CONV_HD inline UDecimal<L, R> fromBinaryFloatBits(uint64_t raw) noexcept {
 	if constexpr (Spec::hasNaN) {
 		if (expField == expAllOnes) {
 			if constexpr (Spec::nanAllOnesOnly) {
+				constexpr uint64_t fracAllOnes = (uint64_t{1} << Spec::fracBits) - 1u;
 				if (fracField == fracAllOnes) return UDecimal<L, R>{};
 			} else {
 				if (fracField != 0u) return UDecimal<L, R>{};
