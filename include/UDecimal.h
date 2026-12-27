@@ -55,23 +55,22 @@
 #ifndef UDECIMAL_INCLUDE_UDECIMAL_H_
 #define UDECIMAL_INCLUDE_UDECIMAL_H_
 
-#include <algorithm>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
-#include <type_traits>
+#include "UAlgorithm.h"
+#include "UMath.h"
+#include "UMemory.h"
+#include "UTraits.h"
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 
 #if !defined(__CUDA_ARCH__)
+#include "UVector.h"
+#include <assert.h>
 #include <atomic>
-#include <cassert>
-#include <functional>
 #include <istream>
 #include <ostream>
 #include <stdexcept>
 #include <string>
-#include <utility>
-#include <vector>
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
 #  include <intrin.h>
 #endif
@@ -118,7 +117,7 @@ template <size_t L, size_t R = L> class UDecimal;
 class UDecimalExact
 {
 private:
-	using Mag = std::vector<uint8_t>;
+	using Mag = UVector<uint8_t>;
 	Mag num;
 	Mag den;
 	bool neg;
@@ -144,7 +143,7 @@ private:
 	}
 	static Mag add(const Mag& a, const Mag& b)
 	{
-		const size_t n = std::max(a.size(), b.size());
+		const size_t n = UAlgorithm::max(a.size(), b.size());
 		Mag r;
 		r.reserve(n + 1);
 		r.resize(n, 0);
@@ -296,7 +295,7 @@ private:
 	{
 		trim(a);
 		trim(b);
-		const size_t maxSz = std::max(a.size(), b.size());
+		const size_t maxSz = UAlgorithm::max(a.size(), b.size());
 		a.reserve(maxSz + 2);
 		b.reserve(maxSz + 2);
 		Mag q, r, trial;
@@ -338,14 +337,14 @@ private:
 	}
 	// Fast path for results already known to be coprime and canonical (e.g. reciprocal).
 	UDecimalExact(Mag n, Mag d, bool s, AlreadyReducedTag)
-		: num(std::move(n)), den(std::move(d)), neg(s)
+		: num(u_move(n)), den(u_move(d)), neg(s)
 	{
 		trim(num);
 		trim(den);
 		if (zero(num)) { den.assign(1, 1); neg = false; }
 	}
 	UDecimalExact(Mag n, Mag d, bool s)
-		: num(std::move(n)), den(std::move(d)), neg(s)
+		: num(u_move(n)), den(u_move(d)), neg(s)
 	{
 		trim(num);
 		trim(den);
@@ -457,7 +456,7 @@ public:
 		if (p10 & 1u) d = mulSmall(d, 10u);
 		for (size_t r2 = k2 - p10; r2 > 0; --r2) d = mulSmall(d, 2u);
 		for (size_t r5 = k5 - p10; r5 > 0; --r5) d = mulSmall(d, 5u);
-		return UDecimalExact(std::move(n), std::move(d), negative, AlreadyReducedTag{});
+		return UDecimalExact(u_move(n), u_move(d), negative, AlreadyReducedTag{});
 	}
 
 	std::string toString() const
@@ -1290,20 +1289,20 @@ private:
 		return r;
 	}
 
-	UDEC_HD UDecimal mulImpl(const UDecimal& rhs, std::true_type) const noexcept
+	UDEC_HD UDecimal mulImpl(const UDecimal& rhs, u_true_type) const noexcept
 	{
 		uint32_t acc[2 * TOTAL_LIMBS]{};
 		return mulCore(*this, rhs, acc);
 	}
 #ifndef __CUDA_ARCH__
-	UDecimal mulImpl(const UDecimal& rhs, std::false_type) const
+	UDecimal mulImpl(const UDecimal& rhs, u_false_type) const
 	{
-		std::vector<uint32_t> acc(2 * TOTAL_LIMBS, 0);
+		UVector<uint32_t> acc(2 * TOTAL_LIMBS, 0);
 		return mulCore(*this, rhs, acc.data());
 	}
 #endif
 
-	UDEC_HD UDecimal divImpl(const UDecimal& rhs, std::true_type) const noexcept
+	UDEC_HD UDecimal divImpl(const UDecimal& rhs, u_true_type) const noexcept
 	{
 		uint32_t dd[TOTAL_LIMBS + R]{};
 		uint32_t bb[TOTAL_LIMBS]{};
@@ -1314,11 +1313,11 @@ private:
 		return divCore(*this, rhs, dd, bb, qq, rem, prod, twice);
 	}
 #ifndef __CUDA_ARCH__
-	UDecimal divImpl(const UDecimal& rhs, std::false_type) const
+	UDecimal divImpl(const UDecimal& rhs, u_false_type) const
 	{
 		const size_t t = TOTAL_LIMBS;
 		const size_t tr = TOTAL_LIMBS + R;
-		std::vector<uint32_t> scratch(2 * tr + 4 * t + 4, 0);
+		UVector<uint32_t> scratch(2 * tr + 4 * t + 4, 0);
 		uint32_t* dd    = scratch.data();
 		uint32_t* bb    = dd + tr;
 		uint32_t* qq    = bb + t;
@@ -1329,23 +1328,23 @@ private:
 	}
 #endif
 
-	UDEC_HD UDecimal<2 * L, 2 * R> mulWideImpl(const UDecimal& rhs, std::true_type) const noexcept
+	UDEC_HD UDecimal<2 * L, 2 * R> mulWideImpl(const UDecimal& rhs, u_true_type) const noexcept
 	{
 		uint32_t acc[2 * TOTAL_LIMBS]{};
 		return mulWideCore(*this, rhs, acc);
 	}
 #ifndef __CUDA_ARCH__
-	UDecimal<2 * L, 2 * R> mulWideImpl(const UDecimal& rhs, std::false_type) const
+	UDecimal<2 * L, 2 * R> mulWideImpl(const UDecimal& rhs, u_false_type) const
 	{
-		std::vector<uint32_t> acc(2 * TOTAL_LIMBS, 0);
+		UVector<uint32_t> acc(2 * TOTAL_LIMBS, 0);
 		return mulWideCore(*this, rhs, acc.data());
 	}
 #endif
 
 	template <typename I>
-	UDEC_HD static constexpr bool isNegVal(I v, std::true_type) noexcept { return v < 0; }
+	UDEC_HD static constexpr bool isNegVal(I v, u_true_type) noexcept { return v < 0; }
 	template <typename I>
-	UDEC_HD static constexpr bool isNegVal(I, std::false_type) noexcept { return false; }
+	UDEC_HD static constexpr bool isNegVal(I, u_false_type) noexcept { return false; }
 
 #if defined(UDEC_ENABLE_AVX512) && !defined(__CUDA_ARCH__)
 	void pack5(uint8_t out[5]) const noexcept
@@ -1475,7 +1474,7 @@ public:
 		QuantizationStatus status;
 		UDecimal candidate = quantizeExact(target, status);
 		Exact next = target - candidate.exact();
-		residual = std::move(next);
+		residual = u_move(next);
 		*this = candidate;
 		return status;
 	}
@@ -1502,25 +1501,25 @@ public:
 
 	// Integral constructor excludes bool and text character types (keeps int8_t/uint8_t numeric).
 	template <typename I>
-	struct is_allowed_integral : std::integral_constant<bool,
-		std::is_integral<I>::value &&
-		!std::is_same<I, bool>::value &&
-		!std::is_same<I, char>::value &&
-		!std::is_same<I, wchar_t>::value &&
-		!std::is_same<I, char16_t>::value &&
-		!std::is_same<I, char32_t>::value
+	struct is_allowed_integral : u_integral_constant<bool,
+		u_is_integral<I>::value &&
+		!u_is_same<I, bool>::value &&
+		!u_is_same<I, char>::value &&
+		!u_is_same<I, wchar_t>::value &&
+		!u_is_same<I, char16_t>::value &&
+		!u_is_same<I, char32_t>::value
 #if defined(__cpp_char8_t)
-		&& !std::is_same<I, char8_t>::value
+		&& !u_is_same<I, char8_t>::value
 #endif
 	> {};
 
 	template <typename I,
-		typename std::enable_if<is_allowed_integral<I>::value, int>::type = 0>
+		typename u_enable_if<is_allowed_integral<I>::value, int>::type = 0>
 	UDEC_HD UDecimal(I v) noexcept
 	{
 		static_assert(sizeof(I) <= sizeof(unsigned long long), "UDecimal integer width exceeds unsigned long long");
 		setZero();
-		const bool neg = isNegVal(v, std::is_signed<I>());
+		const bool neg = isNegVal(v, u_is_signed<I>());
 		unsigned long long u = neg
 			? 0ULL - static_cast<unsigned long long>(v)
 			: static_cast<unsigned long long>(v);
@@ -1678,9 +1677,9 @@ public:
 		if (lhs.isZeroMag() || rhs.isZeroMag()) return UDecimal();
 #ifdef __CUDA_ARCH__
 		static_assert(USE_STACK_SCRATCH, "UDecimal device ops require L + R <= UDEC_STACK_LIMIT_TOTAL");
-		return lhs.mulImpl(rhs, std::true_type());
+		return lhs.mulImpl(rhs, u_true_type());
 #else
-		return lhs.mulImpl(rhs, std::integral_constant<bool, USE_STACK_SCRATCH>());
+		return lhs.mulImpl(rhs, u_integral_constant<bool, USE_STACK_SCRATCH>());
 #endif
 	}
 	[[nodiscard]] UDEC_HD friend UDecimal operator/(const UDecimal& lhs, const UDecimal& rhs) noexcept(USE_STACK_SCRATCH)
@@ -1707,9 +1706,9 @@ public:
 		if (lhs.isZeroMag()) return UDecimal();
 #ifdef __CUDA_ARCH__
 		static_assert(USE_STACK_SCRATCH, "UDecimal device ops require L + R <= UDEC_STACK_LIMIT_TOTAL");
-		return lhs.divImpl(rhs, std::true_type());
+		return lhs.divImpl(rhs, u_true_type());
 #else
-		return lhs.divImpl(rhs, std::integral_constant<bool, USE_STACK_SCRATCH>());
+		return lhs.divImpl(rhs, u_integral_constant<bool, USE_STACK_SCRATCH>());
 #endif
 	}
 
@@ -1767,9 +1766,9 @@ public:
 	{
 #ifdef __CUDA_ARCH__
 		static_assert(USE_STACK_SCRATCH, "UDecimal device ops require L + R <= UDEC_STACK_LIMIT_TOTAL");
-		return mulWideImpl(rhs, std::true_type());
+		return mulWideImpl(rhs, u_true_type());
 #else
-		return mulWideImpl(rhs, std::integral_constant<bool, USE_STACK_SCRATCH>());
+		return mulWideImpl(rhs, u_integral_constant<bool, USE_STACK_SCRATCH>());
 #endif
 	}
 
@@ -1960,9 +1959,9 @@ public:
 		if (isZeroMag() || bSign) return UDecimal();
 #ifdef __CUDA_ARCH__
 		static_assert(USE_STACK_SCRATCH, "UDecimal device sqrt requires L + R <= UDEC_STACK_LIMIT_TOTAL");
-		return sqrtImpl(std::true_type());
+		return sqrtImpl(u_true_type());
 #else
-		return sqrtImpl(std::integral_constant<bool, USE_STACK_SCRATCH>());
+		return sqrtImpl(u_integral_constant<bool, USE_STACK_SCRATCH>());
 #endif
 	}
 
@@ -1974,7 +1973,7 @@ public:
 #ifdef __CUDA_ARCH__
 		out = __longlong_as_double(static_cast<long long>(bits));
 #else
-		std::memcpy(&out, &bits, sizeof(out));
+		UMemory::copyBytes(&out, &bits, sizeof(out));
 #endif
 		return out;
 	}
@@ -1986,7 +1985,7 @@ public:
 #ifdef __CUDA_ARCH__
 		out = __int_as_float(static_cast<int>(bits));
 #else
-		std::memcpy(&out, &bits, sizeof(out));
+		UMemory::copyBytes(&out, &bits, sizeof(out));
 #endif
 		return out;
 	}
@@ -1999,7 +1998,7 @@ public:
 		// Decode the raw IEEE-754 bits before any floating-point compare or arithmetic,
 		// so x86 MXCSR denormals-are-zero (DAZ) cannot flush a subnormal input to zero.
 		uint64_t bits = 0;
-		std::memcpy(&bits, &v, sizeof(bits));
+		UMemory::copyBytes(&bits, &v, sizeof(bits));
 		const bool neg = ((bits >> 63) != 0);
 		const uint64_t expBits = (bits >> 52) & 0x7FFULL;
 		const uint64_t fracBits = bits & 0xFFFFFFFFFFFFFULL;
@@ -2236,7 +2235,7 @@ public:
 		// cannot flush a subnormal float before conversion (every binary32 value, including
 		// subnormals, is exactly representable as a normal or subnormal binary64).
 		uint32_t fbits = 0;
-		std::memcpy(&fbits, &v, sizeof(fbits));
+		UMemory::copyBytes(&fbits, &v, sizeof(fbits));
 		const uint64_t signBit = static_cast<uint64_t>(fbits >> 31) << 63;
 		const uint32_t fexp = (fbits >> 23) & 0xFFu;
 		uint32_t ffrac = fbits & 0x7FFFFFu;
@@ -2263,7 +2262,7 @@ public:
 			dbits |= static_cast<uint64_t>(ffrac) << 29;
 		}
 		double d = 0.0;
-		std::memcpy(&d, &dbits, sizeof(d));
+		UMemory::copyBytes(&d, &dbits, sizeof(d));
 		return fromDouble(d, status);
 	}
 
@@ -2417,7 +2416,7 @@ private:
 		return out;
 	}
 
-	UDEC_HD UDecimal sqrtImpl(std::true_type) const noexcept
+	UDEC_HD UDecimal sqrtImpl(u_true_type) const noexcept
 	{
 		constexpr size_t BUF = L + 2 * R + 4;
 		uint8_t rem[BUF]{};
@@ -2428,13 +2427,13 @@ private:
 	}
 
 #ifndef __CUDA_ARCH__
-	UDecimal sqrtImpl(std::false_type) const
+	UDecimal sqrtImpl(u_false_type) const
 	{
 		const size_t buf = L + 2 * R + 4;
-		std::vector<uint8_t> rem(buf, 0u);
-		std::vector<uint8_t> q(buf, 0u);
-		std::vector<uint8_t> trial(buf, 0u);
-		std::vector<uint8_t> bestTrial(buf, 0u);
+		UVector<uint8_t> rem(buf, 0u);
+		UVector<uint8_t> q(buf, 0u);
+		UVector<uint8_t> trial(buf, 0u);
+		UVector<uint8_t> bestTrial(buf, 0u);
 		return sqrtWithBuffers(rem.data(), q.data(), trial.data(), bestTrial.data(), buf);
 	}
 #endif
@@ -2471,7 +2470,7 @@ private:
 		return res;
 	}
 
-	UDEC_HD DivRemResult divRemImpl(const UDecimal& rhs, std::true_type) const noexcept
+	UDEC_HD DivRemResult divRemImpl(const UDecimal& rhs, u_true_type) const noexcept
 	{
 		uint32_t dd[TOTAL_LIMBS + R]{};
 		uint32_t bb[TOTAL_LIMBS]{};
@@ -2482,11 +2481,11 @@ private:
 		return divRemFinish(*this, rhs, qq, rem);
 	}
 #ifndef __CUDA_ARCH__
-	DivRemResult divRemImpl(const UDecimal& rhs, std::false_type) const
+	DivRemResult divRemImpl(const UDecimal& rhs, u_false_type) const
 	{
 		const size_t t = TOTAL_LIMBS;
 		const size_t tr = TOTAL_LIMBS + R;
-		std::vector<uint32_t> scratch(2 * tr + 3 * t + 2, 0);
+		UVector<uint32_t> scratch(2 * tr + 3 * t + 2, 0);
 		uint32_t* dd   = scratch.data();
 		uint32_t* bb   = dd + tr;
 		uint32_t* qq   = bb + t;
@@ -2522,9 +2521,9 @@ public:
 		}
 #ifdef __CUDA_ARCH__
 		static_assert(USE_STACK_SCRATCH, "UDecimal device ops require L + R <= UDEC_STACK_LIMIT_TOTAL");
-		return divRemImpl(rhs, std::true_type());
+		return divRemImpl(rhs, u_true_type());
 #else
-		return divRemImpl(rhs, std::integral_constant<bool, USE_STACK_SCRATCH>());
+		return divRemImpl(rhs, u_integral_constant<bool, USE_STACK_SCRATCH>());
 #endif
 	}
 
@@ -4003,28 +4002,25 @@ enum class UDecOpKind { Add, Sub, Mul, Div };
 inline bool ranges_overlap_fwd(const void* dst, const void* src, size_t bytes) noexcept
 {
 	if (bytes == 0 || dst == src) return false;
-	const std::less<const void*> lt{};
 	const uint8_t* d = static_cast<const uint8_t*>(dst);
 	const uint8_t* s = static_cast<const uint8_t*>(src);
-	return lt(s, d) && lt(d, s + bytes);
+	return UAlgorithm::ptrLess(s, d) && UAlgorithm::ptrLess(d, s + bytes);
 }
 
 inline bool ranges_overlap_bwd(const void* dst, const void* src, size_t bytes) noexcept
 {
 	if (bytes == 0 || dst == src) return false;
-	const std::less<const void*> lt{};
 	const uint8_t* d = static_cast<const uint8_t*>(dst);
 	const uint8_t* s = static_cast<const uint8_t*>(src);
-	return lt(d, s) && lt(s, d + bytes);
+	return UAlgorithm::ptrLess(d, s) && UAlgorithm::ptrLess(s, d + bytes);
 }
 
 inline bool byte_ranges_overlap(const void* p1, size_t b1, const void* p2, size_t b2) noexcept
 {
 	if (b1 == 0 || b2 == 0) return false;
-	const std::less<const void*> lt{};
 	const uint8_t* a = static_cast<const uint8_t*>(p1);
 	const uint8_t* b = static_cast<const uint8_t*>(p2);
-	return lt(a, b + b2) && lt(b, a + b1);
+	return UAlgorithm::ptrLess(a, b + b2) && UAlgorithm::ptrLess(b, a + b1);
 }
 
 // Forward/backward/staged batch op using a pre-snapshotted effective backend.
@@ -4042,8 +4038,8 @@ inline void udec2_op_batch_with_backend(
 	if (ovFwd && ovBwd)
 	{
 		// Bidirectional partial overlap (e.g., a < out < b): stage overlapping input(s) safely.
-		std::vector<UDecimal<2>> aBuf;
-		std::vector<UDecimal<2>> bBuf;
+		UVector<UDecimal<2>> aBuf;
+		UVector<UDecimal<2>> bBuf;
 		const UDecimal<2>* aUse = a;
 		const UDecimal<2>* bUse = b;
 		if (ovFwdA || ovBwdA) { aBuf.assign(a, a + n); aUse = aBuf.data(); }
@@ -4381,10 +4377,10 @@ inline void udec2_div_rem_batch(
 	if (qOvFwdA || qOvFwdB || qOvBwdA || qOvBwdB || rOvA || rOvB || rOvQ)
 	{
 		// Safe staging for any shifted/bidirectional overlap involving outQ or outR.
-		std::vector<UDecimal<2, 2>> aBuf(a, a + n);
-		std::vector<UDecimal<2, 2>> bBuf(b, b + n);
-		std::vector<UDecimal<2, 2>> qBuf(n);
-		std::vector<UDecimal<4, 4>> rBuf(n);
+		UVector<UDecimal<2, 2>> aBuf(a, a + n);
+		UVector<UDecimal<2, 2>> bBuf(b, b + n);
+		UVector<UDecimal<2, 2>> qBuf(n);
+		UVector<UDecimal<4, 4>> rBuf(n);
 		udec2_div_rem_batch(aBuf.data(), bBuf.data(), qBuf.data(), rBuf.data(), outExact, outSat, outDbz, n);
 		for (size_t i = 0; i < n; ++i)
 		{

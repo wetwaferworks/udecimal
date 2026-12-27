@@ -27,21 +27,18 @@
 #ifndef UDECIMAL_INCLUDE_UMATRIX_H_
 #define UDECIMAL_INCLUDE_UMATRIX_H_
 
+#include "UAlgorithm.h"
 #include "UDecimal.h"
+#include "UMath.h"
+#include "UMemory.h"
+#include "UTraits.h"
+#include "UVector.h"
 
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <limits>
-#include <memory>
-#include <new>
+#include <stddef.h>
 #include <stdexcept>
-#include <string>
-#include <type_traits>
-#include <utility>
-#include <vector>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #if defined(_WIN32) && !defined(__CUDA_ARCH__)
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
@@ -76,7 +73,7 @@ inline constexpr int32_t UMAT_UDEC2_MIN_TICK = -99999999;
 #  define UMAT_HAS_AVX2 0
 #endif
 
-// 64-byte-aligned RAII buffer for contiguous tick panels (C++17 aligned new/delete).
+// 64-byte-aligned C-backed RAII buffer for contiguous tick panels (UMemory::alignedAlloc).
 struct AlignedInt32Buf
 {
 	int32_t* ptr{nullptr};
@@ -86,14 +83,15 @@ struct AlignedInt32Buf
 	explicit AlignedInt32Buf(size_t n) : count(n)
 	{
 		if (n == 0) return;
-		if (n > std::numeric_limits<size_t>::max() / sizeof(int32_t))
+		if (n > SIZE_MAX / sizeof(int32_t))
 			throw std::length_error("UMatrix: aligned tick panel size overflows size_t");
-		ptr = static_cast<int32_t*>(::operator new(n * sizeof(int32_t), std::align_val_t{64}));
+		ptr = static_cast<int32_t*>(UMemory::alignedAlloc(n * sizeof(int32_t), 64u));
+		if (ptr == nullptr) throw std::bad_alloc();
 	}
 	~AlignedInt32Buf() noexcept
 	{
 		if (ptr != nullptr)
-			::operator delete(ptr, std::align_val_t{64});
+			UMemory::alignedFree(ptr);
 	}
 	AlignedInt32Buf(const AlignedInt32Buf&) = delete;
 	AlignedInt32Buf& operator=(const AlignedInt32Buf&) = delete;
@@ -106,7 +104,7 @@ struct AlignedInt32Buf
 	{
 		if (this != &o)
 		{
-			if (ptr != nullptr) ::operator delete(ptr, std::align_val_t{64});
+			if (ptr != nullptr) UMemory::alignedFree(ptr);
 			ptr = o.ptr;
 			count = o.count;
 			o.ptr = nullptr;
@@ -116,6 +114,19 @@ struct AlignedInt32Buf
 	}
 	int32_t* data() noexcept { return ptr; }
 	const int32_t* data() const noexcept { return ptr; }
+};
+
+// Minimal C FILE* RAII guard (replaces std::unique_ptr<FILE, ...> with zero <memory>).
+struct UFileGuard
+{
+	FILE* fp{nullptr};
+	explicit UFileGuard(FILE* f = nullptr) noexcept : fp(f) {}
+	~UFileGuard() noexcept { if (fp != nullptr) fclose(fp); }
+	UFileGuard(const UFileGuard&) = delete;
+	UFileGuard& operator=(const UFileGuard&) = delete;
+	FILE* get() const noexcept { return fp; }
+	explicit operator bool() const noexcept { return fp != nullptr; }
+	FILE* release() noexcept { FILE* r = fp; fp = nullptr; return r; }
 };
 
 inline int32_t udec2_to_tick32_scalar(const UDecimal<2, 2>& v) noexcept
@@ -458,7 +469,7 @@ inline void umat_panel_dot_1x8_avx2_hw(
 
 inline size_t checked_product(size_t r, size_t c)
 {
-	if (r != 0 && c > std::numeric_limits<size_t>::max() / r)
+	if (r != 0 && c > SIZE_MAX / r)
 		throw std::length_error("UMatrix: rows * cols overflows size_t");
 	return r * c;
 }
@@ -581,12 +592,12 @@ inline void pack_tick_panels(
 			const size_t j0 = p * PW;
 			const size_t valid = (N - j0 < PW) ? (N - j0) : PW;
 			int32_t* panelDst = out.data() + p * bPanelStride + k * PW;
-			std::memcpy(panelDst, srcRow + j0, valid * sizeof(int32_t));
+			UMemory::copyBytes(panelDst, srcRow + j0, valid * sizeof(int32_t));
 			if (valid < PW)
-				std::memset(panelDst + valid, 0, (PW - valid) * sizeof(int32_t));
+				UMemory::zeroBytes(panelDst + valid, (PW - valid) * sizeof(int32_t));
 		}
 	}
-	dst = std::move(out);
+	dst = u_move(out);
 }
 
 inline void umat_tick32_matmul_wide_dispatch(
@@ -600,7 +611,7 @@ inline void umat_tick32_matmul_wide_dispatch(
 	if (K == 0)
 	{
 		const UDecimal<6, 4> zero{};
-		std::fill(outData, outData + checked_product(M, N), zero);
+		UAlgorithm::fill(outData, outData + checked_product(M, N), zero);
 		return;
 	}
 
@@ -639,10 +650,10 @@ inline void umat_tick32_matmul_wide_dispatch(
 			size_t i = 0;
 			for (; i + 4 <= M; i += 4)
 			{
-				std::memset(posHi, 0, sizeof(posHi));
-				std::memset(posLo, 0, sizeof(posLo));
-				std::memset(negHi, 0, sizeof(negHi));
-				std::memset(negLo, 0, sizeof(negLo));
+				UMemory::zeroBytes(posHi, sizeof(posHi));
+				UMemory::zeroBytes(posLo, sizeof(posLo));
+				UMemory::zeroBytes(negHi, sizeof(negHi));
+				UMemory::zeroBytes(negLo, sizeof(negLo));
 				for (size_t k0 = 0; k0 < K; k0 += kFold)
 				{
 					const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
@@ -732,10 +743,10 @@ inline void umat_tick32_matmul_wide_dispatch(
 			size_t i = 0;
 			for (; i + 4 <= M; i += 4)
 			{
-				std::memset(posHi, 0, sizeof(posHi));
-				std::memset(posLo, 0, sizeof(posLo));
-				std::memset(negHi, 0, sizeof(negHi));
-				std::memset(negLo, 0, sizeof(negLo));
+				UMemory::zeroBytes(posHi, sizeof(posHi));
+				UMemory::zeroBytes(posLo, sizeof(posLo));
+				UMemory::zeroBytes(negHi, sizeof(negHi));
+				UMemory::zeroBytes(negLo, sizeof(negLo));
 				for (size_t k0 = 0; k0 < K; k0 += kFold)
 				{
 					const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
@@ -801,19 +812,19 @@ inline void umat_tick32_matmul_wide_dispatch(
 	(void)eff;
 	(void)prepackedBPanels;
 	(void)prepackedPW;
-	std::vector<uint64_t> rowPosHi(N), rowPosLo(N), rowNegHi(N), rowNegLo(N);
-	std::vector<int64_t> rowAcc(N);
+	UVector<uint64_t> rowPosHi(N), rowPosLo(N), rowNegHi(N), rowNegLo(N);
+	UVector<int64_t> rowAcc(N);
 	for (size_t i = 0; i < M; ++i)
 	{
-		std::fill(rowPosHi.begin(), rowPosHi.end(), 0ULL);
-		std::fill(rowPosLo.begin(), rowPosLo.end(), 0ULL);
-		std::fill(rowNegHi.begin(), rowNegHi.end(), 0ULL);
-		std::fill(rowNegLo.begin(), rowNegLo.end(), 0ULL);
+		UAlgorithm::fill(rowPosHi.begin(), rowPosHi.end(), 0ULL);
+		UAlgorithm::fill(rowPosLo.begin(), rowPosLo.end(), 0ULL);
+		UAlgorithm::fill(rowNegHi.begin(), rowNegHi.end(), 0ULL);
+		UAlgorithm::fill(rowNegLo.begin(), rowNegLo.end(), 0ULL);
 		const int32_t* aRow = aPtr + i * aStride;
 		for (size_t k0 = 0; k0 < K; k0 += kFold)
 		{
 			const size_t kEnd = (k0 + kFold < K) ? (k0 + kFold) : K;
-			std::fill(rowAcc.begin(), rowAcc.end(), 0LL);
+			UAlgorithm::fill(rowAcc.begin(), rowAcc.end(), 0LL);
 			for (size_t k = k0; k < kEnd; ++k)
 			{
 				const int64_t aik = aRow[k];
@@ -855,11 +866,11 @@ public:
 private:
 	size_t rows_{0};
 	size_t cols_{0};
-	std::vector<Scalar> data_{};
+	UVector<Scalar> data_{};
 
 	static size_t checkedProduct(size_t r, size_t c)
 	{
-		if (r != 0 && c > std::numeric_limits<size_t>::max() / r)
+		if (r != 0 && c > SIZE_MAX / r)
 			throw std::length_error("UMatrix: rows * cols overflows size_t");
 		return r * c;
 	}
@@ -977,7 +988,7 @@ public:
 
 	// Move leaves the source as a 0 x 0 matrix, so a moved-from matrix stays consistent.
 	UMatrix(UMatrix&& other) noexcept
-		: rows_(other.rows_), cols_(other.cols_), data_(std::move(other.data_))
+		: rows_(other.rows_), cols_(other.cols_), data_(u_move(other.data_))
 	{
 		other.rows_ = 0;
 		other.cols_ = 0;
@@ -989,7 +1000,7 @@ public:
 		{
 			rows_ = other.rows_;
 			cols_ = other.cols_;
-			data_ = std::move(other.data_);
+			data_ = u_move(other.data_);
 			other.rows_ = 0;
 			other.cols_ = 0;
 		}
@@ -1032,7 +1043,7 @@ public:
 	// Strong exception-safe resize: allocates before mutating object state.
 	void resize(size_t rows, size_t cols, const Scalar& val = Scalar{})
 	{
-		std::vector<Scalar> tmp(checkedProduct(rows, cols), val);
+		UVector<Scalar> tmp(checkedProduct(rows, cols), val);
 		rows_ = rows;
 		cols_ = cols;
 		data_.swap(tmp);
@@ -1167,9 +1178,11 @@ public:
 	}
 
 	// ---------- Matrix-vector multiply: y = A * x ----------
-	void matVecInto(const std::vector<Scalar>& x, std::vector<Scalar>& y) const
+	// Accepts any contiguous vector container (UVector<Scalar> or UVector<Scalar>).
+	template <typename VecX, typename VecY>
+	void matVecInto(const VecX& x, VecY& y) const
 	{
-		if (&y == &x)
+		if (static_cast<const void*>(&y) == static_cast<const void*>(&x))
 			throw std::invalid_argument("UMatrix::matVecInto: output aliases input");
 		if (x.size() != cols_ || y.size() != rows_)
 			throw std::invalid_argument("UMatrix::matVecInto: dimension mismatch");
@@ -1188,11 +1201,12 @@ public:
 			y[r] = acc;
 		}
 	}
-	[[nodiscard]] std::vector<Scalar> matVec(const std::vector<Scalar>& x) const
+	template <typename VecX>
+	[[nodiscard]] VecX matVec(const VecX& x) const
 	{
 		if (x.size() != cols_)
 			throw std::invalid_argument("UMatrix::matVec: dimension mismatch");
-		std::vector<Scalar> y(rows_, Scalar{});
+		VecX y(rows_, Scalar{});
 		matVecInto(x, y);
 		return y;
 	}
@@ -1283,15 +1297,15 @@ public:
 		}
 		constexpr size_t kProdLimbs = 2 * L + 2 * R;
 		constexpr size_t kNormLimbs = kProdLimbs + 10;
-		std::vector<uint64_t> posLimbs(kNormLimbs, 0ULL);
-		std::vector<uint64_t> negLimbs(kNormLimbs, 0ULL);
-		std::vector<uint8_t> posNorm(kNormLimbs, 0u);
-		std::vector<uint8_t> negNorm(kNormLimbs, 0u);
+		UVector<uint64_t> posLimbs(kNormLimbs, 0ULL);
+		UVector<uint64_t> negLimbs(kNormLimbs, 0ULL);
+		UVector<uint8_t> posNorm(kNormLimbs, 0u);
+		UVector<uint8_t> negNorm(kNormLimbs, 0u);
 		for (size_t r = 0; r < rows_; ++r)
 		{
 			const size_t rowBase = r * cols_;
-			std::fill(posLimbs.begin(), posLimbs.end(), 0ULL);
-			std::fill(negLimbs.begin(), negLimbs.end(), 0ULL);
+			UAlgorithm::fill(posLimbs.begin(), posLimbs.end(), 0ULL);
+			UAlgorithm::fill(negLimbs.begin(), negLimbs.end(), 0ULL);
 			for (size_t c = 0; c < cols_; ++c)
 			{
 				const Scalar wrc = data_[rowBase + c];
@@ -1331,7 +1345,7 @@ public:
 			if (K == 0)
 			{
 				const WideScalar zero{};
-				std::fill(outData, outData + checkedProduct(M, N), zero);
+				UAlgorithm::fill(outData, outData + checkedProduct(M, N), zero);
 				return;
 			}
 
@@ -1364,9 +1378,9 @@ public:
 						const size_t j0 = p * PW;
 						const size_t valid = (N - j0 < PW) ? (N - j0) : PW;
 						int32_t* dst = bPanels.data() + p * bPanelStride + k * PW;
-						std::memcpy(dst, br + j0, valid * sizeof(int32_t));
+						UMemory::copyBytes(dst, br + j0, valid * sizeof(int32_t));
 						if (valid < PW)
-							std::memset(dst + valid, 0, (PW - valid) * sizeof(int32_t));
+							UMemory::zeroBytes(dst + valid, (PW - valid) * sizeof(int32_t));
 					}
 				}
 
@@ -1386,10 +1400,10 @@ public:
 					size_t i = 0;
 					for (; i + 4 <= M; i += 4)
 					{
-						std::memset(posHi, 0, sizeof(posHi));
-						std::memset(posLo, 0, sizeof(posLo));
-						std::memset(negHi, 0, sizeof(negHi));
-						std::memset(negLo, 0, sizeof(negLo));
+						UMemory::zeroBytes(posHi, sizeof(posHi));
+						UMemory::zeroBytes(posLo, sizeof(posLo));
+						UMemory::zeroBytes(negHi, sizeof(negHi));
+						UMemory::zeroBytes(negLo, sizeof(negLo));
 						for (size_t k0 = 0; k0 < K; k0 += kFold)
 						{
 							const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
@@ -1498,10 +1512,10 @@ public:
 					size_t i = 0;
 					for (; i + 4 <= M; i += 4)
 					{
-						std::memset(posHi, 0, sizeof(posHi));
-						std::memset(posLo, 0, sizeof(posLo));
-						std::memset(negHi, 0, sizeof(negHi));
-						std::memset(negLo, 0, sizeof(negLo));
+						UMemory::zeroBytes(posHi, sizeof(posHi));
+						UMemory::zeroBytes(posLo, sizeof(posLo));
+						UMemory::zeroBytes(negHi, sizeof(negHi));
+						UMemory::zeroBytes(negLo, sizeof(negLo));
 						for (size_t k0 = 0; k0 < K; k0 += kFold)
 						{
 							const size_t kLen = (K - k0 < kFold) ? (K - k0) : kFold;
@@ -1567,25 +1581,25 @@ public:
 			(void)eff;
 			const size_t aSize = checkedProduct(M, K);
 			const size_t bSize = checkedProduct(K, N);
-			std::vector<int32_t> aTicks(aSize);
-			std::vector<int32_t> bTicks(bSize);
+			UVector<int32_t> aTicks(aSize);
+			UVector<int32_t> bTicks(bSize);
 			for (size_t idx = 0; idx < aSize; ++idx)
 				aTicks[idx] = umat_detail::udec2_to_tick32_scalar(data_[idx]);
 			for (size_t idx = 0; idx < bSize; ++idx)
 				bTicks[idx] = umat_detail::udec2_to_tick32_scalar(rhs.data_[idx]);
-			std::vector<uint64_t> rowPosHi(N), rowPosLo(N), rowNegHi(N), rowNegLo(N);
-			std::vector<int64_t> rowAcc(N);
+			UVector<uint64_t> rowPosHi(N), rowPosLo(N), rowNegHi(N), rowNegLo(N);
+			UVector<int64_t> rowAcc(N);
 			for (size_t i = 0; i < M; ++i)
 			{
-				std::fill(rowPosHi.begin(), rowPosHi.end(), 0ULL);
-				std::fill(rowPosLo.begin(), rowPosLo.end(), 0ULL);
-				std::fill(rowNegHi.begin(), rowNegHi.end(), 0ULL);
-				std::fill(rowNegLo.begin(), rowNegLo.end(), 0ULL);
+				UAlgorithm::fill(rowPosHi.begin(), rowPosHi.end(), 0ULL);
+				UAlgorithm::fill(rowPosLo.begin(), rowPosLo.end(), 0ULL);
+				UAlgorithm::fill(rowNegHi.begin(), rowNegHi.end(), 0ULL);
+				UAlgorithm::fill(rowNegLo.begin(), rowNegLo.end(), 0ULL);
 				const int32_t* aRow = aTicks.data() + i * K;
 				for (size_t k0 = 0; k0 < K; k0 += kFold)
 				{
 					const size_t kEnd = (k0 + kFold < K) ? (k0 + kFold) : K;
-					std::fill(rowAcc.begin(), rowAcc.end(), 0LL);
+					UAlgorithm::fill(rowAcc.begin(), rowAcc.end(), 0LL);
 					for (size_t k = k0; k < kEnd; ++k)
 					{
 						const int64_t aik = aRow[k];
@@ -1612,17 +1626,17 @@ public:
 		constexpr size_t kProdLimbs = 2 * L + 2 * R;
 		constexpr size_t kNormLimbs = kProdLimbs + 10;
 		const size_t rowStride = checkedProduct(nCols, kProdLimbs);
-		std::vector<uint64_t> rowPos(rowStride, 0ULL);
-		std::vector<uint64_t> rowNeg(rowStride, 0ULL);
-		std::vector<uint8_t> posNorm(kNormLimbs, 0u);
-		std::vector<uint8_t> negNorm(kNormLimbs, 0u);
+		UVector<uint64_t> rowPos(rowStride, 0ULL);
+		UVector<uint64_t> rowNeg(rowStride, 0ULL);
+		UVector<uint8_t> posNorm(kNormLimbs, 0u);
+		UVector<uint8_t> negNorm(kNormLimbs, 0u);
 		WideScalar* outData = out.data();
 		for (size_t i = 0; i < rows_; ++i)
 		{
 			const size_t aBase = i * cols_;
 			const size_t cBase = i * nCols;
-			std::fill(rowPos.begin(), rowPos.end(), 0ULL);
-			std::fill(rowNeg.begin(), rowNeg.end(), 0ULL);
+			UAlgorithm::fill(rowPos.begin(), rowPos.end(), 0ULL);
+			UAlgorithm::fill(rowNeg.begin(), rowNeg.end(), 0ULL);
 			for (size_t k = 0; k < cols_; ++k)
 			{
 				const Scalar aik = data_[aBase + k];
@@ -1660,7 +1674,12 @@ public:
 	// UDecimal::castTo<L2, R2>. When outStatuses is non-null it is resized to the element
 	// count and receives each element's UDecimalQuantizationStatus.
 	template <size_t L2, size_t R2>
-	void quantizeInto(UMatrix<L2, R2>& out, std::vector<UDecimalQuantizationStatus>* outStatuses = nullptr) const
+	void quantizeInto(UMatrix<L2, R2>& out, decltype(nullptr)) const
+	{
+		quantizeInto<L2, R2, UVector<UDecimalQuantizationStatus>>(out, static_cast<UVector<UDecimalQuantizationStatus>*>(nullptr));
+	}
+	template <size_t L2, size_t R2, typename StatusVec = UVector<UDecimalQuantizationStatus>>
+	void quantizeInto(UMatrix<L2, R2>& out, StatusVec* outStatuses = nullptr) const
 	{
 		if (rows_ != out.rows() || cols_ != out.cols())
 			throw std::invalid_argument("UMatrix::quantizeInto: shape mismatch");
@@ -1701,7 +1720,7 @@ public:
 	UMatrix& operator*=(const UMatrix& rhs)
 	{
 		UMatrix tmp = matMul(rhs);
-		*this = std::move(tmp);
+		*this = u_move(tmp);
 		return *this;
 	}
 
@@ -1716,9 +1735,17 @@ public:
 
 #ifndef __CUDA_ARCH__
 	// ---------- Residual-conserving exact weight-space delta update ----------
-	void applyDeltaInto(const std::vector<Exact>& deltas,
-						std::vector<Exact>& residuals,
-						std::vector<UDecimalQuantizationStatus>* statuses = nullptr)
+	template <typename DeltaVec, typename ResidVec>
+	void applyDeltaInto(const DeltaVec& deltas,
+						ResidVec& residuals,
+						decltype(nullptr))
+	{
+		applyDeltaInto<DeltaVec, ResidVec, UVector<UDecimalQuantizationStatus>>(deltas, residuals, static_cast<UVector<UDecimalQuantizationStatus>*>(nullptr));
+	}
+	template <typename DeltaVec, typename ResidVec, typename StatusVec = UVector<UDecimalQuantizationStatus>>
+	void applyDeltaInto(const DeltaVec& deltas,
+						ResidVec& residuals,
+						StatusVec* statuses = nullptr)
 	{
 		if (deltas.size() != data_.size() || residuals.size() != data_.size())
 			throw std::invalid_argument("UMatrix::applyDeltaInto: buffer size mismatch");
@@ -1776,7 +1803,7 @@ public:
 		FILE* f = nullptr;
 		return (fopen_s(&f, path, mode) == 0) ? f : nullptr;
 #else
-		return std::fopen(path, mode);
+		return fopen(path, mode);
 #endif
 	}
 
@@ -1887,7 +1914,7 @@ public:
 	{
 		static_assert(sizeof(bool) == 1, "UMatrix binary format requires sizeof(bool) == 1");
 		static_assert(sizeof(Scalar) == L + R + 1, "UMatrix binary format requires packed Scalar layout");
-		static_assert(std::is_trivially_copyable<Scalar>::value, "UMatrix binary format requires trivially copyable Scalar");
+		static_assert(u_is_trivially_copyable<Scalar>::value, "UMatrix binary format requires trivially copyable Scalar");
 		if (path == nullptr || path[0] == '\0') return false;
 		try
 		{
@@ -1904,7 +1931,7 @@ public:
 
 			// Compute canonical FNV-1a 64-bit checksum over header metadata + explicit element bytes.
 			uint64_t hash = fnv1a64Update(14695981039346656037ULL, hdr, kHeaderMetaBytes);
-			std::vector<uint8_t> elemBuf(kElemBytes);
+			UVector<uint8_t> elemBuf(kElemBytes);
 			for (size_t idx = 0; idx < data_.size(); ++idx)
 			{
 				const Scalar& v = data_[idx];
@@ -1915,24 +1942,27 @@ public:
 			}
 			writeLeU64(hdr + kHeaderMetaBytes, hash);
 
-			std::string tmpPath;
+			UVector<char> tmpPath;
 			bool tmpCreated = false;
 			try
 			{
-				tmpPath = std::string(path) + ".tmp";
-				std::unique_ptr<FILE, int(*)(FILE*)> fp(openBinaryFile(tmpPath.c_str(), "wb"), &std::fclose);
+				const size_t pathLen = strlen(path);
+				tmpPath.resize(pathLen + 5u);
+				UMemory::copyBytes(tmpPath.data(), path, pathLen);
+				UMemory::copyBytes(tmpPath.data() + pathLen, ".tmp", 5u);
+				umat_detail::UFileGuard fp(openBinaryFile(tmpPath.data(), "wb"));
 				if (!fp) return false;
 				tmpCreated = true;
-				bool ok = (std::fwrite(hdr, 1, kHeaderTotalBytes, fp.get()) == kHeaderTotalBytes);
+				bool ok = (fwrite(hdr, 1, kHeaderTotalBytes, fp.get()) == kHeaderTotalBytes);
 				for (size_t idx = 0; ok && idx < data_.size(); ++idx)
 				{
 					const Scalar& v = data_[idx];
 					for (size_t i = 0; i < L; ++i) elemBuf[i] = v.leftPair(i);
 					for (size_t i = 0; i < R; ++i) elemBuf[L + i] = v.rightPair(i);
 					elemBuf[L + R] = static_cast<uint8_t>((v.getSign() && !v.isZero()) ? 1u : 0u);
-					ok = (std::fwrite(elemBuf.data(), 1, kElemBytes, fp.get()) == kElemBytes);
+					ok = (fwrite(elemBuf.data(), 1, kElemBytes, fp.get()) == kElemBytes);
 				}
-				if (ok && std::fflush(fp.get()) != 0) ok = false;
+				if (ok && fflush(fp.get()) != 0) ok = false;
 #if defined(_WIN32) && !defined(__CUDA_ARCH__)
 				if (ok)
 				{
@@ -1947,31 +1977,45 @@ public:
 				}
 #endif
 				FILE* rawFp = fp.release();
-				if (std::fclose(rawFp) != 0) ok = false;
+				if (fclose(rawFp) != 0) ok = false;
 				if (!ok)
 				{
-					std::remove(tmpPath.c_str());
+					remove(tmpPath.data());
 					return false;
 				}
 #if defined(_WIN32)
-				if (MoveFileExA(tmpPath.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0)
+				if (MoveFileExA(tmpPath.data(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0)
 				{
-					std::remove(tmpPath.c_str());
+					remove(tmpPath.data());
 					return false;
 				}
 #else
-				if (std::rename(tmpPath.c_str(), path) != 0)
+				if (rename(tmpPath.data(), path) != 0)
 				{
-					std::remove(tmpPath.c_str());
+					remove(tmpPath.data());
 					return false;
 				}
 #if !defined(__CUDA_ARCH__)
 				{
-					const char* lastSlash = std::strrchr(path, '/');
-					const std::string dirPath = (lastSlash != nullptr)
-						? ((lastSlash == path) ? std::string("/") : std::string(path, static_cast<size_t>(lastSlash - path)))
-						: std::string(".");
-					const int dirFd = ::open(dirPath.c_str(), O_RDONLY);
+					const char* lastSlash = strrchr(path, '/');
+					UVector<char> dirBuf;
+					const char* dirCStr = ".";
+					if (lastSlash != nullptr)
+					{
+						if (lastSlash == path)
+						{
+							dirCStr = "/";
+						}
+						else
+						{
+							const size_t dlen = static_cast<size_t>(lastSlash - path);
+							dirBuf.resize(dlen + 1u);
+							UMemory::copyBytes(dirBuf.data(), path, dlen);
+							dirBuf[dlen] = '\0';
+							dirCStr = dirBuf.data();
+						}
+					}
+					const int dirFd = ::open(dirCStr, O_RDONLY);
 					if (dirFd >= 0)
 					{
 						(void)::fsync(dirFd);
@@ -1984,7 +2028,7 @@ public:
 			}
 			catch (...)
 			{
-				if (tmpCreated && !tmpPath.empty()) std::remove(tmpPath.c_str());
+				if (tmpCreated && !tmpPath.empty()) remove(tmpPath.data());
 				return false;
 			}
 		}
@@ -1998,15 +2042,15 @@ public:
 	{
 		static_assert(sizeof(bool) == 1, "UMatrix binary format requires sizeof(bool) == 1");
 		static_assert(sizeof(Scalar) == L + R + 1, "UMatrix binary format requires packed Scalar layout");
-		static_assert(std::is_trivially_copyable<Scalar>::value, "UMatrix binary format requires trivially copyable Scalar");
+		static_assert(u_is_trivially_copyable<Scalar>::value, "UMatrix binary format requires trivially copyable Scalar");
 		if (path == nullptr || path[0] == '\0') return false;
 		constexpr size_t kElemBytes = L + R + 1;
 		constexpr size_t kHeaderMetaBytes = 40;
 		constexpr size_t kHeaderTotalBytes = 48;
-		std::unique_ptr<FILE, int(*)(FILE*)> fp(openBinaryFile(path, "rb"), &std::fclose);
+		umat_detail::UFileGuard fp(openBinaryFile(path, "rb"));
 		if (!fp) return false;
 		uint8_t hdr[kHeaderTotalBytes]{};
-		if (std::fread(hdr, 1, kHeaderTotalBytes, fp.get()) != kHeaderTotalBytes) return false;
+		if (fread(hdr, 1, kHeaderTotalBytes, fp.get()) != kHeaderTotalBytes) return false;
 		if (hdr[0] != 'U' || hdr[1] != 'M' || hdr[2] != 'A' || hdr[3] != 'T') return false;
 		if (readLeU32(hdr + 4) != 1u) return false;
 		if (readLeU64(hdr + 8) != static_cast<uint64_t>(L)) return false;
@@ -2014,15 +2058,15 @@ public:
 		const uint64_t hdrRows = readLeU64(hdr + 24);
 		const uint64_t hdrCols = readLeU64(hdr + 32);
 		const uint64_t expectedSum = readLeU64(hdr + kHeaderMetaBytes);
-		if (hdrRows > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-			hdrCols > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+		if (hdrRows > static_cast<uint64_t>(SIZE_MAX) ||
+			hdrCols > static_cast<uint64_t>(SIZE_MAX))
 			return false;
 		const size_t newRows = static_cast<size_t>(hdrRows);
 		const size_t newCols = static_cast<size_t>(hdrCols);
 		size_t count = 0;
 		try { count = checkedProduct(newRows, newCols); }
 		catch (const std::length_error&) { return false; }
-		if (count > std::numeric_limits<size_t>::max() / kElemBytes) return false;
+		if (count > SIZE_MAX / kElemBytes) return false;
 		const size_t payloadBytes = count * kElemBytes;
 
 		// Verify exact file size BEFORE allocating payload buffer.
@@ -2032,13 +2076,13 @@ public:
 		if (fileSize - static_cast<uint64_t>(kHeaderTotalBytes) != static_cast<uint64_t>(payloadBytes))
 			return false;
 
-		std::vector<uint8_t> buf(payloadBytes);
-		if (payloadBytes > 0 && std::fread(buf.data(), 1, payloadBytes, fp.get()) != payloadBytes)
+		UVector<uint8_t> buf(payloadBytes);
+		if (payloadBytes > 0 && fread(buf.data(), 1, payloadBytes, fp.get()) != payloadBytes)
 			return false;
 		uint8_t extra = 0;
-		const bool exactEof = (std::fread(&extra, 1, 1, fp.get()) == 0) && (std::feof(fp.get()) != 0);
+		const bool exactEof = (fread(&extra, 1, 1, fp.get()) == 0) && (feof(fp.get()) != 0);
 		FILE* rawFp = fp.release();
-		const bool closeOk = (std::fclose(rawFp) == 0);
+		const bool closeOk = (fclose(rawFp) == 0);
 		if (!exactEof || !closeOk) return false;
 
 		uint64_t actualSum = fnv1a64Update(14695981039346656037ULL, hdr, kHeaderMetaBytes);
@@ -2046,7 +2090,7 @@ public:
 		if (actualSum != expectedSum) return false;
 
 		// Validate every element invariant before populating Scalar storage.
-		std::vector<Scalar> next(count);
+		UVector<Scalar> next(count);
 		for (size_t idx = 0; idx < count; ++idx)
 		{
 			const uint8_t* e = buf.data() + idx * kElemBytes;
@@ -2081,7 +2125,7 @@ public:
 	// Convert UMatrix<2, 2> into a 64-byte-aligned 4-byte int32_t tick matrix
 	// (optionally pre-packing RHS micro-panels for zero-unpack matMulWideInto).
 	template <size_t L2 = L, size_t R2 = R,
-	          typename std::enable_if<L2 == 2 && R2 == 2, int>::type = 0>
+	          typename u_enable_if<L2 == 2 && R2 == 2, int>::type = 0>
 	[[nodiscard]] UMatrixTick32 freeze(bool packAsRhs = true) const;
 };
 // 64-byte-aligned 4-byte int32_t tick storage for frozen UMatrix<2, 2> weights
@@ -2109,7 +2153,7 @@ private:
 	static size_t computeRowStride(size_t cols)
 	{
 		if (cols == 0) return 0;
-		if (cols > std::numeric_limits<size_t>::max() - 15u)
+		if (cols > SIZE_MAX - 15u)
 			throw std::length_error("UMatrixTick32: row stride overflows size_t");
 		return (cols + 15u) & ~size_t{15u};
 	}
@@ -2132,7 +2176,7 @@ public:
 	{
 		const size_t total = m_ticks.count;
 		if (total > 0)
-			std::memset(m_ticks.data(), 0, total * sizeof(int32_t));
+			UMemory::zeroBytes(m_ticks.data(), total * sizeof(int32_t));
 	}
 
 	UMatrixTick32(const UMatrixTick32& other)
@@ -2144,9 +2188,9 @@ public:
 		, m_bPanelWidth(other.m_bPanelWidth)
 	{
 		if (m_ticks.count > 0)
-			std::memcpy(m_ticks.data(), other.m_ticks.data(), m_ticks.count * sizeof(int32_t));
+			UMemory::copyBytes(m_ticks.data(), other.m_ticks.data(), m_ticks.count * sizeof(int32_t));
 		if (m_bPanels.count > 0)
-			std::memcpy(m_bPanels.data(), other.m_bPanels.data(), m_bPanels.count * sizeof(int32_t));
+			UMemory::copyBytes(m_bPanels.data(), other.m_bPanels.data(), m_bPanels.count * sizeof(int32_t));
 	}
 
 	UMatrixTick32& operator=(const UMatrixTick32& other)
@@ -2154,7 +2198,7 @@ public:
 		if (this != &other)
 		{
 			UMatrixTick32 tmp(other);
-			*this = std::move(tmp);
+			*this = u_move(tmp);
 		}
 		return *this;
 	}
@@ -2163,8 +2207,8 @@ public:
 		: m_rows(other.m_rows)
 		, m_cols(other.m_cols)
 		, m_rowStride(other.m_rowStride)
-		, m_ticks(std::move(other.m_ticks))
-		, m_bPanels(std::move(other.m_bPanels))
+		, m_ticks(u_move(other.m_ticks))
+		, m_bPanels(u_move(other.m_bPanels))
 		, m_bPanelWidth(other.m_bPanelWidth)
 	{
 		other.m_rows = 0;
@@ -2180,8 +2224,8 @@ public:
 			m_rows = other.m_rows;
 			m_cols = other.m_cols;
 			m_rowStride = other.m_rowStride;
-			m_ticks = std::move(other.m_ticks);
-			m_bPanels = std::move(other.m_bPanels);
+			m_ticks = u_move(other.m_ticks);
+			m_bPanels = u_move(other.m_bPanels);
 			m_bPanelWidth = other.m_bPanelWidth;
 			other.m_rows = 0;
 			other.m_cols = 0;
@@ -2362,7 +2406,7 @@ public:
 		if (K == 0)
 		{
 			const UDecimal<6, 4> zero{};
-			std::fill(out.data(), out.data() + umat_detail::checked_product(M, N), zero);
+			UAlgorithm::fill(out.data(), out.data() + umat_detail::checked_product(M, N), zero);
 			return;
 		}
 		const size_t aSize = umat_detail::checked_product(M, K);
@@ -2399,7 +2443,7 @@ public:
 		if (xLen == 0)
 		{
 			const UDecimal<6, 4> zero{};
-			std::fill(outData, outData + a.m_rows, zero);
+			UAlgorithm::fill(outData, outData + a.m_rows, zero);
 			return;
 		}
 		constexpr size_t kFold = 512;
@@ -2429,7 +2473,7 @@ public:
 		if (x.m_rows == 0)
 		{
 			const UDecimal<6, 4> zero{};
-			std::fill(out.data(), out.data() + a.m_rows, zero);
+			UAlgorithm::fill(out.data(), out.data() + a.m_rows, zero);
 			return;
 		}
 		umat_detail::AlignedInt32Buf xContig(x.m_rows);
@@ -2444,7 +2488,7 @@ public:
 #endif
 
 template <size_t L, size_t R>
-template <size_t L2, size_t R2, typename std::enable_if<L2 == 2 && R2 == 2, int>::type>
+template <size_t L2, size_t R2, typename u_enable_if<L2 == 2 && R2 == 2, int>::type>
 inline UMatrixTick32 UMatrix<L, R>::freeze(bool packAsRhs) const
 {
 	return UMatrixTick32::fromMatrix(*this, packAsRhs);

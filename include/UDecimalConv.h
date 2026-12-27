@@ -45,10 +45,12 @@
 
 #include "UDecimal.h"
 
-#include <cstddef>
-#include <cassert>
-#include <cstdint>
-#include <cstring>
+#include "UMath.h"
+#include "UMemory.h"
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64) || defined(_M_ARM64))
 #  include <intrin.h>
 #endif
@@ -472,7 +474,7 @@ inline UDecimal<2, 2> tick_to_udec2(int32_t t) noexcept {
 [[nodiscard]] inline double udec2_to_double_exact(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
 	const uint64_t bits = udec2_to_fp64_bits_scalar(v, st);
 	double d = 0.0;
-	std::memcpy(&d, &bits, sizeof(double));
+	UMemory::copyBytes(&d, &bits, sizeof(double));
 	return d;
 }
 
@@ -499,7 +501,7 @@ inline UDecimal<2, 2> tick_to_udec2(int32_t t) noexcept {
 
 [[nodiscard]] inline UDecimal<2, 2> double_to_udec2_exact(double d, ConvStatus* st = nullptr) noexcept {
 	uint64_t bits = 0;
-	std::memcpy(&bits, &d, sizeof(double));
+	UMemory::copyBytes(&bits, &d, sizeof(double));
 	return fp64_bits_to_udec2_scalar(bits, st);
 }
 
@@ -515,7 +517,7 @@ inline UDecimal<2, 2> tick_to_udec2(int32_t t) noexcept {
 [[nodiscard]] inline float udec2_to_float_exact(const UDecimal<2, 2>& v, ConvStatus* st = nullptr) noexcept {
 	const uint32_t bits = udec2_to_fp32_bits_scalar(v, st);
 	float f = 0.0f;
-	std::memcpy(&f, &bits, sizeof(float));
+	UMemory::copyBytes(&f, &bits, sizeof(float));
 	return f;
 }
 
@@ -542,7 +544,7 @@ inline UDecimal<2, 2> tick_to_udec2(int32_t t) noexcept {
 
 [[nodiscard]] inline UDecimal<2, 2> float_to_udec2_exact(float f, ConvStatus* st = nullptr) noexcept {
 	uint32_t bits = 0;
-	std::memcpy(&bits, &f, sizeof(float));
+	UMemory::copyBytes(&bits, &f, sizeof(float));
 	return fp32_bits_to_udec2_scalar(bits, st);
 }
 

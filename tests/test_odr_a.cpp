@@ -24,7 +24,12 @@
 #include "UDecimalConv.h"
 #include "UDecimalConv_cuda.cuh"
 #include "UDecimal_cuda.cuh"
+#include "UAlgorithm.h"
+#include "UMath.h"
 #include "UMatrix.h"
+#include "UMemory.h"
+#include "UTraits.h"
+#include "UVector.h"
 
 #include <cstdio>
 
@@ -36,6 +41,9 @@
 #endif
 #if defined(UDEC_CC_HD) || defined(UDEC_CUDA_HD)
 #  error "Internal CUDA header macro leaked into consumer TU!"
+#endif
+#if defined(U_TRAITS_HD) || defined(U_MEM_HD) || defined(U_MATH_HD) || defined(U_ALG_HD) || defined(U_VEC_HD)
+#  error "Internal U-header macro leaked into consumer TU!"
 #endif
 
 extern int udec_odr_tu_b_check();

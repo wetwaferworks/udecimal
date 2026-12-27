@@ -34,6 +34,8 @@
 #include <chrono>
 #include <climits>
 #include <cstdint>
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
