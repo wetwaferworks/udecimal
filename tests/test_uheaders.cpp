@@ -156,9 +156,10 @@ void test_umath() {
 	UMath::fmaBatchF64(da.data(), db.data(), dc.data(), dout.data(), N);
 	bool fmaOk = true;
 	for (size_t i = 0; i < N; ++i) {
-		if (UMath::fabs(dout[i] - std::fma(da[i], db[i], dc[i])) > 1e-12) fmaOk = false;
+		const double ref = std::fma(da[i], db[i], dc[i]);
+		if (UMath::doubleToBits(dout[i]) != UMath::doubleToBits(ref)) fmaOk = false;
 	}
-	check(fmaOk, "UMath::fmaBatchF64 SIMD vs scalar parity");
+	check(fmaOk, "UMath::fmaBatchF64 exact parity vs std::fma");
 
 	for (size_t i = 0; i < N; ++i) da[i] = static_cast<double>(i) * 2.25;
 	UMath::sqrtBatchF64(da.data(), dout.data(), N);
@@ -307,10 +308,125 @@ void test_sse42_avx_runtime_parity() {
 	udec_set_backend(prev);
 }
 
+// fmaBatchF64 must return the fused, single-rounding result bit for bit on
+// every backend rung (N1): hardware FMA rungs and the exact software core
+// behind the AVX / SSE4.2 / scalar rungs alike. NaN results are compared by
+// class only (payloads of invalid-operation NaNs are not part of the
+// contract); everything else must match std::fma exactly.
+bool fmaSameResult(double x, double y) {
+	if (std::isnan(x) || std::isnan(y)) return std::isnan(x) && std::isnan(y);
+	return UMath::doubleToBits(x) == UMath::doubleToBits(y);
+}
+
+void test_umath_fma_cross_rung() {
+	// Directed edge cases first: fused-only rescues, exact cancellation,
+	// subnormal products, RNE ties, signed zeros, overflow.
+	struct Triple { double a, b, c; };
+	const Triple directed[] = {
+		{1.0 + 0x1p-52, 1.0 + 0x1p-52, -(1.0 + 0x1p-51)}, // product residue 2^-104 survives only fused
+		{0x1.8p1023, 2.0, -0x1.8p1023},                    // unfused overflows to Inf; fused stays finite
+		{3.0, 2.0, -6.0},                                 // exact cancellation -> +0
+		{1.0 + 0x1p-52, 1.0, 0x1p-53},                    // tie between neighbours -> even
+		{0x1p-600, 0x1p-500, 0x1p-1074},                  // product underflows; c is the min subnormal
+		{0x1p-537, 0x1p-537, 0.0},                        // product is exactly the min subnormal
+		{0.0, 5.0, -0.0},                                 // (+0) + (-0) -> +0
+		{-0.0, 5.0, -0.0},                                // (-0) + (-0) -> -0
+		{1e308, 10.0, 0.0},                               // overflow -> +Inf
+		{-1e308, 10.0, -0.0},                             // overflow -> -Inf
+		{std::numeric_limits<double>::infinity(), 2.0, 1.0},   // Inf product
+		{std::numeric_limits<double>::infinity(), 0.0, 1.0},   // Inf * 0 -> NaN
+		{std::numeric_limits<double>::infinity(), 2.0,
+		 -std::numeric_limits<double>::infinity()},            // Inf - Inf -> NaN
+	};
+	constexpr size_t D = sizeof(directed) / sizeof(directed[0]);
+	// Randomized triples: wild bit patterns, near-cancellation, clustered exponents.
+	constexpr size_t R = 8192;
+	const size_t M = D + R;
+	UVector<double> ta(M), tb(M), tc(M), ref(M), out(M);
+	for (size_t i = 0; i < D; ++i) { ta[i] = directed[i].a; tb[i] = directed[i].b; tc[i] = directed[i].c; }
+	uint64_t rng = 0x5EED4B0120261227ULL;
+	auto nextBits = [&rng]() {
+		rng += 0x9E3779B97F4A7C15ULL;
+		uint64_t z = rng;
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+		return z ^ (z >> 31);
+	};
+	auto finiteFromBits = [&nextBits]() {
+		for (;;) {
+			const uint64_t bits = nextBits();
+			if (((bits >> 52) & 0x7FFULL) != 0x7FFULL) return UMath::bitsToDouble(bits);
+		}
+	};
+	for (size_t i = D; i < M; ++i) {
+		const size_t kind = i % 3;
+		if (kind == 0) {
+			ta[i] = finiteFromBits(); tb[i] = finiteFromBits(); tc[i] = finiteFromBits();
+		} else if (kind == 1) {
+			ta[i] = finiteFromBits(); tb[i] = finiteFromBits();
+			const double p = ta[i] * tb[i];
+			if (std::isfinite(p)) {
+				uint64_t pb = UMath::doubleToBits(p);
+				pb += static_cast<uint64_t>(static_cast<int64_t>(nextBits() % 9) - 4);
+				const double pc = UMath::bitsToDouble(pb);
+				tc[i] = std::isfinite(pc) ? -pc : 0.0;
+			} else {
+				tc[i] = finiteFromBits();
+			}
+		} else {
+			auto clustered = [&nextBits]() {
+				const uint64_t mant = nextBits() & 0x000FFFFFFFFFFFFFULL;
+				const uint64_t exp = 1000 + (nextBits() % 47); // exponents within +/-23 of 1023
+				const uint64_t sign = (nextBits() & 1ULL) << 63;
+				return UMath::bitsToDouble(sign | (exp << 52) | mant);
+			};
+			ta[i] = clustered(); tb[i] = clustered(); tc[i] = clustered();
+		}
+	}
+	for (size_t i = 0; i < M; ++i) ref[i] = std::fma(ta[i], tb[i], tc[i]);
+	auto runAndCompare = [&](const char* name, auto&& kernel) {
+		kernel(ta.data(), tb.data(), tc.data(), out.data(), M);
+		bool ok = true;
+		for (size_t i = 0; i < M; ++i) if (!fmaSameResult(out[i], ref[i])) ok = false;
+		check(ok, name);
+	};
+	runAndCompare("fma exact core vs std::fma (bit-exact)", [](const double* a, const double* b, const double* c, double* o, size_t n) {
+		for (size_t i = 0; i < n; ++i) o[i] = u_math_detail::fma_exact(a[i], b[i], c[i]);
+	});
+	runAndCompare("fma dispatch vs std::fma (bit-exact)", [](const double* a, const double* b, const double* c, double* o, size_t n) {
+		UMath::fmaBatchF64(a, b, c, o, n);
+	});
+#if U_MATH_HAS_AVX512
+	if (u_mem_detail::has_avx512())
+		runAndCompare("fma avx512 kernel vs std::fma (bit-exact)", [](const double* a, const double* b, const double* c, double* o, size_t n) {
+			u_math_detail::fma_batch_f64_avx512(a, b, c, o, n);
+		});
+#endif
+#if U_MATH_HAS_AVX2
+	if (u_mem_detail::has_avx2_fma())
+		runAndCompare("fma avx2 kernel vs std::fma (bit-exact)", [](const double* a, const double* b, const double* c, double* o, size_t n) {
+			u_math_detail::fma_batch_f64_avx2(a, b, c, o, n);
+		});
+#endif
+#if U_MATH_HAS_AVX
+	if (u_mem_detail::has_avx())
+		runAndCompare("fma avx kernel vs std::fma (bit-exact)", [](const double* a, const double* b, const double* c, double* o, size_t n) {
+			u_math_detail::fma_batch_f64_avx(a, b, c, o, n);
+		});
+#endif
+#if U_MATH_HAS_SSE42
+	if (u_mem_detail::has_sse42())
+		runAndCompare("fma sse42 kernel vs std::fma (bit-exact)", [](const double* a, const double* b, const double* c, double* o, size_t n) {
+			u_math_detail::fma_batch_f64_sse42(a, b, c, o, n);
+		});
+#endif
+}
+
 int main() {
 	test_utraits();
 	test_umemory();
 	test_umath();
+	test_umath_fma_cross_rung();
 	test_ualgorithm();
 	test_uvector();
 	test_sse42_avx_runtime_parity();
