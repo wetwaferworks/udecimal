@@ -6,8 +6,7 @@ Portable scalar C++ is the **default**. Both AVX-512 and CUDA are strictly opt-i
 
 ## Layout
 
-- `include/UDecimal.h` - Core `UDecimal<N>` (`uint8_t` limbs, `sizeof == 2*N + 1`, trivially copyable) and host-only `UDecimalExact`.
-- `include/UDecimal_avx512.h` - Opt-in (`UDEC_ENABLE_AVX512`) runtime CPUID+XGETBV selector (`Auto`, `Scalar`, `Avx512`), x86-64 AT&T inline-assembly ZMM kernels (GCC/Clang) and matching `_mm512_*` intrinsics (MSVC x64, where inline asm is forbidden; compiled without global `/arch:AVX512` so binaries remain safe on non-AVX-512 CPUs), plus safe scalar fallback.
+- `include/UDecimal.h` - Single self-contained header containing core `UDecimal<N>` (`uint8_t` limbs, `sizeof == 2*N + 1`, trivially copyable), host-only `UDecimalExact`, runtime CPUID+XGETBV selector (`Auto`, `Scalar`, `Avx512`), and opt-in (`UDEC_ENABLE_AVX512`) x86-64 AT&T inline-assembly ZMM kernels (GCC/Clang, no `-mavx512*` needed) plus matching `__declspec(noinline)` `_mm512_*` intrinsics (MSVC x64, no global `/arch:AVX512` needed) with safe scalar fallback.
 - `include/UDecimal_cuda.cuh` - Opt-in (`UDEC_ENABLE_CUDA`) CUDA kernels executing `UDecimal<2>` natively on GPU via `UDEC_HD`.
 - `src/udecimal_battery.cpp` - Portable console adversarial & fuzz test battery (1,502,819+ checks, 288,000 fuzz ops, portable pure-C++ 128-bit oracle, SHA-256 verification).
 - `cuda/udecimal_cuda_parity.cu` - Live GPU vs. CPU bit-exact parity harness (16,384 cases across 6 kernels, 98,304 checks).
@@ -87,6 +86,12 @@ As documented in Helium's senior C/C++ review:
 - **Where `UDecimal` shines:** Deterministic financial/accounting ledgers, exact decimal accumulation, compiler-independent golden-reference arithmetic, and residual-conserving verification baselines where exact base-10 behavior matters more than raw bit density.
 - **Where it does not fit directly:** Production LLM weight storage or inner-loop GEMV/GEMM. Each `uint8_t` base-100 limb stores `log2(100) ~= 6.64` bits instead of `8` (~17% bit-density loss), `sizeof(UDecimal<2>) == 5` is non-power-of-two aligned, uniform fixed-point resolution spends equal budget near `9999` and near `0.0001`, and `UDecimalExact` allocates on the heap.
 - **How opt-in AVX-512 & CUDA help:** Batch conversion and arithmetic kernels (`udec2_add_batch`, `sub`, `mul`, `div`, `to_ticks`, `from_ticks`) amortize overhead across 16-wide ZMM lanes or thousands of GPU threads when batch base-100 processing is needed, while live LLM weights should stay in packed power-of-two formats (such as NanoTensor/int4/int8 with block scales).
+
+## Code Style & Static Analysis
+
+- `.clang-format` - Google C++17 style baseline (`BasedOnStyle: Google`, `ColumnLimit: 100`, `PointerAlignment: Left`, sorted includes), with `// clang-format off/on` around raw x86-64 AT&T `__asm__` kernels.
+- `.clang-tidy` - Enables `google-*`, `bugprone-*`, `performance-*`, `modernize-*`, and `clang-analyzer-*` (excluding noisy/breaking rules for public API names, fixed-size arrays, and inline-asm/CUDA idioms).
+- Header guards follow Google style (`UDECIMAL_INCLUDE_UDECIMAL_H_`, `UDECIMAL_INCLUDE_UDECIMAL_CUDA_CUH_`), includes are ordered per Google style, and all code compiles cleanly with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wimplicit-fallthrough -Wcast-qual -Wold-style-cast` (GCC/Clang) and `/W4` (MSVC).
 
 ## Credits
 

@@ -14,6 +14,7 @@
 #include "UDecimal_cuda.cuh"
 
 #include <cuda_runtime.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -90,6 +91,16 @@ struct Sha256
 		return 2; \
 	} \
 } while (0)
+
+static std::string fmtHost(const UDecimal<2>& v)
+{
+	char buf[32];
+	uint32_t hi = static_cast<uint32_t>(v.leftPair(0)) * 100u + static_cast<uint32_t>(v.leftPair(1));
+	bool neg = v.getSign() && !v.isZero();
+	std::snprintf(buf, sizeof(buf), "%s%u.%02u%02u", neg ? "-" : "", hi,
+		static_cast<unsigned>(v.rightPair(0)), static_cast<unsigned>(v.rightPair(1)));
+	return std::string(buf);
+}
 
 static UDecimal<2> fromTickHost(int32_t t)
 {
@@ -204,6 +215,26 @@ int main()
 		hash.update(&g_div[i], sizeof(UDecimal<2>));
 	}
 
+	std::printf("-----------------------------------------------------------------\n");
+	std::printf("  Live GPU vs CPU Sample Equations (UDecimal<2> native on GPU):\n");
+	const size_t sampleIdxs[] = {0, 1, 2, 17, 127, 1023, 8191, N - 1};
+	for (size_t idx : sampleIdxs)
+	{
+		if (idx >= N) continue;
+		UDecimal<2> c_add = ha[idx] + hb[idx];
+		UDecimal<2> c_sub = ha[idx] - hb[idx];
+		UDecimal<2> c_mul = ha[idx] * hb[idx];
+		UDecimal<2> c_div = ha[idx] / hb[idx];
+		bool ok = (g_add[idx] == c_add) && (g_sub[idx] == c_sub)
+			&& (g_mul[idx] == c_mul) && (g_div[idx] == c_div)
+			&& (g_a[idx] == ha[idx]) && (h_rt[idx] == ta[idx]);
+		std::string sa = fmtHost(ha[idx]), sb = fmtHost(hb[idx]);
+		std::printf("  [%s] idx=%5zu | %s + %s = %s (cpu %s) | * = %s | / = %s\n",
+			ok ? "MATCH" : "FAIL ", idx, sa.c_str(), sb.c_str(),
+			fmtHost(g_add[idx]).c_str(), fmtHost(c_add).c_str(),
+			fmtHost(g_mul[idx]).c_str(), fmtHost(g_div[idx]).c_str());
+	}
+	std::printf("-----------------------------------------------------------------\n");
 	std::printf("  Cases tested  : %zu (6 kernels: conv x2, +, -, *, /)\n", N);
 	std::printf("  checks=%ld fails=%ld\n", checks, fails);
 	std::printf("  CUDA_SHA256=%s\n", hash.hex().c_str());

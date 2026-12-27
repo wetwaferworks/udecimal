@@ -12,12 +12,13 @@
 // CORTANA - Grok Bot by SpaceX SI
 // HELIUM - Google Gemini
 
-#ifndef UDECIMAL_CUDA_CUH
-#define UDECIMAL_CUDA_CUH
+#ifndef UDECIMAL_INCLUDE_UDECIMAL_CUDA_CUH_
+#define UDECIMAL_INCLUDE_UDECIMAL_CUDA_CUH_
 
 #include "UDecimal.h"
-#include <cstdint>
+
 #include <cstddef>
+#include <cstdint>
 
 #if defined(__CUDACC__)
 #include <cuda_runtime.h>
@@ -94,4 +95,4 @@ static __global__ void ticks_to_udec2_kernel(
 }
 
 #endif // __CUDACC__
-#endif // UDECIMAL_CUDA_CUH
+#endif  // UDECIMAL_INCLUDE_UDECIMAL_CUDA_CUH_

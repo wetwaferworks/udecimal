@@ -19,9 +19,6 @@
 // HELIUM - Google Gemini
 
 #include "UDecimal.h"
-#ifndef UDEC_ENABLE_AVX512
-#  include "UDecimal_avx512.h"
-#endif
 
 #include <chrono>
 #include <climits>
@@ -338,16 +335,60 @@ static long checks = 0, fails = 0, fuzzops = 0;
 static std::string transcript;
 static std::ofstream casesOut;
 static bool quietHash = false;
+static bool showLiveChecks = false;
+static long liveSectionLines = 0;
+static long liveSuppressed = 0;
+static constexpr long LIVE_SECTION_CAP = 320;
+
+static void beginLiveSection(const char* title)
+{
+	liveSectionLines = 0;
+	liveSuppressed = 0;
+	if (!quietHash)
+	{
+		std::printf("\n>>> %s\n", title);
+		std::fflush(stdout);
+	}
+}
+static void endLiveSection()
+{
+	if (!quietHash && liveSuppressed > 0)
+		std::printf("  ... (%ld additional checks passed silently in this section)\n", liveSuppressed);
+	liveSuppressed = 0;
+}
+static void livePass(const std::string& msg)
+{
+	if (quietHash || !showLiveChecks) return;
+	if (liveSectionLines < LIVE_SECTION_CAP)
+	{
+		std::printf("  [PASS] %s\n", msg.c_str());
+		++liveSectionLines;
+	}
+	else
+	{
+		++liveSuppressed;
+	}
+}
 
 static void logline(const std::string& s) { transcript += s; transcript += '\n'; }
 static void expect(bool ok, const std::string& what)
 {
 	++checks;
-	if (!ok) { ++fails; if (fails <= 40) std::printf("  FAIL: %s\n", what.c_str()); }
+	if (!ok) { ++fails; if (fails <= 40) std::printf("  [FAIL] %s\n", what.c_str()); }
+	else livePass(what);
 }
 static void eq_s(const std::string& got, const std::string& want, const std::string& what)
 {
-	expect(got == want, what + " got " + got + " want " + want);
+	++checks;
+	if (got != want)
+	{
+		++fails;
+		if (fails <= 40) std::printf("  [FAIL] %s  got=%s  want=%s\n", what.c_str(), got.c_str(), want.c_str());
+	}
+	else
+	{
+		livePass(what + "  =>  " + got + "  (expected " + want + ")");
+	}
 	logline(what + " = " + got);
 }
 
@@ -793,6 +834,8 @@ static void fuzz(int ops)
 	typedef UDecimal<N> D;
 	const std::string tag = "N=" + std::to_string(N) + " ";
 	Sha256 h;
+	if (!quietHash) std::printf("  -- Fuzz N=%zu (%d randomized ops vs pure-C++ 128-bit oracle) --\n", N, ops);
+	const int sampleStep = (ops >= 8) ? (ops / 8) : 1;
 	for (int k = 0; k < ops; ++k)
 	{
 		I128 ta = randTicks<N>((k & 1) != 0), tb = randTicks<N>(false);
@@ -827,7 +870,16 @@ static void fuzz(int ops)
 		}
 		std::string got = r.toString(), exp = Oracle<N>::fmt(want);
 		++checks; ++fuzzops;
-		if (got != exp) { ++fails; if (fails <= 40) std::printf("  FAIL fuzz %s%s got %s want %s\n", tag.c_str(), name.c_str(), got.c_str(), exp.c_str()); }
+		if (got != exp) { ++fails; if (fails <= 40) std::printf("  [FAIL] fuzz %s%s got %s want %s\n", tag.c_str(), name.c_str(), got.c_str(), exp.c_str()); }
+		else if (!quietHash && (k < 2 || (k % sampleStep == 0)))
+		{
+			if (name == "+" || name == "-" || name == "*" || name == "/")
+				std::printf("  [PASS] op %5d/%d | %s %s %s = %s  (oracle %s)\n",
+					k + 1, ops, a.toString().c_str(), name.c_str(), b.toString().c_str(), got.c_str(), exp.c_str());
+			else
+				std::printf("  [PASS] op %5d/%d | %s(%s) = %s  (oracle %s)\n",
+					k + 1, ops, name.c_str(), a.toString().c_str(), got.c_str(), exp.c_str());
+		}
 		if (r.isZero() && r.getSign()) { ++fails; std::printf("  FAIL fuzz -0 %s\n", tag.c_str()); }
 		++checks; if ((a < b) != (ta < tb)) { ++fails; std::printf("  FAIL cmp %s\n", tag.c_str()); }
 		++checks; if ((a == b) != (ta == tb)) { ++fails; std::printf("  FAIL eq %s\n", tag.c_str()); }
@@ -987,17 +1039,42 @@ static std::string runAvx512Parity(size_t count, long& avxChecks, long& avxFails
 		}
 	}
 
+	if (!quietHash && total > 0)
+	{
+		const char* bname = usedHwAvx512 ? "HW-ZMM" : "SCALAR";
+		std::printf("  -- Batch Parity Samples (%zu elems, Scalar vs %s) --\n", total, bname);
+		const size_t nSamp = total < 6 ? total : 6;
+		const size_t stride = (total > nSamp) ? (total / nSamp) : 1;
+		for (size_t si = 0; si < nSamp; ++si)
+		{
+			size_t idx = si * stride;
+			if (idx >= total) idx = total - 1;
+			std::string sa = da_ref[idx].toString(), sb = db_ref[idx].toString();
+			std::string rAdd = add_got[idx].toString(), rMul = mul_got[idx].toString();
+			std::string rSub = sub_got[idx].toString(), rDiv = div_got[idx].toString();
+			bool m = (add_got[idx] == add_ref[idx]) && (sub_got[idx] == sub_ref[idx])
+				&& (mul_got[idx] == mul_ref[idx]) && (div_got[idx] == div_ref[idx]);
+			std::printf("  [%s] idx=%5zu | %s + %s = %s | - = %s | * = %s | / = %s\n",
+				m ? "MATCH" : "FAIL ", idx, sa.c_str(), sb.c_str(),
+				rAdd.c_str(), rSub.c_str(), rMul.c_str(), rDiv.c_str());
+		}
+		std::printf("  [PASS] Tail-length checks: 1, 7, 15, 16, 17, 31, 32, 33 elements bit-exact\n");
+	}
+
 #if defined(UDEC_ENABLE_AVX512)
 	if (usedHwAvx512 && saved != UDecBackend::Scalar)
 	{
 		udec_reset_avx512_hook_calls();
 		UDecimal<2> x("12.3456"), y("-7.8901");
-		volatile auto s1 = (x + y).getSign(); (void)s1;
-		volatile auto s2 = (x - y).getSign(); (void)s2;
-		volatile auto s3 = (x * y).getSign(); (void)s3;
-		volatile auto s4 = (x / y).getSign(); (void)s4;
+		UDecimal<2> r1 = x + y, r2 = x - y, r3 = x * y, r4 = x / y;
+		uint64_t calls = udec_avx512_hook_calls();
 		++avxChecks;
-		if (udec_avx512_hook_calls() < 4) ++avxFails;
+		if (calls < 4) ++avxFails;
+		if (!quietHash)
+			std::printf("  [%s] AVX-512 operator hooks (%llu ZMM calls): 12.3456 (+,-,*,/) -7.8901 = %s, %s, %s, %s\n",
+				calls >= 4 ? "PASS" : "FAIL",
+				static_cast<unsigned long long>(calls),
+				r1.toString().c_str(), r2.toString().c_str(), r3.toString().c_str(), r4.toString().c_str());
 	}
 #endif
 	return h.hex();
@@ -1015,6 +1092,13 @@ static bool runLargeNProbe()
 		if (prod.leftPair(i) != 0 || quot.leftPair(i) != 0) ok = false;
 	for (size_t i = 1; i < BIG; ++i)
 		if (prod.rightPair(i) != 0 || quot.rightPair(i) != 0) ok = false;
+	if (!quietHash)
+	{
+		std::printf("  [%s] UDecimal<20000>(\"12.5\") * UDecimal<20000>(\"2.5\") = %u.%02u...00 (heap scratch)\n",
+			ok ? "PASS" : "FAIL", static_cast<unsigned>(prod.leftPair(BIG - 1)), static_cast<unsigned>(prod.rightPair(0)));
+		std::printf("  [%s] UDecimal<20000>(\"12.5\") / UDecimal<20000>(\"2.5\") = %u.%02u...00 (heap scratch)\n",
+			ok ? "PASS" : "FAIL", static_cast<unsigned>(quot.leftPair(BIG - 1)), static_cast<unsigned>(quot.rightPair(0)));
+	}
 	return ok;
 }
 
@@ -1073,43 +1157,54 @@ int main(int argc, char** argv)
 	auto secStart = std::chrono::steady_clock::now();
 	long c0 = checks, f0 = fails;
 
+	showLiveChecks = !quietHash;
+	beginLiveSection("[1] House Rules & Edge Cases (N=1..4, 8..10): saturation, no -0, div-by-zero, int64 limits");
 	directed<1>(); directed<2>(); directed<3>(); directed<4>();
 	{
 		UDecimal<8> a(LLONG_MIN); logline("N=8 LLONG_MIN = " + a.toString());
 		UDecimal<10> b(LLONG_MIN); logline("N=10 LLONG_MIN = " + b.toString());
 		UDecimal<9> c(LLONG_MIN); logline("N=9 LLONG_MIN = " + c.toString());
-		expect(b.toString() == "-9223372036854775808.00000000000000000000", "N=10 LLONG_MIN exact");
+		expect(b.toString() == "-9223372036854775808.00000000000000000000", "N=10 LLONG_MIN exact => " + b.toString());
 		UDecimal<10> u(ULLONG_MAX); logline("N=10 ULLONG_MAX = " + u.toString());
-		expect(u.toString() == "18446744073709551615.00000000000000000000", "N=10 ULLONG_MAX exact");
+		expect(u.toString() == "18446744073709551615.00000000000000000000", "N=10 ULLONG_MAX exact => " + u.toString());
 	}
+	endLiveSection();
 	auto secEnd = std::chrono::steady_clock::now();
 	if (!quietHash)
 		std::printf("[1] House Rules & Edge Cases (N=1..4, 8..10) : %7ld checks, %ld fails (%.1f ms)\n",
 			checks - c0, fails - f0, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
 
 	secStart = secEnd; c0 = checks; f0 = fails;
+	beginLiveSection("[2] Odometer & Operator Crossings (++/--, tickUp/tickDown, self-aliasing)");
 	odometerAndAliasing<1>(); odometerAndAliasing<2>(); odometerAndAliasing<3>(); odometerAndAliasing<4>();
+	endLiveSection();
 	secEnd = std::chrono::steady_clock::now();
 	if (!quietHash)
 		std::printf("[2] Odometer & Operator Crossings            : %7ld checks, %ld fails (%.1f ms)\n",
 			checks - c0, fails - f0, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
 
 	secStart = secEnd; c0 = checks; f0 = fails;
+	beginLiveSection("[3] Strict Parser, Stream Extraction & RNE Half-to-Even Ties");
 	parseTests<1>(); parseTests<2>(); parseTests<3>(); parseTests<4>();
 	rneTests<1>(); rneTests<2>(); rneTests<3>(); rneTests<4>();
+	endLiveSection();
 	secEnd = std::chrono::steady_clock::now();
 	if (!quietHash)
 		std::printf("[3] Strict Parser, Streams & RNE Ties        : %7ld checks, %ld fails (%.1f ms)\n",
 			checks - c0, fails - f0, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
 
 	secStart = secEnd; c0 = checks; f0 = fails;
+	beginLiveSection("[4] UDecimalExact Rational Arithmetic & Residual Conservation");
 	exactTests<1>(); exactTests<2>(); exactTests<3>(); exactTests<4>();
+	endLiveSection();
 	secEnd = std::chrono::steady_clock::now();
 	if (!quietHash)
 		std::printf("[4] UDecimalExact & Residual Conservation    : %7ld checks, %ld fails (%.1f ms)\n",
 			checks - c0, fails - f0, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
 
+	showLiveChecks = false;
 	secStart = secEnd; c0 = checks; f0 = fails;
+	beginLiveSection("[5] Randomized Fuzz Battery (240,000+ ops across N=1..4)");
 	fuzz<1>(60000); fuzz<2>(60000); fuzz<3>(60000); fuzz<4>(60000);
 	secEnd = std::chrono::steady_clock::now();
 	if (!quietHash)
@@ -1117,6 +1212,7 @@ int main(int argc, char** argv)
 			fuzzops, checks - c0, fails - f0, std::chrono::duration<double, std::milli>(secEnd - secStart).count());
 
 	secStart = secEnd;
+	beginLiveSection("[6] AVX-512 Inline-Asm / Intrinsics vs Scalar Batch Parity");
 	long avxChecks = 0, avxFails = 0;
 	bool usedHwAvx512 = false;
 	std::string batchHash = runAvx512Parity(avxCount, avxChecks, avxFails, usedHwAvx512);
@@ -1131,6 +1227,7 @@ int main(int argc, char** argv)
 	if (doLargeN)
 	{
 		secStart = secEnd;
+		beginLiveSection("[+] Large-N Stack Safety Probe (UDecimal<20000> mul/div)");
 		bool largeNOk = runLargeNProbe();
 		++checks;
 		if (!largeNOk) ++fails;

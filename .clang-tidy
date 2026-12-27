@@ -1,0 +1,21 @@
+---
+Checks: >-
+  -*,
+  google-*,
+  bugprone-*,
+  performance-*,
+  modernize-*,
+  clang-analyzer-*,
+  -google-runtime-int,
+  -google-build-using-namespace,
+  -google-readability-todo,
+  -modernize-use-trailing-return-type,
+  -modernize-avoid-c-arrays,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -clang-analyzer-core.UndefinedBinaryOperatorResult
+WarningsAsErrors: ''
+HeaderFilterRegex: 'include/UDecimal(\.h|_cuda\.cuh)$'
+FormatStyle: file
+...
