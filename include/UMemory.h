@@ -80,6 +80,14 @@
 namespace u_mem_detail
 {
 #if U_MEM_X86_64
+// Maintenance note: detect_simd_mask is a second, independent CPUID
+// implementation alongside query_cpu_info in UDecimal.h. It exists because
+// the lightweight headers cannot depend on UDecimal.h, and it produces one
+// extra bit the core ladder does not expose (AVX2+FMA, mask 4, consumed by
+// UMath's dispatch). The two implementations must agree on every shared
+// condition (SSE4.1 and SSE4.2 required as a pair, OSXSAVE checked before
+// XCR0, YMM mask 0x06, ZMM mask 0xE6, AVX-512 F/DQ/BW/VL); any gating change
+// must be mirrored in both places.
 inline uint32_t detect_simd_mask() noexcept
 {
 	uint32_t mask = 0u;

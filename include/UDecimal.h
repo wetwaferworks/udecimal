@@ -747,6 +747,13 @@ struct BigUInt {
 		const bool lsbOdd = (len > 0) && ((w[0] & 1u) != 0u);
 		if (guard && (sticky || lsbOdd))
 		{
+			// The (void) is safe, not a swallowed failure: addSmall can
+			// only fail when a carry runs past the fixed capacity, and
+			// after a right shift by at least one bit the top word always
+			// has a clear high bit (bit-shift branch) or the length has
+			// shrunk (word-shift branch), so the +1 carry chain always
+			// terminates inside the array. An emptied value takes
+			// addSmall's construct-from-empty path, which cannot fail.
 			(void)addSmall(1u);
 		}
 	}
