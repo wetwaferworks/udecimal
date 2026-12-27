@@ -2,7 +2,7 @@
 
 Compact base-100 rolling fixed-point decimal library in C++17 (`UDecimal<N>`) with an exact rational companion (`UDecimalExact`), strict decimal parsing, residual-conserving updates, and opt-in **AVX-512** and **CUDA** acceleration backends.
 
-Portable scalar C++ is the **default**. Both AVX-512 and CUDA are strictly opt-in via CMake options and preprocessor macros.
+CMake builds enable **AVX-512** (`UDEC_AVX512=ON`) and **CUDA** (`UDEC_CUDA=ON`) by default, with automatic runtime CPUID+XGETBV fallback to portable scalar C++ on non-AVX-512 CPUs and graceful CPU fallback when no CUDA toolkit is installed. Pass `-DUDEC_AVX512=OFF -DUDEC_CUDA=OFF` for a pure scalar build.
 
 ## Layout
 
