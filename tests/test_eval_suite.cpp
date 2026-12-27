@@ -1283,7 +1283,7 @@ inline TrainRunSummary trainUDecimalB(const DatasetB& ds, size_t epochs, size_t 
         auto worker = [&](size_t tid) {
             for (size_t i = tid; i < N; i += numThreads)
             {
-                UDecimal<4, 8> logits[K];
+                UDecimal<4, 8> logits[DatasetB::K];
                 UDecimal<4, 8> maxLogit{};
                 for (size_t k = 0; k < K; ++k)
                 {
@@ -1293,7 +1293,7 @@ inline TrainRunSummary trainUDecimalB(const DatasetB& ds, size_t epochs, size_t 
                     logits[k] = acc;
                     if (k == 0 || acc > maxLogit) maxLogit = acc;
                 }
-                UDecimal<4, 8> exps[K];
+                UDecimal<4, 8> exps[DatasetB::K];
                 UDecimal<4, 8> sumExp{};
                 size_t bestK = 0;
                 for (size_t k = 0; k < K; ++k)
@@ -1343,7 +1343,7 @@ inline TrainRunSummary trainUDecimalB(const DatasetB& ds, size_t epochs, size_t 
         auto gradWorker = [&](size_t tid) {
             for (size_t i = tid; i < DatasetB::NTrain; i += numThreads)
             {
-                UDecimal<4, 8> logits[K];
+                UDecimal<4, 8> logits[DatasetB::K];
                 UDecimal<4, 8> maxLogit{};
                 for (size_t k = 0; k < K; ++k)
                 {
@@ -1353,7 +1353,7 @@ inline TrainRunSummary trainUDecimalB(const DatasetB& ds, size_t epochs, size_t 
                     logits[k] = acc;
                     if (k == 0 || acc > maxLogit) maxLogit = acc;
                 }
-                UDecimal<4, 8> exps[K];
+                UDecimal<4, 8> exps[DatasetB::K];
                 UDecimal<4, 8> sumExp{};
                 for (size_t k = 0; k < K; ++k)
                 {
@@ -1452,7 +1452,7 @@ inline TrainRunSummary trainBinaryWeightB(
         size_t correct = 0;
         for (size_t i = 0; i < N; ++i)
         {
-            double logits[K]{};
+            double logits[DatasetB::K]{};
             double maxL = -1e30;
             size_t bestK = 0;
             for (size_t k = 0; k < K; ++k)
@@ -1463,7 +1463,7 @@ inline TrainRunSummary trainBinaryWeightB(
                 logits[k] = acc;
                 if (k == 0 || acc > maxL) { maxL = acc; bestK = k; }
             }
-            double exps[K]{};
+            double exps[DatasetB::K]{};
             double sumE = 0.0;
             for (size_t k = 0; k < K; ++k) { exps[k] = std::exp(logits[k] - maxL); sumE += exps[k]; }
             const double pTrue = std::max(exps[Y[i]] / sumE, 1e-12);
@@ -1483,7 +1483,7 @@ inline TrainRunSummary trainBinaryWeightB(
         std::array<double, WSize> grad{};
         for (size_t i = 0; i < DatasetB::NTrain; ++i)
         {
-            double logits[K]{};
+            double logits[DatasetB::K]{};
             double maxL = -1e30;
             for (size_t k = 0; k < K; ++k)
             {
@@ -1493,7 +1493,7 @@ inline TrainRunSummary trainBinaryWeightB(
                 logits[k] = acc;
                 if (k == 0 || acc > maxL) maxL = acc;
             }
-            double exps[K]{};
+            double exps[DatasetB::K]{};
             double sumE = 0.0;
             for (size_t k = 0; k < K; ++k) { exps[k] = std::exp(logits[k] - maxL); sumE += exps[k]; }
             for (size_t k = 0; k < K; ++k)
