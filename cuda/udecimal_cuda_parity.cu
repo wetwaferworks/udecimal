@@ -92,14 +92,13 @@ struct Sha256
 	} \
 } while (0)
 
-static std::string fmtHost(const UDecimal<2>& v)
+static const char* fmtHostBuf(const UDecimal<2>& v, char (&buf)[32]) noexcept
 {
-	char buf[32];
 	uint32_t hi = static_cast<uint32_t>(v.leftPair(0)) * 100u + static_cast<uint32_t>(v.leftPair(1));
 	bool neg = v.getSign() && !v.isZero();
 	std::snprintf(buf, sizeof(buf), "%s%u.%02u%02u", neg ? "-" : "", hi,
 		static_cast<unsigned>(v.rightPair(0)), static_cast<unsigned>(v.rightPair(1)));
-	return std::string(buf);
+	return buf;
 }
 
 static UDecimal<2> fromTickHost(int32_t t)
@@ -218,6 +217,7 @@ int main()
 	std::printf("-----------------------------------------------------------------\n");
 	std::printf("  Live GPU vs CPU Sample Equations (UDecimal<2> native on GPU):\n");
 	const size_t sampleIdxs[] = {0, 1, 2, 17, 127, 1023, 8191, N - 1};
+	char ba[32], bb[32], bga[32], bca[32], bgm[32], bgd[32];
 	for (size_t idx : sampleIdxs)
 	{
 		if (idx >= N) continue;
@@ -228,11 +228,11 @@ int main()
 		bool ok = (g_add[idx] == c_add) && (g_sub[idx] == c_sub)
 			&& (g_mul[idx] == c_mul) && (g_div[idx] == c_div)
 			&& (g_a[idx] == ha[idx]) && (h_rt[idx] == ta[idx]);
-		std::string sa = fmtHost(ha[idx]), sb = fmtHost(hb[idx]);
 		std::printf("  [%s] idx=%5zu | %s + %s = %s (cpu %s) | * = %s | / = %s\n",
-			ok ? "MATCH" : "FAIL ", idx, sa.c_str(), sb.c_str(),
-			fmtHost(g_add[idx]).c_str(), fmtHost(c_add).c_str(),
-			fmtHost(g_mul[idx]).c_str(), fmtHost(g_div[idx]).c_str());
+			ok ? "MATCH" : "FAIL ", idx,
+			fmtHostBuf(ha[idx], ba), fmtHostBuf(hb[idx], bb),
+			fmtHostBuf(g_add[idx], bga), fmtHostBuf(c_add, bca),
+			fmtHostBuf(g_mul[idx], bgm), fmtHostBuf(g_div[idx], bgd));
 	}
 	std::printf("-----------------------------------------------------------------\n");
 	std::printf("  Cases tested  : %zu (6 kernels: conv x2, +, -, *, /)\n", N);

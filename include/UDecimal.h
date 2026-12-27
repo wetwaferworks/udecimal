@@ -125,9 +125,12 @@ private:
 	}
 	static Mag add(const Mag& a, const Mag& b)
 	{
-		Mag r(std::max(a.size(), b.size()), 0);
+		const size_t n = std::max(a.size(), b.size());
+		Mag r;
+		r.reserve(n + 1);
+		r.resize(n, 0);
 		unsigned carry = 0;
-		for (size_t i = 0; i < r.size(); ++i)
+		for (size_t i = 0; i < n; ++i)
 		{
 			unsigned s = carry + (i < a.size() ? a[i] : 0u)
 				+ (i < b.size() ? b[i] : 0u);
@@ -137,37 +140,49 @@ private:
 		if (carry) r.push_back(static_cast<uint8_t>(carry));
 		return r;
 	}
-	// Requires a >= b.
-	static Mag sub(const Mag& a, const Mag& b)
+	// Requires a >= b; subtracts b from a in place with zero heap allocation.
+	static void subInPlace(Mag& a, const Mag& b) noexcept
 	{
-		Mag r(a.size(), 0);
 		int borrow = 0;
 		for (size_t i = 0; i < a.size(); ++i)
 		{
 			int d = static_cast<int>(a[i]) - borrow - (i < b.size() ? static_cast<int>(b[i]) : 0);
 			borrow = d < 0 ? 1 : 0;
-			r[i] = static_cast<uint8_t>(d + 100 * borrow);
+			a[i] = static_cast<uint8_t>(d + 100 * borrow);
 		}
-		trim(r);
+		trim(a);
+	}
+	// Requires a >= b.
+	static Mag sub(const Mag& a, const Mag& b)
+	{
+		Mag r(a);
+		subInPlace(r, b);
 		return r;
 	}
-	static Mag mulSmall(const Mag& a, unsigned b)
+	// Multiplies a by b into caller-owned out buffer (zero allocation when pre-reserved).
+	static void mulSmallInto(const Mag& a, unsigned b, Mag& out)
 	{
-		if (b == 0 || zero(a)) return Mag(1, 0);
-		Mag r(a.size(), 0);
+		if (b == 0 || zero(a)) { out.assign(1, 0); return; }
+		out.resize(a.size());
 		unsigned carry = 0;
 		for (size_t i = 0; i < a.size(); ++i)
 		{
 			unsigned v = static_cast<unsigned>(a[i]) * b + carry;
-			r[i] = static_cast<uint8_t>(v % 100u);
+			out[i] = static_cast<uint8_t>(v % 100u);
 			carry = v / 100u;
 		}
 		while (carry)
 		{
-			r.push_back(static_cast<uint8_t>(carry % 100u));
+			out.push_back(static_cast<uint8_t>(carry % 100u));
 			carry /= 100u;
 		}
-		trim(r);
+		trim(out);
+	}
+	static Mag mulSmall(const Mag& a, unsigned b)
+	{
+		Mag r;
+		r.reserve(a.size() + 5);
+		mulSmallInto(a, b, r);
 		return r;
 	}
 	static Mag mul(const Mag& a, const Mag& b)
@@ -190,26 +205,47 @@ private:
 		trim(r);
 		return r;
 	}
-	static void divmod(const Mag& a, const Mag& b, Mag& q, Mag& r)
+	// Long division reusing caller-owned q, r, and trial buffers (zero heap traffic inside loops).
+	static void divmodWithScratch(const Mag& a, const Mag& b, Mag& q, Mag& r, Mag& trial)
 	{
 		if (zero(b)) throw std::domain_error("UDecimalExact: division by zero");
 		q.assign(a.size(), 0);
 		r.assign(1, 0);
 		for (size_t i = a.size(); i-- > 0;)
 		{
-			r.insert(r.begin(), a[i]);
+			if (!zero(r))
+			{
+				const size_t oldSz = r.size();
+				r.resize(oldSz + 1);
+				for (size_t k = oldSz; k > 0; --k) r[k] = r[k - 1];
+			}
+			r[0] = a[i];
 			trim(r);
 			int lo = 0, hi = 99;
 			while (lo < hi)
 			{
 				int mid = (lo + hi + 1) / 2;
-				if (cmp(mulSmall(b, static_cast<unsigned>(mid)), r) <= 0) lo = mid;
+				mulSmallInto(b, static_cast<unsigned>(mid), trial);
+				if (cmp(trial, r) <= 0) lo = mid;
 				else hi = mid - 1;
 			}
 			q[i] = static_cast<uint8_t>(lo);
-			if (lo) r = sub(r, mulSmall(b, static_cast<unsigned>(lo)));
+			if (lo)
+			{
+				mulSmallInto(b, static_cast<unsigned>(lo), trial);
+				subInPlace(r, trial);
+			}
 		}
 		trim(q);
+	}
+	static void divmod(const Mag& a, const Mag& b, Mag& q, Mag& r)
+	{
+		if (zero(b)) throw std::domain_error("UDecimalExact: division by zero");
+		Mag trial;
+		q.reserve(a.size());
+		r.reserve(b.size() + 2);
+		trial.reserve(b.size() + 5);
+		divmodWithScratch(a, b, q, r, trial);
 	}
 	static Mag quotient(const Mag& a, const Mag& b)
 	{
@@ -221,12 +257,18 @@ private:
 	{
 		trim(a);
 		trim(b);
+		const size_t maxSz = std::max(a.size(), b.size());
+		a.reserve(maxSz + 2);
+		b.reserve(maxSz + 2);
+		Mag q, r, trial;
+		q.reserve(maxSz);
+		r.reserve(maxSz + 2);
+		trial.reserve(maxSz + 5);
 		while (!zero(b))
 		{
-			Mag q, r;
-			divmod(a, b, q, r);
-			a = std::move(b);
-			b = std::move(r);
+			divmodWithScratch(a, b, q, r, trial);
+			a.swap(b);
+			b.swap(r);
 		}
 		return a;
 	}
@@ -236,15 +278,23 @@ private:
 		r[n] = 1;
 		return r;
 	}
-	static std::string magToString(const Mag& a)
+	static void appendMag(std::string& s, const Mag& a)
 	{
-		std::string s = std::to_string(static_cast<unsigned>(a.back()));
+		const unsigned top = static_cast<unsigned>(a.back());
+		if (top >= 10u) s.push_back(static_cast<char>('0' + top / 10u));
+		s.push_back(static_cast<char>('0' + top % 10u));
 		for (size_t i = a.size() - 1; i-- > 0;)
 		{
 			unsigned v = a[i];
-			s += static_cast<char>('0' + v / 10u);
-			s += static_cast<char>('0' + v % 10u);
+			s.push_back(static_cast<char>('0' + v / 10u));
+			s.push_back(static_cast<char>('0' + v % 10u));
 		}
+	}
+	static std::string magToString(const Mag& a)
+	{
+		std::string s;
+		s.reserve(a.size() * 2 + 1);
+		appendMag(s, a);
 		return s;
 	}
 	// Fast path for results already known to be coprime and canonical (e.g. reciprocal).
@@ -341,12 +391,15 @@ public:
 
 	std::string toString() const
 	{
-		std::string s = neg ? "-" : "";
-		s += magToString(num);
-		if (den.size() > 1 || den[0] != 1)
+		const bool hasDen = (den.size() > 1 || den[0] != 1);
+		std::string s;
+		s.reserve((num.size() + (hasDen ? den.size() : 0)) * 2 + 4);
+		if (neg) s.push_back('-');
+		appendMag(s, num);
+		if (hasDen)
 		{
-			s += '/';
-			s += magToString(den);
+			s.push_back('/');
+			appendMag(s, den);
 		}
 		return s;
 	}
@@ -911,7 +964,8 @@ public:
 	std::string toString() const
 	{
 		std::string s;
-		if (bSign && !isZeroMag()) s += '-';
+		s.reserve(4 * N + 2);
+		if (bSign && !isZeroMag()) s.push_back('-');
 		bool started = false;
 		for (size_t i = 0; i < N; ++i)
 		{

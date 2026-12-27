@@ -225,20 +225,50 @@ struct I128
 	I128 operator%(const I128& o) const noexcept { return I128(mag % o.mag, neg); }
 };
 
-static std::string u128str(U128 u)
+static void u128Append(U128 u, std::string& out)
 {
-	if (u.isZero()) return "0";
-	std::string s;
-	U128 ten(10, 0);
+	if (u.isZero()) { out.push_back('0'); return; }
+	const size_t start = out.size();
+	const U128 ten(10, 0);
+	U128 q, r;
 	while (!u.isZero())
 	{
-		U128 q, r;
 		U128::divmod(u, ten, q, r);
-		s.push_back(static_cast<char>('0' + r.lo));
+		out.push_back(static_cast<char>('0' + r.lo));
 		u = q;
 	}
-	std::reverse(s.begin(), s.end());
-	return s;
+	std::reverse(out.begin() + static_cast<std::ptrdiff_t>(start), out.end());
+}
+
+template <size_t N>
+static void fmtUdecInto(const UDecimal<N>& v, std::string& s)
+{
+	s.clear();
+	if (v.getSign() && !v.isZero()) s.push_back('-');
+	bool started = false;
+	for (size_t i = 0; i < N; ++i)
+	{
+		uint8_t val = v.leftPair(i);
+		if (!started)
+		{
+			if (val == 0 && i + 1 < N) continue;
+			if (val >= 10u) s.push_back(static_cast<char>('0' + val / 10u));
+			s.push_back(static_cast<char>('0' + val % 10u));
+			started = true;
+		}
+		else
+		{
+			s.push_back(static_cast<char>('0' + val / 10u));
+			s.push_back(static_cast<char>('0' + val % 10u));
+		}
+	}
+	s.push_back('.');
+	for (size_t i = 0; i < N; ++i)
+	{
+		uint8_t val = v.rightPair(i);
+		s.push_back(static_cast<char>('0' + val / 10u));
+		s.push_back(static_cast<char>('0' + val % 10u));
+	}
 }
 
 static I128 ipow128(uint64_t b, int e)
@@ -254,15 +284,27 @@ struct Oracle
 {
 	static I128 scale() { return ipow128(100, static_cast<int>(N)); }
 	static I128 maxT() { return ipow128(100, static_cast<int>(2 * N)) - I128(1); }
-	static std::string fmt(I128 t)
+	static void fmtInto(I128 t, std::string& out)
 	{
+		out.clear();
 		U128 sc = scale().mag;
 		U128 ip, fp;
 		U128::divmod(t.mag, sc, ip, fp);
-		std::string a = u128str(ip);
-		std::string b = u128str(fp);
-		while (b.size() < 2 * N) b.insert(b.begin(), '0');
-		return (t.neg && !t.mag.isZero() ? "-" : "") + a + "." + b;
+		if (t.neg && !t.mag.isZero()) out.push_back('-');
+		u128Append(ip, out);
+		out.push_back('.');
+		const size_t fracStart = out.size();
+		u128Append(fp, out);
+		const size_t fracLen = out.size() - fracStart;
+		if (fracLen < 2 * N)
+			out.insert(fracStart, 2 * N - fracLen, '0');
+	}
+	static std::string fmt(I128 t)
+	{
+		std::string out;
+		out.reserve(4 * N + 4);
+		fmtInto(t, out);
+		return out;
 	}
 	static U128 rneMag(U128 p, U128 q)
 	{
@@ -398,7 +440,30 @@ template <size_t N> static I128 ticksOf(const UDecimal<N>& v)
 	if (!Oracle<N>::parse(v.toString(), t)) { std::printf("decode fail\n"); std::exit(2); }
 	return t;
 }
-template <size_t N> static UDecimal<N> fromTicks(I128 t) { return UDecimal<N>(Oracle<N>::fmt(t)); }
+template <size_t N>
+static UDecimal<N> fromTicks(I128 t) noexcept
+{
+	UDecimal<N> out;
+	U128 m = t.mag;
+	const U128 maxM = Oracle<N>::maxT().mag;
+	if (m > maxM) m = maxM;
+	const U128 hundred(100, 0);
+	U128 q, r;
+	for (size_t i = N; i-- > 0;)
+	{
+		U128::divmod(m, hundred, q, r);
+		out.setRightPair(i, static_cast<uint8_t>(r.lo));
+		m = q;
+	}
+	for (size_t i = N; i-- > 0;)
+	{
+		U128::divmod(m, hundred, q, r);
+		out.setLeftPair(i, static_cast<uint8_t>(r.lo));
+		m = q;
+	}
+	out.setSignRaw(t.neg && !t.mag.isZero());
+	return out;
+}
 
 template <size_t N> static void inv(const UDecimal<N>& v, const std::string& where)
 {
@@ -571,24 +636,30 @@ static void parseTests()
 		"", "+", "-", ".", "+.", "-.", "1e5", " 1", "1 ", "1_000", "+-1", "-+1",
 		"1.2.3", "abc", "1,5", "0x10", "--1", "1-", "5..", "..5", "1. 2", "\t1", "1\n", "nan", "inf"
 	};
+	std::string bs;
+	bs.reserve(16);
+	std::istringstream parseIn;
+	const std::string ref725 = D("7.25").toString();
 	for (const char* b : bad)
 	{
+		bs.assign(b);
 		bool threw = false;
 		try { D d(b); (void)d; } catch (const std::invalid_argument&) { threw = true; } catch (...) {}
-		expect(threw, tag + "ctor rejects [" + b + "]");
+		expect(threw, tag + "ctor rejects [" + bs + "]");
 		D dest("7.25");
-		bool ok = D::tryParse(std::string(b), dest);
-		expect(!ok && dest.toString() == D("7.25").toString(), tag + "tryParse preserves [" + b + "]");
-		std::istringstream in{std::string(b)};
+		bool ok = D::tryParse(bs, dest);
+		expect(!ok && dest.toString() == ref725, tag + "tryParse preserves [" + bs + "]");
+		parseIn.clear();
+		parseIn.str(bs);
 		D sd("7.25");
-		in >> sd;
-		bool empty = std::string(b).find_first_not_of(" \t\n") == std::string::npos;
+		parseIn >> sd;
+		bool empty = bs.find_first_not_of(" \t\n") == std::string::npos;
 		if (!empty)
 		{
-			logline(tag + "stream [" + std::string(b) + "] -> " + sd.toString() + (in.fail() ? " fail" : " ok"));
-			if (in.fail()) expect(sd.toString() == D("7.25").toString(), tag + "operator>> preserves [" + b + "]");
+			logline(tag + "stream [" + bs + "] -> " + sd.toString() + (parseIn.fail() ? " fail" : " ok"));
+			if (parseIn.fail()) expect(sd.toString() == ref725, tag + "operator>> preserves [" + bs + "]");
 		}
-		logline(tag + "reject [" + b + "] threw=" + (threw ? "1" : "0"));
+		logline(tag + "reject [" + bs + "] threw=" + (threw ? "1" : "0"));
 	}
 	{ D d; bool threw = false; try { d = D(static_cast<const char*>(nullptr)); } catch (const std::invalid_argument&) { threw = true; } expect(threw, tag + "nullptr ctor throws"); }
 	{ D dest("7.25"); expect(!D::tryParse(static_cast<const char*>(nullptr), dest) && dest.toString() == D("7.25").toString(), tag + "tryParse nullptr"); }
@@ -641,6 +712,7 @@ static void rneTests()
 	typedef UDecimal<N> D;
 	const std::string tag = "N=" + std::to_string(N) + " ";
 	std::vector<std::string> lines;
+	lines.reserve(16);
 	for (int k = -6; k <= 6; ++k)
 	{
 		std::string a = Oracle<N>::fmt(I128(2 * k + 1));
@@ -836,6 +908,13 @@ static void fuzz(int ops)
 	Sha256 h;
 	if (!quietHash) std::printf("  -- Fuzz N=%zu (%d randomized ops vs pure-C++ 128-bit oracle) --\n", N, ops);
 	const int sampleStep = (ops >= 8) ? (ops / 8) : 1;
+	std::string sa, sb, got, exp, qstr, line;
+	sa.reserve(4 * N + 4);
+	sb.reserve(4 * N + 4);
+	got.reserve(4 * N + 4);
+	exp.reserve(4 * N + 4);
+	qstr.reserve(4 * N + 4);
+	line.reserve(16 * N + 32);
 	for (int k = 0; k < ops; ++k)
 	{
 		I128 ta = randTicks<N>((k & 1) != 0), tb = randTicks<N>(false);
@@ -845,7 +924,7 @@ static void fuzz(int ops)
 		D r;
 		I128 want;
 		int op = static_cast<int>(nextRng() % 10);
-		std::string name;
+		const char* name = "";
 		switch (op)
 		{
 			case 0: r = a + b; want = Oracle<N>::add(ta, tb); name = "+"; break;
@@ -868,25 +947,31 @@ static void fuzz(int ops)
 				break;
 			}
 		}
-		std::string got = r.toString(), exp = Oracle<N>::fmt(want);
+		fmtUdecInto(a, sa);
+		fmtUdecInto(b, sb);
+		fmtUdecInto(r, got);
+		Oracle<N>::fmtInto(want, exp);
 		++checks; ++fuzzops;
-		if (got != exp) { ++fails; if (fails <= 40) std::printf("  [FAIL] fuzz %s%s got %s want %s\n", tag.c_str(), name.c_str(), got.c_str(), exp.c_str()); }
+		if (got != exp) { ++fails; if (fails <= 40) std::printf("  [FAIL] fuzz %s%s got %s want %s\n", tag.c_str(), name, got.c_str(), exp.c_str()); }
 		else if (!quietHash && (k < 2 || (k % sampleStep == 0)))
 		{
-			if (name == "+" || name == "-" || name == "*" || name == "/")
+			if (op <= 3)
 				std::printf("  [PASS] op %5d/%d | %s %s %s = %s  (oracle %s)\n",
-					k + 1, ops, a.toString().c_str(), name.c_str(), b.toString().c_str(), got.c_str(), exp.c_str());
+					k + 1, ops, sa.c_str(), name, sb.c_str(), got.c_str(), exp.c_str());
 			else
 				std::printf("  [PASS] op %5d/%d | %s(%s) = %s  (oracle %s)\n",
-					k + 1, ops, name.c_str(), a.toString().c_str(), got.c_str(), exp.c_str());
+					k + 1, ops, name, sa.c_str(), got.c_str(), exp.c_str());
 		}
 		if (r.isZero() && r.getSign()) { ++fails; std::printf("  FAIL fuzz -0 %s\n", tag.c_str()); }
 		++checks; if ((a < b) != (ta < tb)) { ++fails; std::printf("  FAIL cmp %s\n", tag.c_str()); }
 		++checks; if ((a == b) != (ta == tb)) { ++fails; std::printf("  FAIL eq %s\n", tag.c_str()); }
-		h.update(a.toString() + " " + name + " " + b.toString() + " = " + got + "\n");
+		line.clear();
+		line.append(sa); line.push_back(' '); line.append(name); line.push_back(' ');
+		line.append(sb); line.append(" = "); line.append(got); line.push_back('\n');
+		h.update(line);
 		if (casesOut.is_open() && k < 500)
 		{
-			casesOut << N << ' ' << a.toString() << ' ' << b.toString() << ' '
+			casesOut << N << ' ' << sa << ' ' << sb << ' '
 				<< (a + b).toString() << ' ' << (a - b).toString() << ' '
 				<< (a * b).toString() << ' ' << (a / b).toString() << '\n';
 		}
@@ -897,9 +982,12 @@ static void fuzz(int ops)
 				UDecimalExact e = (op == 2) ? a.multiplyExact(b) : a.divideExact(b);
 				typename D::QuantizationStatus st{};
 				D q = D::quantizeExact(e, st);
+				fmtUdecInto(q, qstr);
 				++checks;
-				if (q.toString() != got) { ++fails; if (fails <= 40) std::printf("  FAIL bridge %s\n", tag.c_str()); }
-				h.update("bridge " + q.toString() + "\n");
+				if (qstr != got) { ++fails; if (fails <= 40) std::printf("  FAIL bridge %s\n", tag.c_str()); }
+				line.clear();
+				line.append("bridge "); line.append(qstr); line.push_back('\n');
+				h.update(line);
 			}
 		}
 	}
@@ -1022,9 +1110,9 @@ static std::string runAvx512Parity(size_t count, long& avxChecks, long& avxFails
 	}
 
 	const size_t tails[] = {1, 7, 15, 16, 17, 31, 32, 33};
+	std::vector<UDecimal<2>> tr(33), tm(33);
 	for (size_t tn : tails)
 	{
-		std::vector<UDecimal<2>> tr(tn), tm(tn);
 		udec2_mul_batch(da_ref.data(), db_ref.data(), tm.data(), tn);
 		for (size_t i = 0; i < tn; ++i)
 		{
@@ -1045,13 +1133,15 @@ static std::string runAvx512Parity(size_t count, long& avxChecks, long& avxFails
 		std::printf("  -- Batch Parity Samples (%zu elems, Scalar vs %s) --\n", total, bname);
 		const size_t nSamp = total < 6 ? total : 6;
 		const size_t stride = (total > nSamp) ? (total / nSamp) : 1;
+		std::string sa, sb, rAdd, rSub, rMul, rDiv;
+		sa.reserve(16); sb.reserve(16); rAdd.reserve(16); rSub.reserve(16); rMul.reserve(16); rDiv.reserve(16);
 		for (size_t si = 0; si < nSamp; ++si)
 		{
 			size_t idx = si * stride;
 			if (idx >= total) idx = total - 1;
-			std::string sa = da_ref[idx].toString(), sb = db_ref[idx].toString();
-			std::string rAdd = add_got[idx].toString(), rMul = mul_got[idx].toString();
-			std::string rSub = sub_got[idx].toString(), rDiv = div_got[idx].toString();
+			fmtUdecInto(da_ref[idx], sa); fmtUdecInto(db_ref[idx], sb);
+			fmtUdecInto(add_got[idx], rAdd); fmtUdecInto(mul_got[idx], rMul);
+			fmtUdecInto(sub_got[idx], rSub); fmtUdecInto(div_got[idx], rDiv);
 			bool m = (add_got[idx] == add_ref[idx]) && (sub_got[idx] == sub_ref[idx])
 				&& (mul_got[idx] == mul_ref[idx]) && (div_got[idx] == div_ref[idx]);
 			std::printf("  [%s] idx=%5zu | %s + %s = %s | - = %s | * = %s | / = %s\n",
