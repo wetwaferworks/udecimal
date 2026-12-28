@@ -37,6 +37,8 @@
 #include <stdexcept>
 #include <random>
 #include <string>
+#include <filesystem>
+#include <system_error>
 #include <utility>
 #include <vector>
 #if defined(__x86_64__) || defined(_M_X64)
@@ -626,6 +628,20 @@ void test_umatrix_quantize_and_zero_dim_binary() {
 
 // Round 4 audit regressions: stale invalid flag, oversized fromDouble rounding flag,
 // DAZ-immune fromDouble/fromFloat, moved-from UMatrix shape, CPU wide cancellation.
+
+namespace {
+
+// Portable scratch path for checkpoint tests. Hardcoded /tmp does not exist on
+// Windows, so use the platform temp directory and fall back to the current one.
+std::string portable_temp_path(const char* name) {
+	std::error_code ec;
+	std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
+	if (ec || dir.empty()) dir = ".";
+	return (dir / name).string();
+}
+
+} // namespace
+
 void test_round4_audit() {
 	// 2. quantizeExact clears a reused status (stale invalid from fromDouble(NaN)).
 	{
@@ -798,8 +814,10 @@ static void test_elfie_review_regressions() {
 		m(0, 1) = UDecimal<2, 2>("-3.5000");
 		m(1, 0) = UDecimal<2, 2>("9999.9999");
 		m(1, 1) = UDecimal<2, 2>("0.0001");
-		const char* path = "/tmp/udec_f8_fsync_test.umat";
-		const char* tmpPath = "/tmp/udec_f8_fsync_test.umat.tmp";
+		const std::string pathStr = portable_temp_path("udec_f8_fsync_test.umat");
+		const std::string tmpPathStr = pathStr + ".tmp";
+		const char* path = pathStr.c_str();
+		const char* tmpPath = tmpPathStr.c_str();
 		std::remove(path);
 		std::remove(tmpPath);
 		check(m.saveBinary(path), "F8 saveBinary succeeds with fsync");

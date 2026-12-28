@@ -1525,7 +1525,10 @@ inline void fp32_bits4_to_ticks4_avx_unguarded(const uint32_t in[4], int32_t out
 
 UDEC_CONV_AVX_TARGET
 inline void ticks4_to_bf16_bits_avx_unguarded(const int32_t in[4], uint16_t out[4]) noexcept {
-	const double d10k = 10000.0;
+	// Convert two ticks at a time with 128-bit VEX instructions, matching the
+	// SSE4.2 BF16 kernel. This avoids splitting a YMM result with vextractf128
+	// and running vzeroupper before the high pair is rounded.
+	alignas(16) static constexpr double   d10k[2]   = { 10000.0, 10000.0 };
 	alignas(16) static constexpr uint64_t c_abs[2]  = { 0x7FFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL };
 	alignas(16) static constexpr uint64_t c_sgn[2]  = { 0x8000000000000000ULL, 0x8000000000000000ULL };
 	alignas(16) static constexpr uint64_t c_rb[2]   = { 896ULL << 52, 896ULL << 52 };
@@ -1533,55 +1536,61 @@ inline void ticks4_to_bf16_bits_avx_unguarded(const int32_t in[4], uint16_t out[
 	alignas(16) static constexpr uint64_t c_one[2]  = { 1ULL, 1ULL };
 	alignas(16) uint64_t tmp[4];
 	__asm__ volatile(
-		"vbroadcastsd %[d10k], %%ymm4\n\t"
-		"vcvtdq2pd    (%[in]), %%ymm0\n\t"
-		"vdivpd       %%ymm4, %%ymm0, %%ymm0\n\t"
-		"vextractf128 $1, %%ymm0, %%xmm3\n\t"
+		"vmovapd  (%[d10k]), %%xmm4\n\t"
+		"vmovdqa  (%[cabs]), %%xmm5\n\t"
+		"vmovdqa  (%[csgn]), %%xmm6\n\t"
+		"vmovdqa  (%[crb]),  %%xmm7\n\t"
+		"vmovdqa  (%[chf]),  %%xmm8\n\t"
+		"vmovdqa  (%[cone]), %%xmm9\n\t"
+		"vpxor    %%xmm10, %%xmm10, %%xmm10\n\t"
+		// Low 2 lanes
+		"vcvtdq2pd 0(%[in]), %%xmm0\n\t"
+		"vdivpd    %%xmm4, %%xmm0, %%xmm0\n\t"
+		"vmovdqa   %%xmm0, %%xmm1\n\t"
+		"vpand     %%xmm5, %%xmm1, %%xmm1\n\t"
+		"vmovdqa   %%xmm1, %%xmm11\n\t"
+		"vpcmpeqq  %%xmm10, %%xmm11, %%xmm11\n\t"
+		"vpsubq    %%xmm7, %%xmm1, %%xmm1\n\t"
+		"vmovdqa   %%xmm1, %%xmm2\n\t"
+		"vpsrlq    $45, %%xmm2, %%xmm2\n\t"
+		"vpand     %%xmm9, %%xmm2, %%xmm2\n\t"
+		"vpaddq    %%xmm8, %%xmm2, %%xmm2\n\t"
+		"vpaddq    %%xmm2, %%xmm1, %%xmm1\n\t"
+		"vpsrlq    $45, %%xmm1, %%xmm1\n\t"
+		"vpand     %%xmm6, %%xmm0, %%xmm0\n\t"
+		"vpsrlq    $48, %%xmm0, %%xmm0\n\t"
+		"vpor      %%xmm0, %%xmm1, %%xmm1\n\t"
+		"vpandn    %%xmm1, %%xmm11, %%xmm11\n\t"
+		"vmovdqa   %%xmm11, 0(%[tmp])\n\t"
+		// High 2 lanes
+		"vcvtdq2pd 8(%[in]), %%xmm0\n\t"
+		"vdivpd    %%xmm4, %%xmm0, %%xmm0\n\t"
+		"vmovdqa   %%xmm0, %%xmm1\n\t"
+		"vpand     %%xmm5, %%xmm1, %%xmm1\n\t"
+		"vmovdqa   %%xmm1, %%xmm11\n\t"
+		"vpcmpeqq  %%xmm10, %%xmm11, %%xmm11\n\t"
+		"vpsubq    %%xmm7, %%xmm1, %%xmm1\n\t"
+		"vmovdqa   %%xmm1, %%xmm2\n\t"
+		"vpsrlq    $45, %%xmm2, %%xmm2\n\t"
+		"vpand     %%xmm9, %%xmm2, %%xmm2\n\t"
+		"vpaddq    %%xmm8, %%xmm2, %%xmm2\n\t"
+		"vpaddq    %%xmm2, %%xmm1, %%xmm1\n\t"
+		"vpsrlq    $45, %%xmm1, %%xmm1\n\t"
+		"vpand     %%xmm6, %%xmm0, %%xmm0\n\t"
+		"vpsrlq    $48, %%xmm0, %%xmm0\n\t"
+		"vpor      %%xmm0, %%xmm1, %%xmm1\n\t"
+		"vpandn    %%xmm1, %%xmm11, %%xmm11\n\t"
+		"vmovdqa   %%xmm11, 16(%[tmp])\n\t"
 		"vzeroupper\n\t"
-		"vmovdqa (%[cabs]), %%xmm5\n\t"
-		"vmovdqa (%[csgn]), %%xmm6\n\t"
-		"vmovdqa (%[crb]),  %%xmm7\n\t"
-		"vmovdqa (%[chf]),  %%xmm8\n\t"
-		"vmovdqa (%[cone]), %%xmm9\n\t"
-		"vpxor   %%xmm10, %%xmm10, %%xmm10\n\t"
-		// Low 2 lanes in xmm0
-		"vpand    %%xmm5, %%xmm0, %%xmm1\n\t"
-		"vpcmpeqq %%xmm10, %%xmm1, %%xmm11\n\t"
-		"vpsubq   %%xmm7, %%xmm1, %%xmm1\n\t"
-		"vpsrlq   $45, %%xmm1, %%xmm2\n\t"
-		"vpand    %%xmm9, %%xmm2, %%xmm2\n\t"
-		"vpaddq   %%xmm8, %%xmm2, %%xmm2\n\t"
-		"vpaddq   %%xmm2, %%xmm1, %%xmm1\n\t"
-		"vpsrlq   $45, %%xmm1, %%xmm1\n\t"
-		"vpand    %%xmm6, %%xmm0, %%xmm0\n\t"
-		"vpsrlq   $48, %%xmm0, %%xmm0\n\t"
-		"vpor     %%xmm0, %%xmm1, %%xmm1\n\t"
-		"vpandn   %%xmm1, %%xmm11, %%xmm1\n\t"
-		"vmovdqa  %%xmm1, 0(%[tmp])\n\t"
-		// High 2 lanes in xmm3
-		"vpand    %%xmm5, %%xmm3, %%xmm1\n\t"
-		"vpcmpeqq %%xmm10, %%xmm1, %%xmm11\n\t"
-		"vpsubq   %%xmm7, %%xmm1, %%xmm1\n\t"
-		"vpsrlq   $45, %%xmm1, %%xmm2\n\t"
-		"vpand    %%xmm9, %%xmm2, %%xmm2\n\t"
-		"vpaddq   %%xmm8, %%xmm2, %%xmm2\n\t"
-		"vpaddq   %%xmm2, %%xmm1, %%xmm1\n\t"
-		"vpsrlq   $45, %%xmm1, %%xmm1\n\t"
-		"vpand    %%xmm6, %%xmm3, %%xmm3\n\t"
-		"vpsrlq   $48, %%xmm3, %%xmm3\n\t"
-		"vpor     %%xmm3, %%xmm1, %%xmm1\n\t"
-		"vpandn   %%xmm1, %%xmm11, %%xmm1\n\t"
-		"vmovdqa  %%xmm1, 16(%[tmp])\n\t"
 		:
-		: [in]"r"(in), [tmp]"r"(tmp), [d10k]"m"(d10k),
+		: [in]"r"(in), [tmp]"r"(tmp), [d10k]"r"(d10k),
 		  [cabs]"r"(c_abs), [csgn]"r"(c_sgn), [crb]"r"(c_rb),
 		  [chf]"r"(c_half), [cone]"r"(c_one)
-		: "ymm0", "ymm3", "ymm4", "xmm1", "xmm2", "xmm5", "xmm6", "xmm7",
+		: "xmm0", "xmm1", "xmm2", "xmm4", "xmm5", "xmm6", "xmm7",
 		  "xmm8", "xmm9", "xmm10", "xmm11", "memory"
 	);
 	for (int k = 0; k < 4; ++k) out[k] = static_cast<uint16_t>(tmp[k]);
 }
-
 UDEC_CONV_AVX_TARGET
 inline void ticks4_to_ternary4_avx(const int32_t in[4], int32_t thresh, int8_t out[4]) noexcept {
 	if (thresh < 1) thresh = 1;

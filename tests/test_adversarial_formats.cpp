@@ -32,6 +32,8 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <filesystem>
+#include <system_error>
 #include <vector>
 
 static long g_checks = 0;
@@ -375,10 +377,24 @@ static void writeCraftedUmat(const char* path, uint64_t rows, uint64_t cols, con
 	std::fclose(fp);
 }
 
+
+namespace {
+
+// Portable scratch path for checkpoint tests. Hardcoded /tmp does not exist on
+// Windows, so use the platform temp directory and fall back to the current one.
+std::string portable_temp_path(const char* name) {
+	std::error_code ec;
+	std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
+	if (ec || dir.empty()) dir = ".";
+	return (dir / name).string();
+}
+
+} // namespace
+
 static void runAdversarialCoreSuite()
 {
 	std::printf("[1] Adversarial Checkpoint (loadBinary) & Invariant Checks...\n");
-	const std::string pStr = std::string("/tmp/herominde_adv_") + std::to_string(reinterpret_cast<uintptr_t>(&pStr)) + ".umat";
+	const std::string pStr = portable_temp_path("herominde_adv_") + std::to_string(reinterpret_cast<uintptr_t>(&pStr)) + ".umat";
 	const char* p = pStr.c_str();
 	UMatrix<2, 2> m;
 
