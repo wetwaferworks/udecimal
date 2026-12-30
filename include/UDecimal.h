@@ -937,15 +937,37 @@ UDEC_HD inline uint64_t limbs_to_ieee_bits_core(
 	};
 	BigUInt<WORDS> num;
 	num.zero();
-	for (size_t i = firstLeft; i < L; ++i)
 	{
-		assertOk(num.mulSmall(100u));
-		assertOk(num.addSmall(left[i]));
-	}
-	for (size_t i = 0; i < effR; ++i)
-	{
-		assertOk(num.mulSmall(100u));
-		assertOk(num.addSmall(right[i]));
+		// Case 4 qualification candidate: four-limb block accumulation.
+		// The concatenated limb sequence (left[firstLeft..L) followed by
+		// right[0..effR)) is consumed in blocks of up to four limbs: each
+		// block folds its limbs into one exact integer < 100^4 and advances
+		// num with a single mulSmall(100^k) + addSmall(block) pair. This is
+		// the identical integer the limb-by-limb accumulation computes;
+		// only the grouping of the accumulation arithmetic changes. The
+		// numerical representation, midpoint handling, and final rounding
+		// below are untouched.
+		const size_t leftCount = L - firstLeft;
+		const size_t total = leftCount + effR;
+		auto limbAt = [&](size_t p) noexcept -> uint32_t {
+			return (p < leftCount) ? static_cast<uint32_t>(left[firstLeft + p])
+			                       : static_cast<uint32_t>(right[p - leftCount]);
+		};
+		size_t pos = 0;
+		while (pos < total)
+		{
+			const size_t chunk = ((total - pos) >= 4u) ? 4u : (total - pos);
+			uint32_t block = 0;
+			uint32_t mult = 1u;
+			for (size_t k = 0; k < chunk; ++k)
+			{
+				block = block * 100u + limbAt(pos + k);
+				mult *= 100u;
+			}
+			assertOk(num.mulSmall(mult));
+			assertOk(num.addSmall(block));
+			pos += chunk;
+		}
 	}
 	if (num.isZero()) return signBit;
 
