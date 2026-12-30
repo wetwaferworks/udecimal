@@ -3,6 +3,7 @@
 // overflow-checked allocation, strong exception-safe resize, zero-allocation
 // *Into() math overloads, full operator overloads, cache-friendly i-k-j matmul,
 // tiled 32x32 transpose, lossless wide-accumulator dot/matmul (*Wide),
+// exact wide-accumulate matVecExact()/matMulExact(),
 // single-step RNE quantizeInto(), residual-conserving applyDeltaInto(), and
 // runtime-gated AVX-512 batch dispatch for UDecimal<2, 2>.
 //
@@ -1546,6 +1547,9 @@ public:
 	}
 
 	// ---------- Matrix-vector multiply: y = A * x ----------
+	// Narrow path: rounds after every product and every add (documented
+	// per-step semantics). matVecExact() below is the accuracy-preserving
+	// route: wide accumulation with a single final rounding.
 	// Accepts any contiguous vector container (UVector<Scalar> or UVector<Scalar>).
 	template <typename VecX, typename VecY>
 	void matVecInto(const VecX& x, VecY& y) const
@@ -1580,6 +1584,9 @@ public:
 	}
 
 	// ---------- Cache-friendly i-k-j matrix multiply: out = A * rhs ----------
+	// Narrow path: rounds after every product and every add (documented
+	// per-step semantics). matMulExact() below is the accuracy-preserving
+	// route: wide accumulation with a single final rounding.
 	void matMulInto(const UMatrix& rhs, UMatrix& out) const
 	{
 		if (&out == this || &out == &rhs)
@@ -2057,6 +2064,59 @@ public:
 			throw std::invalid_argument("UMatrix::matMulWide: dimension mismatch");
 		WideMatrix out(rows_, rhs.cols_);
 		matMulWideInto(rhs, out);
+		return out;
+	}
+
+	// ---------- Exact matrix-vector & matrix-matrix multiply: wide accumulate, quantize once ----------
+	// matVecExact / matMulExact compose the lossless *Wide accumulation with a
+	// single quantizeInto() narrowing back to <L, R>: no intermediate product
+	// or partial sum is ever rounded, so the result is the correctly rounded
+	// exact product (saturating only at the <L, R> format maximum). Prefer
+	// these over matVec / matMul wherever accuracy matters more than the wide
+	// temporary. Allocation follows the *Wide pattern: the returning forms
+	// allocate their result, and the *Into forms allocate one wide temporary
+	// of the result shape (the generic *Wide paths also keep limb scratch).
+	template <typename VecX, typename VecY>
+	void matVecExactInto(const VecX& x, VecY& y) const
+	{
+		if (static_cast<const void*>(&y) == static_cast<const void*>(&x))
+			throw std::invalid_argument("UMatrix::matVecExactInto: output aliases input");
+		if (x.size() != cols_ || y.size() != rows_)
+			throw std::invalid_argument("UMatrix::matVecExactInto: dimension mismatch");
+		UMatrix xCol(cols_, 1);
+		for (size_t c = 0; c < cols_; ++c) xCol(c, 0) = x[c];
+		WideMatrix w(rows_, 1);
+		matVecWideInto(xCol, w);
+		UMatrix out(rows_, 1);
+		w.quantizeInto(out);
+		for (size_t r = 0; r < rows_; ++r) y[r] = out(r, 0);
+	}
+	template <typename VecX>
+	[[nodiscard]] VecX matVecExact(const VecX& x) const
+	{
+		if (x.size() != cols_)
+			throw std::invalid_argument("UMatrix::matVecExact: dimension mismatch");
+		VecX y(rows_, Scalar{});
+		matVecExactInto(x, y);
+		return y;
+	}
+
+	void matMulExactInto(const UMatrix& rhs, UMatrix& out) const
+	{
+		if (&out == this || &out == &rhs)
+			throw std::invalid_argument("UMatrix::matMulExactInto: output aliases input");
+		if (cols_ != rhs.rows_ || out.rows_ != rows_ || out.cols_ != rhs.cols_)
+			throw std::invalid_argument("UMatrix::matMulExactInto: dimension mismatch");
+		WideMatrix w(rows_, rhs.cols_);
+		matMulWideInto(rhs, w);
+		w.quantizeInto(out);
+	}
+	[[nodiscard]] UMatrix matMulExact(const UMatrix& rhs) const
+	{
+		if (cols_ != rhs.rows_)
+			throw std::invalid_argument("UMatrix::matMulExact: dimension mismatch");
+		UMatrix out(rows_, rhs.cols_);
+		matMulExactInto(rhs, out);
 		return out;
 	}
 
