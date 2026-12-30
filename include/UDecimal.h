@@ -527,7 +527,7 @@ public:
 
 struct UDecimalQuantizationStatus
 {
-	bool rounded{false};   // fractional grid count discarded by RNE (integer-saturation contract: see UDecRoundedMode)
+	bool rounded{false};   // fractional off-grid remainder discarded by RNE (on fromDouble's integer saturation exits the meaning is mode-selected: see UDecRoundedMode)
 	bool saturated{false}; // exact magnitude exceeded the fixed-width range
 	bool underflow{false}; // nonzero exact result narrowed to zero
 	bool invalid{false};   // non-numeric input (e.g., NaN) converted to canonical zero
@@ -538,20 +538,50 @@ struct UDecimalQuantizationStatus
 // JD ruling, 2026-12-29: the meaning of UDecimalQuantizationStatus::rounded
 // on fromDouble's two finite integer-path saturation exits is selectable at
 // runtime, so both contracts the two lineages carried are kept.
+//
+// Precise contract: the mode affects exactly two exits of fromDouble, the
+// finite integer-path (e >= 0) saturation exits, reached when an exact
+// integer input's magnitude exceeds the format. No other exit consults it.
 //   OffGridRemainder (default): rounded means a fractional off-grid
 //     remainder was discarded (the quantizeExact definition; origin's
 //     contract, pinned by origin's Round 4 regression test). An exact
 //     integer that saturates is on-grid, so rounded stays false there.
-//   StoredValueDiffers: the integer saturation exits also set rounded,
-//     because the stored maximum always differs from the exact input
-//     (the bench accuracy battery's oracle contract).
-// The fractional path is identical under both settings; only the two
-// integer exits consult the control. Device (__CUDA_ARCH__) passes always
-// use the default contract.
+//   IntegerSaturationSetsRounded: those two integer exits also set
+//     rounded (the bench accuracy battery's oracle contract).
+// Every other exit behaves identically under both modes. In particular,
+// a non-integer input that saturates through the fractional path because
+// its integer part alone exceeds the format (100.5 at <1,1> stores 99.99)
+// sets rounded only when a fractional off-grid remainder was discarded:
+// 100.5 is on-grid at the 0.01 quantum, so rounded stays false under BOTH
+// modes even though the stored value differs from the input. The +Inf/-Inf
+// exit likewise sets saturated only, under both modes. The mode therefore
+// does NOT promise that rounded reports every case where the stored value
+// differs from the input; it selects the integer exits' reporting only.
+// The mode affects status reporting only: it never changes arithmetic or
+// any returned value. Device (__CUDA_ARCH__) passes always use the default
+// contract.
+//
+// GZ-U01 (Gizmo, 2026-12-30): the second mode shipped at 958abcf under the
+// name StoredValueDiffers, which promised the universal stored-differs
+// contract above and misled callers (100.5 at <1,1> is the counterexample).
+// Renamed to state the mechanism; the old enumerator remains below as a
+// deprecated alias with the same value.
 enum class UDecRoundedMode : int
 {
 	OffGridRemainder = 0,
-	StoredValueDiffers = 1
+	IntegerSaturationSetsRounded = 1,
+	// Deprecated alias for IntegerSaturationSetsRounded (its name at
+	// 958abcf, renamed under GZ-U01). Same value, same behavior. The
+	// deprecation is spelled per compiler because GCC does not accept
+	// the standard [[deprecated]] attribute on an enumerator.
+#if defined(_MSC_VER) && !defined(__clang__)
+	[[deprecated("renamed: use UDecRoundedMode::IntegerSaturationSetsRounded")]]
+	StoredValueDiffers = IntegerSaturationSetsRounded
+#elif defined(__GNUC__) || defined(__clang__)
+	StoredValueDiffers __attribute__((deprecated("renamed: use UDecRoundedMode::IntegerSaturationSetsRounded"))) = IntegerSaturationSetsRounded
+#else
+	StoredValueDiffers = IntegerSaturationSetsRounded
+#endif
 };
 
 namespace udec_detail {
@@ -574,7 +604,7 @@ UDEC_HD inline bool rounded_on_integer_saturation() noexcept
 	return false;
 #else
 	return rounded_mode_state().load(std::memory_order_relaxed) ==
-		static_cast<int>(UDecRoundedMode::StoredValueDiffers);
+		static_cast<int>(UDecRoundedMode::IntegerSaturationSetsRounded);
 #endif
 }
 
@@ -1019,11 +1049,14 @@ UDEC_HD inline uint32_t limbs_to_fp32_bits_exact(
 
 } // namespace udec_detail
 
-// Runtime control for the rounded-flag contract (see UDecRoundedMode).
+// Runtime control for the rounded-flag contract (see UDecRoundedMode for
+// the precise contract: exactly which fromDouble exits the mode affects).
 // Mirrors udec_set_backend / udec_get_backend: a relaxed atomic store/load
 // on a function-local static; safe to call from any thread, and a change
 // takes effect for subsequent fromDouble calls. The default is
 // OffGridRemainder, so default behavior is exactly the pre-ruling behavior.
+// The mode affects status reporting only; it never changes arithmetic or
+// any returned value.
 inline void udec_set_rounded_mode(UDecRoundedMode m) noexcept
 {
 #if !defined(__CUDA_ARCH__)

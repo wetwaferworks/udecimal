@@ -745,6 +745,54 @@ void test_round4_audit() {
 	}
 }
 
+void test_gz_u01_rounded_mode_contract() {
+	// GZ-U01 (Gizmo, 2026-12-30): pin the precise UDecRoundedMode contract at
+	// <1,1>. The mode affects exactly fromDouble's two finite integer-path
+	// saturation exits; a non-integer input that saturates through the
+	// fractional path (100.5: its integer part alone exceeds the format)
+	// reports rounded only for a discarded off-grid remainder, under BOTH
+	// modes, even though the stored value differs from the input. The mode
+	// changes status reporting only, never a returned value.
+	const double inputs[5] = {100.0, -100.0, 100.5, -100.5, 100.125};
+	const char* stored[5] = {"99.99", "-99.99", "99.99", "-99.99", "99.99"};
+	// Expected rounded flag under OffGridRemainder / IntegerSaturationSetsRounded.
+	const bool roundedDefault[5] = {false, false, false, false, true};
+	const bool roundedSwitched[5] = {true, true, false, false, true};
+	check(udec_get_rounded_mode() == UDecRoundedMode::OffGridRemainder,
+	      "GZ-U01 rounded mode defaults to OffGridRemainder");
+	UDecimal<1, 1> defaultValues[5];
+	for (int mode = 0; mode < 2; ++mode) {
+		const UDecRoundedMode want = (mode == 0) ? UDecRoundedMode::OffGridRemainder
+		                                         : UDecRoundedMode::IntegerSaturationSetsRounded;
+		udec_set_rounded_mode(want);
+		check(udec_get_rounded_mode() == want, "GZ-U01 udec_get_rounded_mode round-trips the set mode");
+		const bool* wantRounded = (mode == 0) ? roundedDefault : roundedSwitched;
+		for (size_t i = 0; i < 5; ++i) {
+			UDecimal<1, 1>::QuantizationStatus s;
+			const UDecimal<1, 1> v = UDecimal<1, 1>::fromDouble(inputs[i], s);
+			check(v == UDecimal<1, 1>(stored[i]) && s.saturated && s.rounded == wantRounded[i],
+			      "GZ-U01 fromDouble saturation status matches the mode contract at <1,1>");
+			if (mode == 0) defaultValues[i] = v;
+			else check(v == defaultValues[i], "GZ-U01 rounded mode never changes a returned value");
+		}
+	}
+	// The 958abcf enumerator name remains available as a deprecated alias
+	// with the same value; the pragma keeps this deliberate use warning-free.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+	check(static_cast<int>(UDecRoundedMode::StoredValueDiffers) ==
+	          static_cast<int>(UDecRoundedMode::IntegerSaturationSetsRounded),
+	      "GZ-U01 StoredValueDiffers alias keeps the mode value");
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+	udec_set_rounded_mode(UDecRoundedMode::OffGridRemainder);
+	check(udec_get_rounded_mode() == UDecRoundedMode::OffGridRemainder,
+	      "GZ-U01 rounded mode restored to the default for later tests");
+}
+
 static void test_elfie_review_regressions() {
 	// F2: Constructed FP64 boundary inputs near .00005 midpoints must match scalar dyadic_to_udec2_tick bit-for-bit.
 	{
@@ -842,6 +890,7 @@ int main() {
 	test_div_rem_batch_null_remainder();
 	test_umatrix_quantize_and_zero_dim_binary();
 	test_round4_audit();
+	test_gz_u01_rounded_mode_contract();
 	test_elfie_review_regressions();
 
 	std::printf("udecimal_test_conv_regression: %s (checks=%d fails=%d)\n",
