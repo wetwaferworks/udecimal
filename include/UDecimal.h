@@ -527,14 +527,56 @@ public:
 
 struct UDecimalQuantizationStatus
 {
-	bool rounded{false};   // fractional grid count discarded by RNE
+	bool rounded{false};   // fractional grid count discarded by RNE (integer-saturation contract: see UDecRoundedMode)
 	bool saturated{false}; // exact magnitude exceeded the fixed-width range
 	bool underflow{false}; // nonzero exact result narrowed to zero
 	bool invalid{false};   // non-numeric input (e.g., NaN) converted to canonical zero
 	[[nodiscard]] constexpr bool exact() const noexcept { return !invalid && !rounded && !saturated && !underflow; }
 };
 
+// ---------- Runtime rounded-flag contract for fromDouble integer saturation ----------
+// JD ruling, 2026-12-29: the meaning of UDecimalQuantizationStatus::rounded
+// on fromDouble's two finite integer-path saturation exits is selectable at
+// runtime, so both contracts the two lineages carried are kept.
+//   OffGridRemainder (default): rounded means a fractional off-grid
+//     remainder was discarded (the quantizeExact definition; origin's
+//     contract, pinned by origin's Round 4 regression test). An exact
+//     integer that saturates is on-grid, so rounded stays false there.
+//   StoredValueDiffers: the integer saturation exits also set rounded,
+//     because the stored maximum always differs from the exact input
+//     (the bench accuracy battery's oracle contract).
+// The fractional path is identical under both settings; only the two
+// integer exits consult the control. Device (__CUDA_ARCH__) passes always
+// use the default contract.
+enum class UDecRoundedMode : int
+{
+	OffGridRemainder = 0,
+	StoredValueDiffers = 1
+};
+
 namespace udec_detail {
+
+// Host-only runtime state for UDecRoundedMode, mirroring the backend
+// selection state (packed_backend_state): a function-local static
+// std::atomic, relaxed ordering, no allocation, no locks.
+#if !defined(__CUDA_ARCH__)
+inline std::atomic<int>& rounded_mode_state() noexcept
+{
+	static std::atomic<int> st(static_cast<int>(UDecRoundedMode::OffGridRemainder));
+	return st;
+}
+#endif
+
+// True when fromDouble's integer saturation exits must also set rounded.
+UDEC_HD inline bool rounded_on_integer_saturation() noexcept
+{
+#if defined(__CUDA_ARCH__)
+	return false;
+#else
+	return rounded_mode_state().load(std::memory_order_relaxed) ==
+		static_cast<int>(UDecRoundedMode::StoredValueDiffers);
+#endif
+}
 
 // ---------- Shared Portable Bit Primitives (CUDA PTX / MSVC / GCC / Clang) ----------
 
@@ -976,6 +1018,29 @@ UDEC_HD inline uint32_t limbs_to_fp32_bits_exact(
 }
 
 } // namespace udec_detail
+
+// Runtime control for the rounded-flag contract (see UDecRoundedMode).
+// Mirrors udec_set_backend / udec_get_backend: a relaxed atomic store/load
+// on a function-local static; safe to call from any thread, and a change
+// takes effect for subsequent fromDouble calls. The default is
+// OffGridRemainder, so default behavior is exactly the pre-ruling behavior.
+inline void udec_set_rounded_mode(UDecRoundedMode m) noexcept
+{
+#if !defined(__CUDA_ARCH__)
+	udec_detail::rounded_mode_state().store(static_cast<int>(m), std::memory_order_relaxed);
+#else
+	(void)m;
+#endif
+}
+inline UDecRoundedMode udec_get_rounded_mode() noexcept
+{
+#if defined(__CUDA_ARCH__)
+	return UDecRoundedMode::OffGridRemainder;
+#else
+	return static_cast<UDecRoundedMode>(
+		udec_detail::rounded_mode_state().load(std::memory_order_relaxed));
+#endif
+}
 
 namespace udec_detail {
 
@@ -2055,6 +2120,7 @@ public:
 				out.setMaxMag();
 				out.setSignRaw(neg);
 				st.saturated = true;
+				if (udec_detail::rounded_on_integer_saturation()) st.rounded = true;
 				if (status != nullptr) *status = st;
 				return out;
 			}
@@ -2090,6 +2156,7 @@ public:
 				out.setMaxMag();
 				out.setSignRaw(neg);
 				st.saturated = true;
+				if (udec_detail::rounded_on_integer_saturation()) st.rounded = true;
 				if (status != nullptr) *status = st;
 				return out;
 			}
