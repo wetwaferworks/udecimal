@@ -1582,10 +1582,11 @@ inline void ticks4_to_bf16_bits_avx_unguarded(const int32_t in[4], uint16_t out[
 		"vpandn    %%xmm1, %%xmm11, %%xmm11\n\t"
 		"vmovdqa   %%xmm11, 16(%[tmp])\n\t"
 		"vzeroupper\n\t"
-		:
+		: "=m"(tmp)
 		: [in]"r"(in), [tmp]"r"(tmp), [d10k]"r"(d10k),
 		  [cabs]"r"(c_abs), [csgn]"r"(c_sgn), [crb]"r"(c_rb),
-		  [chf]"r"(c_half), [cone]"r"(c_one)
+		  [chf]"r"(c_half), [cone]"r"(c_one),
+		  "m"(*reinterpret_cast<const int32_t (*)[4]>(in))
 		: "xmm0", "xmm1", "xmm2", "xmm4", "xmm5", "xmm6", "xmm7",
 		  "xmm8", "xmm9", "xmm10", "xmm11", "memory"
 	);

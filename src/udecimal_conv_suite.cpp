@@ -298,6 +298,44 @@ int main() {
 	std::printf("    INT4:    SSE42=%zu  AVX=%zu  AVX2=%zu  AVX512=%zu\n", mm_i4_s4,   mm_i4_a1,   mm_i4_a2,   mm_i4_a5);
 	std::printf("    Ternary: SSE42=%zu  AVX=%zu  AVX2=%zu  AVX512=%zu\n", mm_tr_s4,   mm_tr_a1,   mm_tr_a2,   mm_tr_a5);
 
+	if (mm_bf16_s4 != 0 || mm_bf16_a1 != 0 || mm_bf16_a2 != 0 || mm_bf16_a5 != 0) {
+		std::printf("  [DIAG] BF16 mismatch detected (compiler=");
+#if defined(__clang__)
+		std::printf("clang %d.%d.%d", __clang_major__, __clang_minor__, __clang_patchlevel__);
+#elif defined(__GNUC__)
+		std::printf("gcc %d.%d.%d", __GNUC__, __GNUC_MINOR__, __GNUC_PATCHLEVEL__);
+#elif defined(_MSC_VER)
+		std::printf("msvc %d", _MSC_VER);
+#else
+		std::printf("unknown");
+#endif
+		std::printf(", avx_supported=%d, sse42_supported=%d, avx2_supported=%d, avx512_supported=%d)\n",
+		            udec_backend_supported(UDecBackend::Avx) ? 1 : 0,
+		            udec_backend_supported(UDecBackend::Sse42) ? 1 : 0,
+		            udec_backend_supported(UDecBackend::Avx2) ? 1 : 0,
+		            udec_backend_supported(UDecBackend::Avx512) ? 1 : 0);
+		if (mm_bf16_a1 != 0) {
+			size_t shown = 0;
+			for (size_t i = 0; i < N && shown < 12; ++i) {
+				if (bf16_sc[i] == bf16_a1[i]) continue;
+				const int32_t tk = udec::conv::detail::udec2_to_tick(vals[i]);
+				uint16_t directOut = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && defined(UDEC_ENABLE_AVX)
+				if (udec_backend_supported(UDecBackend::Avx)) {
+					const size_t base = (i / 4u) * 4u;
+					alignas(16) int32_t tb[4] = {0, 0, 0, 0};
+					uint16_t ob[4] = {0, 0, 0, 0};
+					for (size_t k = 0; k < 4u && base + k < N; ++k) tb[k] = udec::conv::detail::udec2_to_tick(vals[base + k]);
+					udec::conv::asm_kernels::ticks4_to_bf16_bits_avx_unguarded(tb, ob);
+					directOut = ob[i - base];
+				}
+#endif
+				std::printf("    [BF16 AVX diag #%zu] idx=%zu lane=%zu tick=%d scalar=0x%04X avx_batch=0x%04X avx_direct=0x%04X sse42=0x%04X\n",
+				            shown, i, i & 3u, tk, bf16_sc[i], bf16_a1[i], directOut, bf16_s4[i]);
+				++shown;
+			}
+		}
+	}
 	check(mm_fp64_s4 == 0 && mm_fp64_a1 == 0 && mm_fp64_a2 == 0 && mm_fp64_a5 == 0, "FP64 parity");
 	check(mm_fp32_s4 == 0 && mm_fp32_a1 == 0 && mm_fp32_a2 == 0 && mm_fp32_a5 == 0, "FP32 parity");
 	check(mm_bf16_s4 == 0 && mm_bf16_a1 == 0 && mm_bf16_a2 == 0 && mm_bf16_a5 == 0, "BF16 parity");
