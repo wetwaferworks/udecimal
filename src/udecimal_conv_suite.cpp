@@ -309,24 +309,22 @@ int main() {
 #else
 		std::printf("unknown");
 #endif
-		std::printf(", avx_supported=%d, sse42_supported=%d, avx2_supported=%d, avx512_supported=%d)\n",
-		            udec_backend_supported(UDecBackend::Avx) ? 1 : 0,
-		            udec_backend_supported(UDecBackend::Sse42) ? 1 : 0,
-		            udec_backend_supported(UDecBackend::Avx2) ? 1 : 0,
-		            udec_backend_supported(UDecBackend::Avx512) ? 1 : 0);
+		udec_set_backend(UDecBackend::Avx);
+		const UDecBackend avxEff = udec_effective_backend();
+		std::printf(", avx_effective=%s)\n", udec_backend_name(avxEff));
 		if (mm_bf16_a1 != 0) {
 			size_t shown = 0;
 			for (size_t i = 0; i < N && shown < 12; ++i) {
 				if (bf16_sc[i] == bf16_a1[i]) continue;
-				const int32_t tk = udec::conv::detail::udec2_to_tick(vals[i]);
+				const int32_t tk = to_tick(vals[i]);
 				uint16_t directOut = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && defined(UDEC_ENABLE_AVX)
-				if (udec_backend_supported(UDecBackend::Avx)) {
+				if (avxEff == UDecBackend::Avx) {
 					const size_t base = (i / 4u) * 4u;
 					alignas(16) int32_t tb[4] = {0, 0, 0, 0};
 					uint16_t ob[4] = {0, 0, 0, 0};
-					for (size_t k = 0; k < 4u && base + k < N; ++k) tb[k] = udec::conv::detail::udec2_to_tick(vals[base + k]);
-					udec::conv::asm_kernels::ticks4_to_bf16_bits_avx_unguarded(tb, ob);
+					for (size_t k = 0; k < 4u && base + k < N; ++k) tb[k] = to_tick(vals[base + k]);
+					asm_kernels::ticks4_to_bf16_bits_avx_unguarded(tb, ob);
 					directOut = ob[i - base];
 				}
 #endif
