@@ -40,6 +40,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#if !defined(__CUDA_ARCH__)
+#  include <atomic>
+#endif
 #if defined(_WIN32) && !defined(__CUDA_ARCH__)
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
@@ -2087,9 +2090,7 @@ public:
 		for (size_t c = 0; c < cols_; ++c) xCol(c, 0) = x[c];
 		WideMatrix w(rows_, 1);
 		matVecWideInto(xCol, w);
-		UMatrix out(rows_, 1);
-		w.quantizeInto(out);
-		for (size_t r = 0; r < rows_; ++r) y[r] = out(r, 0);
+		for (size_t r = 0; r < rows_; ++r) y[r] = w(r, 0).template castTo<L, R>();
 	}
 	template <typename VecX>
 	[[nodiscard]] VecX matVecExact(const VecX& x) const
@@ -2396,21 +2397,47 @@ public:
 			bool tmpCreated = false;
 			try
 			{
+				static std::atomic<uint64_t> tmpSeq{ 0u };
+				const uint64_t seq = tmpSeq.fetch_add(1u, std::memory_order_relaxed);
+#if defined(_WIN32)
+				const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+				const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+				char suffix[64];
+				const int sufLen = snprintf(suffix, sizeof(suffix), ".tmp.%lu.%llu", pid, static_cast<unsigned long long>(seq));
+				if (sufLen <= 0 || static_cast<size_t>(sufLen) >= sizeof(suffix)) return false;
 				const size_t pathLen = strlen(path);
-				tmpPath.resize(pathLen + 5u);
+				tmpPath.resize(pathLen + static_cast<size_t>(sufLen) + 1u);
 				UMemory::copyBytes(tmpPath.data(), path, pathLen);
-				UMemory::copyBytes(tmpPath.data() + pathLen, ".tmp", 5u);
+				UMemory::copyBytes(tmpPath.data() + pathLen, suffix, static_cast<size_t>(sufLen) + 1u);
 				umat_detail::UFileGuard fp(openBinaryFile(tmpPath.data(), "wb"));
 				if (!fp) return false;
 				tmpCreated = true;
 				bool ok = (fwrite(hdr, 1, kHeaderTotalBytes, fp.get()) == kHeaderTotalBytes);
+				constexpr size_t kChunkTargetBytes = 65536u;
+				const size_t chunkElems = (kElemBytes < kChunkTargetBytes) ? (kChunkTargetBytes / kElemBytes) : 1u;
+				UVector<uint8_t> ioBuf(chunkElems * kElemBytes);
+				size_t buffered = 0u;
 				for (size_t idx = 0; ok && idx < data_.size(); ++idx)
 				{
 					const Scalar& v = data_[idx];
-					for (size_t i = 0; i < L; ++i) elemBuf[i] = v.leftPair(i);
-					for (size_t i = 0; i < R; ++i) elemBuf[L + i] = v.rightPair(i);
-					elemBuf[L + R] = static_cast<uint8_t>((v.getSign() && !v.isZero()) ? 1u : 0u);
-					ok = (fwrite(elemBuf.data(), 1, kElemBytes, fp.get()) == kElemBytes);
+					uint8_t* dst = ioBuf.data() + buffered * kElemBytes;
+					for (size_t i = 0; i < L; ++i) dst[i] = v.leftPair(i);
+					for (size_t i = 0; i < R; ++i) dst[L + i] = v.rightPair(i);
+					dst[L + R] = static_cast<uint8_t>((v.getSign() && !v.isZero()) ? 1u : 0u);
+					++buffered;
+					if (buffered == chunkElems)
+					{
+						const size_t bytes = buffered * kElemBytes;
+						ok = (fwrite(ioBuf.data(), 1, bytes, fp.get()) == bytes);
+						buffered = 0u;
+					}
+				}
+				if (ok && buffered > 0u)
+				{
+					const size_t bytes = buffered * kElemBytes;
+					ok = (fwrite(ioBuf.data(), 1, bytes, fp.get()) == bytes);
 				}
 				if (ok && fflush(fp.get()) != 0) ok = false;
 #if defined(_WIN32) && !defined(__CUDA_ARCH__)
