@@ -187,27 +187,26 @@ inline void copy_bytes_avx512(uint8_t* dst, const uint8_t* src, size_t n) noexce
 U_MEM_AVX512_ATTR
 inline void fill_bytes_avx512(uint8_t* dst, uint8_t val, size_t n) noexcept
 {
-	size_t i = 0;
-	if (n >= 64u)
+	size_t blocks = n >> 6;
+	uint8_t* d = dst;
+	if (blocks > 0u)
 	{
 		const uint32_t b = static_cast<uint32_t>(val);
 		__asm__ volatile(
 			"vpbroadcastb %[b], %%zmm0\n\t"
-			:
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vmovdqu64 %%zmm0, (%[d])\n\t"
+			"add $64, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"vzeroupper\n\t"
+			: [d] "+r"(d), [cnt] "+r"(blocks)
 			: [b] "r"(b)
-			: "zmm0"
+			: "zmm0", "cc", "memory"
 		);
-		for (; i + 64u <= n; i += 64u)
-		{
-			__asm__ volatile(
-				"vmovdqu64 %%zmm0, (%[d])\n\t"
-				:
-				: [d] "r"(dst + i)
-				: "zmm0", "memory"
-			);
-		}
 	}
-	for (; i < n; ++i) dst[i] = val;
+	for (size_t rem = n & 63u; rem > 0u; --rem) *d++ = val;
 }
 
 U_MEM_AVX512_ATTR
@@ -224,7 +223,7 @@ inline bool equal_bytes_avx512(const uint8_t* a, const uint8_t* b, size_t n) noe
 			"kmovq     %%k1, %[m]\n\t"
 			: [m] "=r"(neqMask)
 			: [pa] "r"(a + i), [pb] "r"(b + i)
-			: "zmm0", "zmm1", "k1"
+			: "zmm0", "zmm1", "k1", "memory"
 		);
 		if (neqMask != 0u) return false;
 	}
@@ -257,28 +256,27 @@ inline void copy_bytes_avx2(uint8_t* dst, const uint8_t* src, size_t n) noexcept
 U_MEM_AVX2_ATTR
 inline void fill_bytes_avx2(uint8_t* dst, uint8_t val, size_t n) noexcept
 {
-	size_t i = 0;
-	if (n >= 32u)
+	size_t blocks = n >> 5;
+	uint8_t* d = dst;
+	if (blocks > 0u)
 	{
 		const uint32_t b = static_cast<uint32_t>(val);
 		__asm__ volatile(
 			"vmovd        %[b], %%xmm0\n\t"
 			"vpbroadcastb %%xmm0, %%ymm0\n\t"
-			:
+			".p2align 4\n\t"
+			"1:\n\t"
+			"vmovdqu %%ymm0, (%[d])\n\t"
+			"add $32, %[d]\n\t"
+			"dec %[cnt]\n\t"
+			"jnz 1b\n\t"
+			"vzeroupper\n\t"
+			: [d] "+r"(d), [cnt] "+r"(blocks)
 			: [b] "r"(b)
-			: "ymm0"
+			: "ymm0", "cc", "memory"
 		);
-		for (; i + 32u <= n; i += 32u)
-		{
-			__asm__ volatile(
-				"vmovdqu %%ymm0, (%[d])\n\t"
-				:
-				: [d] "r"(dst + i)
-				: "ymm0", "memory"
-			);
-		}
 	}
-	for (; i < n; ++i) dst[i] = val;
+	for (size_t rem = n & 31u; rem > 0u; --rem) *d++ = val;
 }
 
 U_MEM_AVX2_ATTR
@@ -295,7 +293,7 @@ inline bool equal_bytes_avx2(const uint8_t* a, const uint8_t* b, size_t n) noexc
 			"vpmovmskb %%ymm0, %[m]\n\t"
 			: [m] "=r"(eqMask)
 			: [pa] "r"(a + i), [pb] "r"(b + i)
-			: "ymm0", "ymm1"
+			: "ymm0", "ymm1", "memory"
 		);
 		if (eqMask != 0xFFFFFFFFu) return false;
 	}
@@ -373,7 +371,7 @@ inline bool equal_bytes_avx(const uint8_t* a, const uint8_t* b, size_t n) noexce
 			"vpmovmskb %%xmm0, %[m]\n\t"
 			: [m] "=r"(eqMask)
 			: [pa] "r"(a + i), [pb] "r"(b + i)
-			: "xmm0", "xmm1"
+			: "xmm0", "xmm1", "memory"
 		);
 		if (eqMask != 0xFFFFu) return false;
 	}
@@ -450,7 +448,7 @@ inline bool equal_bytes_sse42(const uint8_t* a, const uint8_t* b, size_t n) noex
 			"pmovmskb %%xmm0, %[m]\n\t"
 			: [m] "=r"(eqMask)
 			: [pa] "r"(a + i), [pb] "r"(b + i)
-			: "xmm0", "xmm1"
+			: "xmm0", "xmm1", "memory"
 		);
 		if (eqMask != 0xFFFFu) return false;
 	}

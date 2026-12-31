@@ -824,7 +824,7 @@ inline cudaError_t launch_matvec_wide_warp_u128(
 	if (rows == 0u) return cudaSuccess;
 	if (d_y == nullptr) return cudaErrorInvalidValue;
 	if (cols > 0u && (d_w == nullptr || d_x == nullptr)) return cudaErrorInvalidValue;
-	if (blockThreads < 32u || (blockThreads & 31u) != 0u) return cudaErrorInvalidConfiguration;
+	if (blockThreads < 32u || blockThreads > 1024u || (blockThreads & 31u) != 0u) return cudaErrorInvalidConfiguration;
 
 	size_t yBytes = 0u, wBytes = 0u, xBytes = 0u;
 	if (!safe_mul3_size(rows, 1u, sizeof(UDecimal<6, 4>), yBytes) ||
