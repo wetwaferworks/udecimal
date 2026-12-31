@@ -89,6 +89,9 @@ jobs:
           ./build/udecimal_test_eval_suite
           ./build/udecimal_test_tick32
           ./build/udecimal_test_uheaders
+          ./build/udecimal_test_uvector
+          ./build/udecimal_test_uconvert
+          ./build/udecimal_test_umatrix
           ./build/udecimal_battery --quiet-hash --avx512-count 10000 --test-large-n
       - name: Test TSan
         if: matrix.sanitizer == 'tsan'
