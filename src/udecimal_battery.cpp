@@ -45,6 +45,11 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 // ---------- Minimal portable SHA-256 ----------
 struct Sha256
@@ -1984,6 +1989,27 @@ static bool runLargeNProbe()
 	return ok;
 }
 
+// Unique checkpoint file for each battery process and backend; removed on scope exit.
+struct BatteryCheckpoint
+{
+	std::string path;
+
+	explicit BatteryCheckpoint(const char* prefix)
+	{
+		static unsigned sequence = 0;
+#ifdef _WIN32
+		const unsigned long pid = static_cast<unsigned long>(::_getpid());
+#else
+		const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+		path = std::string(prefix) + "_" + udec_backend_name(udec_get_backend()) + "_" +
+		       std::to_string(pid) + "_" + std::to_string(sequence++) + ".umat";
+	}
+	BatteryCheckpoint(const BatteryCheckpoint&) = delete;
+	BatteryCheckpoint& operator=(const BatteryCheckpoint&) = delete;
+	~BatteryCheckpoint() { std::remove(path.c_str()); }
+};
+
 int main(int argc, char** argv)
 {
 	std::string dumpPath, casesPath;
@@ -2286,7 +2312,8 @@ int main(int argc, char** argv)
 		bok = bok && (fnan == UDecimal<2, 2>("0.0000"));
 
 		// UMatrix C FILE* binary checkpoint save/load + FNV-1a corruption rejection.
-		const char* ckPath = "udec_test_ckpt.umat";
+		const BatteryCheckpoint ckFile("udec_test_ckpt");
+		const char* ckPath = ckFile.path.c_str();
 		UMatrix<2, 2> src(3, 4);
 		for (size_t r = 0; r < 3; ++r)
 			for (size_t c = 0; c < 4; ++c)
@@ -2309,7 +2336,6 @@ int main(int argc, char** argv)
 		}
 		UMatrix<2, 2> bad;
 		bok = bok && !bad.loadBinary(ckPath);
-		std::remove(ckPath);
 
 		// AVX2 batch parity against Scalar when available.
 		const UDecBackend prevB = udec_get_backend();
@@ -2527,7 +2553,8 @@ int main(int argc, char** argv)
 
 		// 7. Adversarial loadBinary suite (header swap, limb>99, bSign=2, -0, (0,huge), oversized).
 		{
-			const char* advPath = "udec_adv_ckpt.umat";
+			const BatteryCheckpoint advFile("udec_adv_ckpt");
+			const char* advPath = advFile.path.c_str();
 		auto openFile = [](const char* p, const char* m) -> FILE* {
 #ifdef _MSC_VER
 			FILE* ff = nullptr;
@@ -2622,7 +2649,6 @@ int main(int argc, char** argv)
 				writeRaw(file);
 				if (probe.loadBinary(advPath) || probe != sentinel) r2ok = false;
 			}
-			std::remove(advPath);
 		}
 
 		// 8. Asymmetric <1,8> and <8,1> checks for castTo, fma, sqrt, roundTo, fromDouble.
