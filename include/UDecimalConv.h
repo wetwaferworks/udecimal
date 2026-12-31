@@ -1526,15 +1526,14 @@ inline void fp32_bits4_to_ticks4_avx_unguarded(const uint32_t in[4], int32_t out
 UDEC_CONV_AVX_TARGET
 inline void ticks4_to_bf16_bits_avx_unguarded(const int32_t in[4], uint16_t out[4]) noexcept {
 	// Convert two ticks at a time with 128-bit VEX instructions, matching the
-	// SSE4.2 BF16 kernel. This avoids splitting a YMM result with vextractf128
-	// and running vzeroupper before the high pair is rounded.
+	// SSE4.2 BF16 kernel, and pack all four uint16_t outputs directly in XMM
+	// registers (avoiding a stack tmp[4] bounce and scalar store-merging loop).
 	alignas(16) static constexpr double   d10k[2]   = { 10000.0, 10000.0 };
 	alignas(16) static constexpr uint64_t c_abs[2]  = { 0x7FFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL };
 	alignas(16) static constexpr uint64_t c_sgn[2]  = { 0x8000000000000000ULL, 0x8000000000000000ULL };
 	alignas(16) static constexpr uint64_t c_rb[2]   = { 896ULL << 52, 896ULL << 52 };
 	alignas(16) static constexpr uint64_t c_half[2] = { 0x00000FFFFFFFFFFFULL, 0x00000FFFFFFFFFFFULL };
 	alignas(16) static constexpr uint64_t c_one[2]  = { 1ULL, 1ULL };
-	alignas(16) uint64_t tmp[4];
 	__asm__ volatile(
 		"vmovapd  (%[d10k]), %%xmm4\n\t"
 		"vmovdqa  (%[cabs]), %%xmm5\n\t"
@@ -1543,7 +1542,7 @@ inline void ticks4_to_bf16_bits_avx_unguarded(const int32_t in[4], uint16_t out[
 		"vmovdqa  (%[chf]),  %%xmm8\n\t"
 		"vmovdqa  (%[cone]), %%xmm9\n\t"
 		"vpxor    %%xmm10, %%xmm10, %%xmm10\n\t"
-		// Low 2 lanes
+		// Low 2 lanes -> xmm3 low 64 bits as two uint32_t in [0, 65535]
 		"vcvtdq2pd 0(%[in]), %%xmm0\n\t"
 		"vdivpd    %%xmm4, %%xmm0, %%xmm0\n\t"
 		"vmovdqa   %%xmm0, %%xmm1\n\t"
@@ -1561,8 +1560,8 @@ inline void ticks4_to_bf16_bits_avx_unguarded(const int32_t in[4], uint16_t out[
 		"vpsrlq    $48, %%xmm0, %%xmm0\n\t"
 		"vpor      %%xmm0, %%xmm1, %%xmm1\n\t"
 		"vpandn    %%xmm1, %%xmm11, %%xmm11\n\t"
-		"vmovdqa   %%xmm11, 0(%[tmp])\n\t"
-		// High 2 lanes
+		"vpshufd   $0x08, %%xmm11, %%xmm3\n\t"
+		// High 2 lanes -> xmm11 low 64 bits as two uint32_t in [0, 65535]
 		"vcvtdq2pd 8(%[in]), %%xmm0\n\t"
 		"vdivpd    %%xmm4, %%xmm0, %%xmm0\n\t"
 		"vmovdqa   %%xmm0, %%xmm1\n\t"
@@ -1580,17 +1579,20 @@ inline void ticks4_to_bf16_bits_avx_unguarded(const int32_t in[4], uint16_t out[
 		"vpsrlq    $48, %%xmm0, %%xmm0\n\t"
 		"vpor      %%xmm0, %%xmm1, %%xmm1\n\t"
 		"vpandn    %%xmm1, %%xmm11, %%xmm11\n\t"
-		"vmovdqa   %%xmm11, 16(%[tmp])\n\t"
+		"vpshufd   $0x08, %%xmm11, %%xmm11\n\t"
+		// Pack four [0..65535] dwords into four uint16_t and store directly
+		"vpunpcklqdq %%xmm11, %%xmm3, %%xmm3\n\t"
+		"vpackusdw %%xmm3, %%xmm3, %%xmm3\n\t"
+		"vmovq     %%xmm3, (%[out])\n\t"
 		"vzeroupper\n\t"
-		: "=m"(tmp)
-		: [in]"r"(in), [tmp]"r"(tmp), [d10k]"r"(d10k),
+		: "=m"(*reinterpret_cast<uint16_t (*)[4]>(out))
+		: [in]"r"(in), [out]"r"(out), [d10k]"r"(d10k),
 		  [cabs]"r"(c_abs), [csgn]"r"(c_sgn), [crb]"r"(c_rb),
 		  [chf]"r"(c_half), [cone]"r"(c_one),
 		  "m"(*reinterpret_cast<const int32_t (*)[4]>(in))
-		: "xmm0", "xmm1", "xmm2", "xmm4", "xmm5", "xmm6", "xmm7",
+		: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
 		  "xmm8", "xmm9", "xmm10", "xmm11", "memory"
 	);
-	for (int k = 0; k < 4; ++k) out[k] = static_cast<uint16_t>(tmp[k]);
 }
 UDEC_CONV_AVX_TARGET
 inline void ticks4_to_ternary4_avx(const int32_t in[4], int32_t thresh, int8_t out[4]) noexcept {
