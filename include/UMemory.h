@@ -532,6 +532,8 @@ public:
 #endif
 	}
 
+	// Note: UMemory is a standalone header and dispatches directly via CPUID/XGETBV
+	// independently of udec_set_backend().
 	// Overlap-safe bulk byte move (C memmove equivalent, CUDA __host__ __device__ safe).
 	U_MEM_HD static inline void moveBytes(void* dst, const void* src, size_t n) noexcept
 	{

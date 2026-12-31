@@ -630,6 +630,8 @@ public:
 		return reinterpret_cast<uintptr_t>(a) < reinterpret_cast<uintptr_t>(b);
 	}
 
+	// Note: UAlgorithm is a standalone header and dispatches SIMD helpers via
+	// CPUID/XGETBV independently of udec_set_backend().
 	template <typename T>
 	U_ALG_HD static inline void fillN(T* dst, size_t n, const T& val)
 	{

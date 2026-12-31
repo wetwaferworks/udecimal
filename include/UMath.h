@@ -1336,7 +1336,8 @@ public:
 #endif
 	}
 
-	// --- Inline AVX-512 / AVX2 batch vector operations (runtime-gated, scalar fallback) ---
+	// --- Inline AVX-512 / AVX2 batch vector operations (runtime CPUID/XGETBV gated,
+	//     independent of udec_set_backend(); scalar fallback) ---
 	static inline void absBatchI32(const int32_t* in, int32_t* out, size_t n) noexcept
 	{
 #if U_MATH_HAS_AVX512
