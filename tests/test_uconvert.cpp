@@ -222,8 +222,14 @@ void test_standard_fp_and_integers() {
 		check(exactToUint8(uint8ToExact(255u), st) == 255u && !st.saturated, "uint8 255 round-trip");
 		check(exactToUint8(exactFromDecimal("-5"), st) == 0u && st.saturated, "uint8 negative saturates to 0");
 
-		check(exactToInt4(int4ToExact(-8), st) == -8 && !st.saturated, "int4 -8 round-trip");
-		check(exactToInt4(int4ToExact(7), st) == 7 && !st.saturated, "int4 7 round-trip");
+		bool int4Ok = true;
+		for (int nibble = 0; nibble < 16; ++nibble) {
+			const int rt = exactToInt4(int4ToExact(nibble), st);
+			if (rt != nibble || st.saturated || st.rounded) int4Ok = false;
+		}
+		check(int4Ok, "int4 all 16 two's-complement nibbles round-trip");
+		check(exactToInt4(exactFromDecimal("-8"), st) == 8 && !st.saturated, "int4 -8 encodes to 0x8");
+		check(exactToInt4(exactFromDecimal("7"), st) == 7 && !st.saturated, "int4 7 encodes to 0x7");
 		check(exactToUint4(uint4ToExact(15u), st) == 15u && !st.saturated, "uint4 15 round-trip");
 	}
 }
