@@ -863,22 +863,38 @@ static void test_elfie_review_regressions() {
 		m(1, 0) = UDecimal<2, 2>("9999.9999");
 		m(1, 1) = UDecimal<2, 2>("0.0001");
 		const std::string pathStr = portable_temp_path("udec_f8_fsync_test.umat");
-		const std::string tmpPathStr = pathStr + ".tmp";
 		const char* path = pathStr.c_str();
-		const char* tmpPath = tmpPathStr.c_str();
+		const std::filesystem::path fsPath(pathStr);
+		const std::string tmpPrefix = fsPath.filename().string() + ".tmp";
+		auto findTempFiles = [&]() {
+			std::vector<std::filesystem::path> found;
+			const std::filesystem::path dir = fsPath.parent_path().empty() ? std::filesystem::path(".") : fsPath.parent_path();
+			for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+				const std::string name = entry.path().filename().string();
+				if (name.compare(0, tmpPrefix.size(), tmpPrefix) == 0) found.push_back(entry.path());
+			}
+			return found;
+		};
+		auto removeTempFiles = [&]() {
+			for (const auto& p : findTempFiles()) {
+				std::error_code ec;
+				std::filesystem::remove(p, ec);
+			}
+		};
 		std::remove(path);
-		std::remove(tmpPath);
+		removeTempFiles();
+		const std::filesystem::path planted(pathStr + ".tmp.0.0");
+		std::filesystem::create_directory(planted);
+		check(findTempFiles().size() == 1u, "F8 directory scan detects a leftover temporary file");
+		std::filesystem::remove(planted);
+		check(findTempFiles().empty(), "F8 starts with no temporary files");
 		check(m.saveBinary(path), "F8 saveBinary succeeds with fsync");
-		FILE* checkTmp = nullptr;
-#if defined(_MSC_VER)
-		if (fopen_s(&checkTmp, tmpPath, "rb") != 0) checkTmp = nullptr;
-#else
-		checkTmp = std::fopen(tmpPath, "rb");
-#endif
-		check(checkTmp == nullptr, "F8 saveBinary leaves no .tmp file behind");
-		if (checkTmp) std::fclose(checkTmp);
+		check(findTempFiles().empty(), "F8 saveBinary leaves no temporary file behind");
 		UMatrix<2, 2> loaded;
 		check(loaded.loadBinary(path) && loaded == m, "F8 loadBinary round-trips fsynced checkpoint");
+		check(m.saveBinary(path), "F8 saveBinary replaces an existing checkpoint");
+		check(findTempFiles().empty(), "F8 replacing a checkpoint leaves no temporary file behind");
+		removeTempFiles();
 		std::remove(path);
 	}
 }
