@@ -869,7 +869,12 @@ static void test_elfie_review_regressions() {
 		std::remove(path);
 		std::remove(tmpPath);
 		check(m.saveBinary(path), "F8 saveBinary succeeds with fsync");
-		FILE* checkTmp = std::fopen(tmpPath, "rb");
+		FILE* checkTmp = nullptr;
+#if defined(_MSC_VER)
+		if (fopen_s(&checkTmp, tmpPath, "rb") != 0) checkTmp = nullptr;
+#else
+		checkTmp = std::fopen(tmpPath, "rb");
+#endif
 		check(checkTmp == nullptr, "F8 saveBinary leaves no .tmp file behind");
 		if (checkTmp) std::fclose(checkTmp);
 		UMatrix<2, 2> loaded;

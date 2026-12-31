@@ -571,17 +571,8 @@ enum class UDecRoundedMode : int
 	OffGridRemainder = 0,
 	IntegerSaturationSetsRounded = 1,
 	// Deprecated alias for IntegerSaturationSetsRounded (its name at
-	// 958abcf, renamed under GZ-U01). Same value, same behavior. The
-	// deprecation is spelled per compiler because GCC does not accept
-	// the standard [[deprecated]] attribute on an enumerator.
-#if defined(_MSC_VER) && !defined(__clang__)
-	[[deprecated("renamed: use UDecRoundedMode::IntegerSaturationSetsRounded")]]
-	StoredValueDiffers = IntegerSaturationSetsRounded
-#elif defined(__GNUC__) || defined(__clang__)
-	StoredValueDiffers __attribute__((deprecated("renamed: use UDecRoundedMode::IntegerSaturationSetsRounded"))) = IntegerSaturationSetsRounded
-#else
-	StoredValueDiffers = IntegerSaturationSetsRounded
-#endif
+	// 958abcf, renamed under GZ-U01). Same value, same behavior.
+	StoredValueDiffers [[deprecated("renamed: use UDecRoundedMode::IntegerSaturationSetsRounded")]] = IntegerSaturationSetsRounded
 };
 
 namespace udec_detail {

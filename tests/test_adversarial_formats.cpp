@@ -180,7 +180,7 @@ static inline uint16_t tickToBf16BitsScalar(int32_t tick) noexcept
 	uint64_t q = 0, rem = 0;
 	if (psh >= 0)
 	{
-		const __uint128_t num = static_cast<__uint128_t>(mag) << static_cast<unsigned>(psh);
+		const uint64_t num = mag << static_cast<unsigned>(psh); // mag <= 99,999,999 < 2^27, psh <= 22 => num < 2^49
 		q = static_cast<uint64_t>(num / 10000u);
 		rem = static_cast<uint64_t>(num % 10000u);
 		if (rem * 2ULL > 10000ULL || (rem * 2ULL == 10000ULL && ((q & 1ULL) != 0ULL))) ++q;
@@ -359,7 +359,12 @@ static inline void bf16_to_ticks_8_avx2(const uint16_t in[8], int32_t out[8]) no
 
 static void writeCraftedUmat(const char* path, uint64_t rows, uint64_t cols, const std::vector<uint8_t>& payload)
 {
-	FILE* fp = std::fopen(path, "wb");
+	FILE* fp = nullptr;
+#if defined(_MSC_VER)
+	if (fopen_s(&fp, path, "wb") != 0) fp = nullptr;
+#else
+	fp = std::fopen(path, "wb");
+#endif
 	const uint8_t magic[4] = { 'U', 'M', 'A', 'T' };
 	const uint32_t ver = 1u;
 	const uint64_t L = 2, R = 2;

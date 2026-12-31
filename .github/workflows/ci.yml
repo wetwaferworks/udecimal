@@ -87,6 +87,8 @@ jobs:
           ./build/udecimal_test_adversarial_formats
           ./build/udecimal_conv_suite
           ./build/udecimal_test_eval_suite
+          ./build/udecimal_test_tick32
+          ./build/udecimal_test_uheaders
           ./build/udecimal_battery --quiet-hash --avx512-count 10000 --test-large-n
       - name: Test TSan
         if: matrix.sanitizer == 'tsan'
@@ -101,7 +103,6 @@ jobs:
         include:
           - name: MSVC Release
             preset: ""
-            generator: "Visual Studio 17 2022"
             config: Release
           - name: MinGW GCC Release
             preset: ""
@@ -118,13 +119,18 @@ jobs:
       - name: Configure & Build (MSVC)
         if: contains(matrix.name, 'MSVC')
         run: |
-          cmake -S . -B build -G "${{ matrix.generator }}" -DUDEC_CUDA=OFF
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B build -DUDEC_CUDA=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build --config ${{ matrix.config }} --parallel
-          ctest --test-dir build -C ${{ matrix.config }} --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build -C ${{ matrix.config }} --output-on-failure --no-tests=error
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Configure & Build (MinGW)
         if: contains(matrix.name, 'MinGW')
         shell: msys2 {0}
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUDEC_CUDA=OFF
           cmake --build build --parallel
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build --output-on-failure --no-tests=error
