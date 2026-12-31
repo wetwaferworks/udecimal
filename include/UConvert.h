@@ -37,6 +37,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -614,8 +615,8 @@ namespace detail {
 	inline const FpSpec& specTf32() { static const FpSpec s{8, 10, 127, 254, true, false, true}; return s; }
 	inline const FpSpec& specE5M2() { static const FpSpec s{5, 2, 15, 30, true, false, true}; return s; }
 	inline const FpSpec& specE4M3() { static const FpSpec s{4, 3, 7, 15, false, true, true}; return s; }
-	inline const FpSpec& specE3M2() { static const FpSpec s{3, 2, 3, 6, true, false, true}; return s; }
-	inline const FpSpec& specE2M3() { static const FpSpec s{2, 3, 1, 3, false, true, true}; return s; }
+	inline const FpSpec& specE3M2() { static const FpSpec s{3, 2, 3, 7, false, false, false}; return s; }
+	inline const FpSpec& specE2M3() { static const FpSpec s{2, 3, 1, 3, false, false, false}; return s; }
 	inline const FpSpec& specE2M1() { static const FpSpec s{2, 1, 1, 3, false, false, false}; return s; }
 
 } // namespace detail
@@ -913,8 +914,9 @@ namespace detail {
 		}
 	}
 
-	inline ExactValue udecWideDecode(const UDecWideSpec& s, const uint8_t* bytes)
+	inline ExactValue udecWideDecode(const UDecWideSpec& s, const uint8_t* bytes, Status* status = nullptr)
 	{
+		if (status) *status = Status{};
 		const unsigned fl = s.fieldLimbs;
 		std::vector<uint64_t> limbs(2 * fl, 0);
 		bytesToLimbs(bytes, limbs.data(), 2 * fl);
@@ -924,8 +926,8 @@ namespace detail {
 		BigUint fPart = limbsToBig(limbs.data() + fl, fl);
 		const BigUint iCap = bigFromDecimal(s.intCap);
 		const BigUint fCap = bigFromDecimal(s.fracCap);
-		if (bigCmp(iPart, iCap) > 0) iPart = iCap;
-		if (bigCmp(fPart, fCap) > 0) fPart = fCap;
+		if (bigCmp(iPart, iCap) > 0) { iPart = iCap; if (status) { status->invalid = true; status->saturated = true; } }
+		if (bigCmp(fPart, fCap) > 0) { fPart = fCap; if (status) { status->invalid = true; status->saturated = true; } }
 		const BigUint scale = bigPow10(s.places);
 		Rat mag;
 		mag.num = bigAdd(bigMul(iPart, scale), fPart);
@@ -960,6 +962,7 @@ namespace detail {
 			bool discarded = false;
 			count = ratRoundRNE(bigMul(mag.num, scale), mag.den, discarded);
 			status.rounded = discarded;
+			if (!v.isZero() && count.isZero()) status.underflow = true;
 			if (bigCmp(count, cap) > 0)
 			{
 				count = cap;
@@ -975,17 +978,17 @@ namespace detail {
 	}
 } // namespace detail
 
-inline ExactValue udec32ToExact(const uint8_t bytes[32])
+inline ExactValue udec32ToExact(const uint8_t bytes[32], Status* status = nullptr)
 {
-	return detail::udecWideDecode(detail::specUdec32(), bytes);
+	return detail::udecWideDecode(detail::specUdec32(), bytes, status);
 }
 inline void exactToUdec32(const ExactValue& v, Status& status, uint8_t bytes[32])
 {
 	detail::udecWideEncode(detail::specUdec32(), v, status, bytes);
 }
-inline ExactValue udec64ToExact(const uint8_t bytes[64])
+inline ExactValue udec64ToExact(const uint8_t bytes[64], Status* status = nullptr)
 {
-	return detail::udecWideDecode(detail::specUdec64(), bytes);
+	return detail::udecWideDecode(detail::specUdec64(), bytes, status);
 }
 inline void exactToUdec64(const ExactValue& v, Status& status, uint8_t bytes[64])
 {
@@ -1048,7 +1051,7 @@ namespace detail {
 	{
 		static const MxSpec s8a{&specE4M3(), 8, 8};
 		static const MxSpec s8b{&specE5M2(), 8, 15};
-		static const MxSpec s6a{&specE3M2(), 6, 3};
+		static const MxSpec s6a{&specE3M2(), 6, 4};
 		static const MxSpec s6b{&specE2M3(), 6, 2};
 		static const MxSpec s4{&specE2M1(), 4, 2};
 		switch (k)
@@ -1059,7 +1062,7 @@ namespace detail {
 		case MxKind::Fp6E2M3: return s6b;
 		case MxKind::Fp4E2M1: return s4;
 		}
-		return s8a;
+		throw std::invalid_argument("uconv::mxSpec: invalid MxKind");
 	}
 
 	inline unsigned mxPackedBytes(MxKind k)
@@ -1159,6 +1162,7 @@ inline void mxEncodeBlock(MxKind k, const ExactValue in[32], Status& status, uin
 
 	for (;;)
 	{
+		Status attemptStatus{};
 		bool scaleSaturated = false;
 		for (unsigned i = 0; i < 32; ++i)
 		{
@@ -1166,12 +1170,12 @@ inline void mxEncodeBlock(MxKind k, const ExactValue in[32], Status& status, uin
 			uint64_t code = 0;
 			if (v.kind == Kind::NaN)
 			{
-				// Only reachable for E2M1 (no NaN encoding): the
-				// pinned choice saturates the lane, flagged above.
+				// Reachable for finite-only formats (E3M2, E2M3, E2M1): no NaN
+				// encoding exists, so the pinned choice saturates the lane.
 				Status ls;
 				code = detail::fpEncode(*s.elem, v, ls);
-				status.invalid = true;
-				status.saturated = true;
+				attemptStatus.invalid = true;
+				attemptStatus.saturated = true;
 			}
 			else if (v.kind == Kind::Infinite && s.elem->hasInf)
 			{
@@ -1196,20 +1200,21 @@ inline void mxEncodeBlock(MxKind k, const ExactValue in[32], Status& status, uin
 				}
 				Status ls;
 				code = detail::fpEncode(*s.elem, scaled, ls);
-				if (ls.rounded) status.rounded = true;
-				if (ls.underflow) status.underflow = true;
-				if (ls.invalid) status.invalid = true;
+				if (ls.rounded) attemptStatus.rounded = true;
+				if (ls.underflow) attemptStatus.underflow = true;
+				if (ls.invalid) attemptStatus.invalid = true;
 				if (ls.saturated)
 				{
 					if (v.kind == Kind::Finite) scaleSaturated = true;
-					else status.saturated = true;
+					else attemptStatus.saturated = true;
 				}
 			}
 			detail::mxSetElemCode(packed, k, i, code);
 		}
 		if (!scaleSaturated || sharedExp >= 127)
 		{
-			if (scaleSaturated) status.saturated = true;
+			if (scaleSaturated) attemptStatus.saturated = true;
+			status = attemptStatus;
 			break;
 		}
 		++sharedExp;
