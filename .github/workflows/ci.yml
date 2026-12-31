@@ -52,7 +52,7 @@ jobs:
         run: cmake --build build --parallel
       - name: Test (ctest)
         if: matrix.sanitizer == ''
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build --output-on-failure --no-tests=error
       - name: Install & find_package consumer smoke test
         if: matrix.sanitizer == ''
         run: |
