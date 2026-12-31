@@ -127,11 +127,12 @@ void test_matvec_and_matmul_exact() {
 	bool refMatch = true;
 	for (size_t r = 0; r < 3u; ++r) {
 		for (size_t c = 0; c < 2u; ++c) {
-			UDecimalExact acc(0);
+			UDecimalExact acc;
 			for (size_t k = 0; k < 4u; ++k) {
 				acc = acc + (mA(r, k).exact() * mB(k, c).exact());
 			}
-			const UDecimal<2, 2> ref = UDecimal<2, 2>::quantizeExact(acc);
+			UDecimalQuantizationStatus qst{};
+			const UDecimal<2, 2> ref = UDecimal<2, 2>::quantizeExact(acc, qst);
 			if (mExact(r, c) != ref) refMatch = false;
 		}
 	}
@@ -187,10 +188,10 @@ void test_quantize_and_freeze() {
 			b(r, c) = UDecimal<2, 2>::fromDouble(static_cast<double>((static_cast<int>(r * 5 + c * 11) % 17) - 8) * 0.125);
 
 	const UMatrix<6, 4> wideUnfrozen = a.matMulWide(b);
-	const UMatrixTick32 frozenA = UMatrixTick32::freeze(a);
-	const UMatrixTick32 frozenB = UMatrixTick32::freeze(b);
+	const UMatrixTick32 frozenA = UMatrixTick32::fromMatrix(a);
+	const UMatrixTick32 frozenB = UMatrixTick32::fromMatrix(b);
 	UMatrix<6, 4> wideFrozen(16, 12);
-	frozenA.matMulWideInto(frozenB, wideFrozen);
+	UMatrixTick32::matMulWideInto(frozenA, frozenB, wideFrozen);
 	check(wideFrozen == wideUnfrozen, "UMatrixTick32 frozen matMulWideInto matches unfrozen bit-exact");
 
 	UMatrix<2, 2> qOut(16, 12);
