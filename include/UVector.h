@@ -406,8 +406,9 @@ public:
 		}
 		if (newSize > size_)
 		{
+			T copyVal = val; // safe if val aliases into *this
 			if (newSize > cap_) reserve(newSize);
-			fillConstructRange(data_ + size_, newSize - size_, val);
+			fillConstructRange(data_ + size_, newSize - size_, copyVal);
 			size_ = newSize;
 		}
 	}
@@ -420,9 +421,10 @@ public:
 			swap(tmp);
 			return;
 		}
+		T copyVal = val; // safe if val aliases into *this
 		destroyRange(data_, size_);
 		size_ = 0u;
-		fillConstructRange(data_, n, val);
+		fillConstructRange(data_, n, copyVal);
 		size_ = n;
 	}
 
